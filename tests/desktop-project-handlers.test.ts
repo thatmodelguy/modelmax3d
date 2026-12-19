@@ -1,0 +1,411 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  openProjectFile,
+  openProjectPath,
+  saveExportFiles,
+  saveProjectFile,
+  type ProjectFileDialog,
+  type ProjectFileFs,
+} from '../desktop/projectHandlers.cjs';
+
+function createFs() {
+  const files = new Map<string, string>();
+  const encodings = new Map<string, 'utf8' | 'base64'>();
+  const fs: ProjectFileFs = {
+    readFile: vi.fn(async (filePath: string) => {
+      const text = files.get(filePath);
+      if (text === undefined) throw new Error(`Missing file: ${filePath}`);
+      return text;
+    }),
+    writeFile: vi.fn(async (filePath: string, text: string, encoding: 'utf8' | 'base64') => {
+      files.set(filePath, text);
+      encodings.set(filePath, encoding);
+    }),
+  };
+  return { fs, files, encodings };
+}
+
+describe('desktop main-process project handlers', () => {
+  it('reads the project chosen in the native Open dialog', async () => {
+    const { fs, files } = createFs();
+    files.set('C:\\Work\\Room.modelmax.json', '{"format":"modelmax3d-project"}');
+    const dialog: ProjectFileDialog = {
+      showOpenDialog: vi.fn(async () => ({
+        canceled: false,
+        filePaths: ['C:\\Work\\Room.modelmax.json'],
+      })),
+      showSaveDialog: vi.fn(),
+    };
+
+    await expect(openProjectFile('window', dialog, fs)).resolves.toEqual({
+      path: 'C:\\Work\\Room.modelmax.json',
+      text: '{"format":"modelmax3d-project"}',
+    });
+    expect(dialog.showOpenDialog).toHaveBeenCalledWith(
+      'window',
+      expect.objectContaining({
+        title: 'Open Project',
+        properties: ['openFile'],
+        filters: [{ name: 'Model Max 3-D Project', extensions: ['json'] }],
+      }),
+    );
+    expect(fs.readFile).toHaveBeenCalledWith('C:\\Work\\Room.modelmax.json', 'utf8');
+  });
+
+  it('reads a recent project by its saved path without a dialog', async () => {
+    const { fs, files } = createFs();
+    files.set('C:\\Work\\Recent.modelmax.json', '{"format":"modelmax3d-project"}');
+
+    await expect(openProjectPath(fs, '  C:\\Work\\Recent.modelmax.json  ')).resolves.toEqual({
+      path: 'C:\\Work\\Recent.modelmax.json',
+      text: '{"format":"modelmax3d-project"}',
+    });
+    expect(fs.readFile).toHaveBeenCalledWith('C:\\Work\\Recent.modelmax.json', 'utf8');
+  });
+
+  it('rejects an empty recent project path and reports a missing recent file', async () => {
+    const { fs } = createFs();
+
+    await expect(openProjectPath(fs, '   ')).rejects.toThrow('The project path is not valid.');
+    await expect(openProjectPath(fs, 'C:\\Work\\Missing.modelmax.json')).rejects.toThrow(
+      'Missing file: C:\\Work\\Missing.modelmax.json',
+    );
+    expect(fs.readFile).not.toHaveBeenCalledWith('   ', 'utf8');
+  });
+
+  it('returns null when the native Open dialog is cancelled', async () => {
+    const { fs } = createFs();
+    const dialog: ProjectFileDialog = {
+      showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] })),
+      showSaveDialog: vi.fn(),
+    };
+
+    await expect(openProjectFile('window', dialog, fs)).resolves.toBeNull();
+    expect(fs.readFile).not.toHaveBeenCalled();
+  });
+
+  it('saves to the existing path without opening the Save dialog again', async () => {
+    const { fs, files } = createFs();
+    const dialog: ProjectFileDialog = {
+      showOpenDialog: vi.fn(),
+      showSaveDialog: vi.fn(),
+    };
+
+    await expect(
+      saveProjectFile('window', dialog, fs, {
+        text: '{"format":"modelmax3d-project"}',
+        suggestedName: 'Room.modelmax.json',
+        existingPath: 'C:\\Work\\Room.modelmax.json',
+      }),
+    ).resolves.toEqual({ path: 'C:\\Work\\Room.modelmax.json' });
+    expect(dialog.showSaveDialog).not.toHaveBeenCalled();
+    expect(files.get('C:\\Work\\Room.modelmax.json')).toBe(
+      '{"format":"modelmax3d-project"}',
+    );
+  });
+
+  it('asks for a path on first save and adds the project extension when missing', async () => {
+    const { fs, files } = createFs();
+    const dialog: ProjectFileDialog = {
+      showOpenDialog: vi.fn(),
+      showSaveDialog: vi.fn(async () => ({ canceled: false, filePath: 'C:\\Work\\Room' })),
+    };
+
+    await expect(
+      saveProjectFile('window', dialog, fs, {
+        text: '{"format":"modelmax3d-project"}',
+        suggestedName: 'Room.modelmax.json',
+        existingPath: null,
+      }),
+    ).resolves.toEqual({ path: 'C:\\Work\\Room.modelmax.json' });
+    expect(dialog.showSaveDialog).toHaveBeenCalledWith(
+      'window',
+      expect.objectContaining({
+        title: 'Save Project',
+        defaultPath: 'Room.modelmax.json',
+        filters: [{ name: 'Model Max 3-D Project', extensions: ['json'] }],
+      }),
+    );
+    expect(files.get('C:\\Work\\Room.modelmax.json')).toBe(
+      '{"format":"modelmax3d-project"}',
+    );
+  });
+
+  it('keeps a chosen .json file name and uses the default suggested name when missing', async () => {
+    const { fs } = createFs();
+    const dialog: ProjectFileDialog = {
+      showOpenDialog: vi.fn(),
+      showSaveDialog: vi.fn(async () => ({ canceled: false, filePath: 'C:\\Work\\Plan.json' })),
+    };
+
+    await expect(saveProjectFile('window', dialog, fs, { text: '{}' })).resolves.toEqual({
+      path: 'C:\\Work\\Plan.json',
+    });
+    expect(dialog.showSaveDialog).toHaveBeenCalledWith(
+      'window',
+      expect.objectContaining({ defaultPath: 'model.modelmax.json' }),
+    );
+  });
+
+  it('returns null when the native Save dialog is cancelled', async () => {
+    const { fs } = createFs();
+    const dialog: ProjectFileDialog = {
+      showOpenDialog: vi.fn(),
+      showSaveDialog: vi.fn(async () => ({ canceled: true })),
+    };
+
+    await expect(
+      saveProjectFile('window', dialog, fs, { text: '{}', existingPath: null }),
+    ).resolves.toBeNull();
+    expect(fs.writeFile).not.toHaveBeenCalled();
+  });
+
+  it('reports a file read error from the Open handler', async () => {
+    const fs: ProjectFileFs = {
+      readFile: vi.fn(async () => {
+        throw new Error('Permission denied');
+      }),
+      writeFile: vi.fn(),
+    };
+    const dialog: ProjectFileDialog = {
+      showOpenDialog: vi.fn(async () => ({
+        canceled: false,
+        filePaths: ['C:\\Work\\Locked.modelmax.json'],
+      })),
+      showSaveDialog: vi.fn(),
+    };
+
+    await expect(openProjectFile('window', dialog, fs)).rejects.toThrow('Permission denied');
+  });
+
+  it('reports a file write error from the Save handler', async () => {
+    const fs: ProjectFileFs = {
+      readFile: vi.fn(),
+      writeFile: vi.fn(async () => {
+        throw new Error('Disk full');
+      }),
+    };
+    const dialog: ProjectFileDialog = {
+      showOpenDialog: vi.fn(),
+      showSaveDialog: vi.fn(async () => ({ canceled: false, filePath: 'C:\\Work\\Room.json' })),
+    };
+
+    await expect(
+      saveProjectFile('window', dialog, fs, {
+        text: '{}',
+        suggestedName: 'Room.modelmax.json',
+        existingPath: null,
+      }),
+    ).rejects.toThrow('Disk full');
+  });
+
+  it('reports a write error from the desktop export handler', async () => {
+    const fs: ProjectFileFs = {
+      readFile: vi.fn(),
+      writeFile: vi.fn(async () => {
+        throw new Error('Disk full');
+      }),
+    };
+    const dialog: ProjectFileDialog = {
+      showOpenDialog: vi.fn(),
+      showSaveDialog: vi.fn(async () => ({ canceled: false, filePath: 'C:\\Exports\\Room.obj' })),
+    };
+
+    await expect(
+      saveExportFiles('window', dialog, fs, {
+        format: 'obj',
+        suggestedName: 'Room.obj',
+        main: { encoding: 'utf8', data: 'o Box' },
+      }),
+    ).rejects.toThrow('Disk full');
+  });
+
+  it('rejects a save request without text before opening a dialog or writing', async () => {
+    const { fs } = createFs();
+    const dialog: ProjectFileDialog = {
+      showOpenDialog: vi.fn(),
+      showSaveDialog: vi.fn(),
+    };
+
+    await expect(
+      saveProjectFile('window', dialog, fs, {} as { text: string }),
+    ).rejects.toThrow('The save request is not valid.');
+    expect(dialog.showSaveDialog).not.toHaveBeenCalled();
+    expect(fs.writeFile).not.toHaveBeenCalled();
+  });
+
+  it('writes an OBJ export, MTL, and textures through the native Save dialog', async () => {
+    const { fs, files, encodings } = createFs();
+    const dialog: ProjectFileDialog = {
+      showOpenDialog: vi.fn(),
+      showSaveDialog: vi.fn(async () => ({ canceled: false, filePath: 'C:\\Exports\\House' })),
+    };
+
+    await expect(
+      saveExportFiles('window', dialog, fs, {
+        format: 'obj',
+        suggestedName: 'Room.obj',
+        main: { encoding: 'utf8', data: 'mtllib Room.mtl\no Box\n' },
+        extras: [
+          { filename: 'Room.mtl', encoding: 'utf8', data: 'newmtl Brick\nmap_Kd Brick.png\n' },
+          { filename: 'Brick.png', encoding: 'base64', data: 'iVBORw0KGgo=' },
+        ],
+      }),
+    ).resolves.toEqual({
+      path: 'C:\\Exports\\House.obj',
+      directory: 'C:\\Exports',
+      files: ['C:\\Exports\\House.obj', 'C:\\Exports\\Room.mtl', 'C:\\Exports\\Brick.png'],
+    });
+    expect(dialog.showSaveDialog).toHaveBeenCalledWith(
+      'window',
+      expect.objectContaining({
+        title: 'Export Model',
+        defaultPath: 'Room.obj',
+        filters: [{ name: 'OBJ Model', extensions: ['obj'] }],
+      }),
+    );
+    expect(files.get('C:\\Exports\\House.obj')).toBe('mtllib Room.mtl\no Box\n');
+    expect(files.get('C:\\Exports\\Room.mtl')).toContain('map_Kd Brick.png');
+    expect(files.get('C:\\Exports\\Brick.png')).toBe('iVBORw0KGgo=');
+    expect(encodings.get('C:\\Exports\\House.obj')).toBe('utf8');
+    expect(encodings.get('C:\\Exports\\Brick.png')).toBe('base64');
+  });
+
+  it('writes every map file inside a newly selected export folder', async () => {
+    const { fs, files } = createFs();
+    const dialog: ProjectFileDialog = {
+      showOpenDialog: vi.fn(),
+      showSaveDialog: vi.fn(async () => ({
+        canceled: false,
+        filePath: 'C:\\Exports\\New Folder\\Models\\House.obj',
+      })),
+    };
+
+    await expect(
+      saveExportFiles('window', dialog, fs, {
+        format: 'obj',
+        suggestedName: 'House.obj',
+        main: { encoding: 'utf8', data: 'mtllib House.mtl\no Box\n' },
+        extras: [
+          { filename: 'House.mtl', encoding: 'utf8', data: 'newmtl Brick\n' },
+          { filename: 'Brick_Base.png', encoding: 'base64', data: 'AAAA' },
+          { filename: 'Brick_Normal.png', encoding: 'base64', data: 'BBBB' },
+          { filename: 'Brick_Roughness.png', encoding: 'base64', data: 'CCCC' },
+          { filename: 'Brick_Metalness.png', encoding: 'base64', data: 'DDDD' },
+          { filename: 'Brick_AO.png', encoding: 'base64', data: 'EEEE' },
+          { filename: 'Brick_Height.png', encoding: 'base64', data: 'FFFF' },
+        ],
+      }),
+    ).resolves.toEqual({
+      path: 'C:\\Exports\\New Folder\\Models\\House.obj',
+      directory: 'C:\\Exports\\New Folder\\Models',
+      files: [
+        'C:\\Exports\\New Folder\\Models\\House.obj',
+        'C:\\Exports\\New Folder\\Models\\House.mtl',
+        'C:\\Exports\\New Folder\\Models\\Brick_Base.png',
+        'C:\\Exports\\New Folder\\Models\\Brick_Normal.png',
+        'C:\\Exports\\New Folder\\Models\\Brick_Roughness.png',
+        'C:\\Exports\\New Folder\\Models\\Brick_Metalness.png',
+        'C:\\Exports\\New Folder\\Models\\Brick_AO.png',
+        'C:\\Exports\\New Folder\\Models\\Brick_Height.png',
+      ],
+    });
+    expect(files.get('C:\\Exports\\New Folder\\Models\\Brick_Normal.png')).toBe('BBBB');
+    expect(files.get('C:\\Exports\\New Folder\\Models\\Brick_Height.png')).toBe('FFFF');
+    expect([...files.keys()].every((key) => key.startsWith('C:\\Exports\\New Folder\\Models\\'))).toBe(
+      true,
+    );
+  });
+
+  it('writes an FBX export and texture to the chosen .fbx filename', async () => {
+    const { fs, files, encodings } = createFs();
+    const dialog: ProjectFileDialog = {
+      showOpenDialog: vi.fn(),
+      showSaveDialog: vi.fn(async () => ({ canceled: false, filePath: 'C:\\Exports\\House.fbx' })),
+    };
+
+    await expect(
+      saveExportFiles('window', dialog, fs, {
+        format: 'fbx',
+        suggestedName: 'Room.fbx',
+        main: { encoding: 'base64', data: 'S2F5ZGFyYQ==' },
+        extras: [{ filename: 'Brick.png', encoding: 'base64', data: 'iVBORw0KGgo=' }],
+      }),
+    ).resolves.toEqual({
+      path: 'C:\\Exports\\House.fbx',
+      directory: 'C:\\Exports',
+      files: ['C:\\Exports\\House.fbx', 'C:\\Exports\\Brick.png'],
+    });
+    expect(dialog.showSaveDialog).toHaveBeenCalledWith(
+      'window',
+      expect.objectContaining({
+        title: 'Export Model',
+        defaultPath: 'Room.fbx',
+        filters: [{ name: 'FBX Model', extensions: ['fbx'] }],
+      }),
+    );
+    expect(files.get('C:\\Exports\\House.fbx')).toBe('S2F5ZGFyYQ==');
+    expect(encodings.get('C:\\Exports\\House.fbx')).toBe('base64');
+    expect(encodings.get('C:\\Exports\\Brick.png')).toBe('base64');
+  });
+
+  it('returns null without writing files when the export Save dialog is cancelled', async () => {
+    const { fs } = createFs();
+    const dialog: ProjectFileDialog = {
+      showOpenDialog: vi.fn(),
+      showSaveDialog: vi.fn(async () => ({ canceled: true })),
+    };
+
+    await expect(
+      saveExportFiles('window', dialog, fs, {
+        format: 'obj',
+        suggestedName: 'Room.obj',
+        main: { encoding: 'utf8', data: 'o Box' },
+        extras: [{ filename: 'Room.mtl', encoding: 'utf8', data: 'newmtl Red' }],
+      }),
+    ).resolves.toBeNull();
+    expect(fs.writeFile).not.toHaveBeenCalled();
+  });
+
+  it('rejects an export with an unsafe extra file name before opening a dialog', async () => {
+    const { fs } = createFs();
+    const dialog: ProjectFileDialog = {
+      showOpenDialog: vi.fn(),
+      showSaveDialog: vi.fn(),
+    };
+
+    await expect(
+      saveExportFiles('window', dialog, fs, {
+        format: 'obj',
+        suggestedName: 'Room.obj',
+        main: { encoding: 'utf8', data: 'o Box' },
+        extras: [{ filename: '..\\evil.png', encoding: 'base64', data: 'AAAA' }],
+      }),
+    ).rejects.toThrow('The export request is not valid.');
+    expect(dialog.showSaveDialog).not.toHaveBeenCalled();
+    expect(fs.writeFile).not.toHaveBeenCalled();
+  });
+
+  it('rejects an export with an unknown format or missing main data', async () => {
+    const { fs } = createFs();
+    const dialog: ProjectFileDialog = {
+      showOpenDialog: vi.fn(),
+      showSaveDialog: vi.fn(),
+    };
+
+    await expect(
+      saveExportFiles('window', dialog, fs, {
+        format: 'stl' as 'obj',
+        main: { encoding: 'utf8', data: 'solid' },
+      }),
+    ).rejects.toThrow('The export request is not valid.');
+    await expect(
+      saveExportFiles('window', dialog, fs, {
+        format: 'obj',
+        main: { encoding: 'binary' as 'utf8', data: 'o Box' },
+      }),
+    ).rejects.toThrow('The export request is not valid.');
+    expect(dialog.showSaveDialog).not.toHaveBeenCalled();
+    expect(fs.writeFile).not.toHaveBeenCalled();
+  });
+});

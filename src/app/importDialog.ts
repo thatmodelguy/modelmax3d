@@ -1,0 +1,314 @@
+import { detectTextureSets } from '../core/textureImport';
+import {
+  TEXTURE_MAP_KEYS,
+  TEXTURE_MAP_LABELS,
+  type TextureEntry,
+  type TextureFiles,
+  type TextureMapKey,
+  type TexturePalette,
+  type TextureUrls,
+} from '../view/textures';
+import { ALL_CATEGORY, COLORS_CATEGORY, DEFAULT_TEXTURE_CATEGORY } from './texturePanel';
+import {
+  applyTileUnitInput,
+  clampTileSize,
+  formatTileSize,
+  fromDisplayTileSize,
+  tileUnitSuffix,
+  type TileUnit,
+} from './textureUnits';
+
+export interface ImportSetState {
+  name: string;
+  category: string;
+  maps: Partial<Record<TextureMapKey, number>>;
+  /** Tile width in model inches. */
+  tileWidth: number;
+  /** Tile height in model inches. */
+  tileHeight: number;
+  lockTile: boolean;
+  unit: TileUnit;
+}
+
+export interface ImportDialogState {
+  files: File[];
+  sets: ImportSetState[];
+}
+
+/** Data and actions the texture import dialog needs from the app. */
+export interface ImportDialogHost {
+  importDialog: HTMLElement;
+  importFilesInput: HTMLInputElement;
+  importSetsEl: HTMLElement;
+  importErrorEl: HTMLElement;
+  palette: TexturePalette;
+  state: ImportDialogState;
+  activeCategory: string;
+  setActiveCategory(category: string): void;
+  setActiveMaterialId(id: string): void;
+  ensureCustomCategory(raw: string): string;
+  persistTextureEntry(entry: TextureEntry): void;
+  updateCategoryOptions(): void;
+  updateTexturePaletteUI(): void;
+  rebuild(): void;
+  setTexturePanelOpen(open: boolean): void;
+}
+
+function newTextureId(): string {
+  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `tex-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export function openImportDialog(host: ImportDialogHost): void {
+  host.state.files = [];
+  host.state.sets = [];
+  host.importFilesInput.value = '';
+  host.importSetsEl.replaceChildren();
+  host.importErrorEl.textContent = '';
+  host.updateCategoryOptions();
+  host.importDialog.classList.remove('hidden');
+}
+
+export function closeImportDialog(host: ImportDialogHost): void {
+  host.importDialog.classList.add('hidden');
+}
+
+export function previewImportFiles(host: ImportDialogHost): void {
+  const files = [...(host.importFilesInput.files ?? [])];
+  host.state.files = files;
+  if (files.length === 0) {
+    host.state.sets = [];
+    renderImportSets(host);
+    return;
+  }
+  const detected = detectTextureSets(files.map((file) => file.name));
+  const defaultCategory =
+    host.activeCategory === ALL_CATEGORY || host.activeCategory === COLORS_CATEGORY
+      ? DEFAULT_TEXTURE_CATEGORY
+      : host.activeCategory;
+  host.state.sets = detected.map((set) => ({
+    name: set.name,
+    category: defaultCategory,
+    maps: { ...set.maps },
+    tileWidth: 24,
+    tileHeight: 24,
+    lockTile: true,
+    unit: 'in',
+  }));
+  host.importErrorEl.textContent = '';
+  renderImportSets(host);
+}
+
+export function renderImportSets(host: ImportDialogHost): void {
+  const importFiles = host.state.files;
+  const importSets = host.state.sets;
+  host.importSetsEl.replaceChildren();
+  const option = (value: string, label: string): HTMLOptionElement => {
+    const el = document.createElement('option');
+    el.value = value;
+    el.textContent = label;
+    return el;
+  };
+  if (importSets.length === 0) {
+    const empty = document.createElement('p');
+    empty.className = 'import-empty';
+    empty.textContent = 'Choose image files to detect texture maps.';
+    host.importSetsEl.appendChild(empty);
+    return;
+  }
+  importSets.forEach((state, index) => {
+    const card = document.createElement('div');
+    card.className = 'import-set';
+    const head = document.createElement('div');
+    head.className = 'import-set-head';
+    const nameInput = document.createElement('input');
+    nameInput.type = 'text';
+    nameInput.className = 'import-name';
+    nameInput.value = state.name;
+    nameInput.placeholder = `Texture ${index + 1}`;
+    nameInput.setAttribute('aria-label', 'Texture name');
+    nameInput.addEventListener('input', () => {
+      state.name = nameInput.value;
+    });
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'import-remove';
+    remove.textContent = 'Remove';
+    remove.addEventListener('click', () => {
+      importSets.splice(index, 1);
+      renderImportSets(host);
+    });
+    head.append(nameInput, remove);
+    card.appendChild(head);
+
+    const tileRow = document.createElement('div');
+    tileRow.className = 'import-tile-row';
+    const widthLabel = document.createElement('label');
+    const widthCaption = document.createElement('span');
+    widthCaption.textContent = `Width (${tileUnitSuffix(state.unit)})`;
+    const widthInput = document.createElement('input');
+    widthInput.type = 'number';
+    applyTileUnitInput(widthInput, state.unit);
+    widthInput.value = formatTileSize(state.tileWidth, state.unit);
+    widthLabel.append(widthCaption, widthInput);
+    const heightLabel = document.createElement('label');
+    const heightCaption = document.createElement('span');
+    heightCaption.textContent = `Height (${tileUnitSuffix(state.unit)})`;
+    const heightInput = document.createElement('input');
+    heightInput.type = 'number';
+    applyTileUnitInput(heightInput, state.unit);
+    heightInput.value = formatTileSize(state.tileHeight, state.unit);
+    heightLabel.append(heightCaption, heightInput);
+    const unitLabel = document.createElement('label');
+    unitLabel.textContent = 'Units';
+    const unitSelect = document.createElement('select');
+    unitSelect.appendChild(option('in', 'Inches'));
+    unitSelect.appendChild(option('ft', 'Feet'));
+    unitSelect.value = state.unit;
+    unitLabel.appendChild(unitSelect);
+    const lockLabel = document.createElement('label');
+    lockLabel.className = 'import-lock';
+    const lockInput = document.createElement('input');
+    lockInput.type = 'checkbox';
+    lockInput.checked = state.lockTile;
+    lockLabel.append(lockInput, document.createTextNode(' Lock'));
+    widthInput.addEventListener('input', () => {
+      const value = clampTileSize(
+        fromDisplayTileSize(widthInput.valueAsNumber, state.unit),
+        state.tileWidth,
+      );
+      state.tileWidth = value;
+      if (state.lockTile) {
+        state.tileHeight = value;
+        heightInput.value = formatTileSize(value, state.unit);
+      }
+    });
+    heightInput.addEventListener('input', () => {
+      const value = clampTileSize(
+        fromDisplayTileSize(heightInput.valueAsNumber, state.unit),
+        state.tileHeight,
+      );
+      state.tileHeight = value;
+      if (state.lockTile) {
+        state.tileWidth = value;
+        widthInput.value = formatTileSize(value, state.unit);
+      }
+    });
+    lockInput.addEventListener('change', () => {
+      state.lockTile = lockInput.checked;
+      if (state.lockTile) {
+        state.tileHeight = state.tileWidth;
+        heightInput.value = formatTileSize(state.tileWidth, state.unit);
+      }
+    });
+    unitSelect.addEventListener('change', () => {
+      state.unit = unitSelect.value === 'ft' ? 'ft' : 'in';
+      widthInput.value = formatTileSize(state.tileWidth, state.unit);
+      heightInput.value = formatTileSize(state.tileHeight, state.unit);
+      widthCaption.textContent = `Width (${tileUnitSuffix(state.unit)})`;
+      heightCaption.textContent = `Height (${tileUnitSuffix(state.unit)})`;
+      applyTileUnitInput(widthInput, state.unit);
+      applyTileUnitInput(heightInput, state.unit);
+    });
+    tileRow.append(widthLabel, heightLabel, unitLabel, lockLabel);
+    card.appendChild(tileRow);
+
+    const categoryLabel = document.createElement('label');
+    categoryLabel.className = 'import-category';
+    categoryLabel.textContent = 'Category';
+    const categoryInput = document.createElement('input');
+    categoryInput.type = 'text';
+    categoryInput.className = 'import-category-input';
+    categoryInput.setAttribute('list', 'importCategoryOptions');
+    categoryInput.value = state.category;
+    categoryInput.placeholder = DEFAULT_TEXTURE_CATEGORY;
+    categoryInput.addEventListener('input', () => {
+      state.category = categoryInput.value;
+    });
+    categoryLabel.appendChild(categoryInput);
+    card.appendChild(categoryLabel);
+
+    const mapsGrid = document.createElement('div');
+    mapsGrid.className = 'import-maps';
+    for (const key of TEXTURE_MAP_KEYS) {
+      const label = document.createElement('label');
+      label.textContent = `${TEXTURE_MAP_LABELS[key]}${key === 'baseColor' ? ' *' : ''}`;
+      const select = document.createElement('select');
+      select.appendChild(option('', 'None'));
+      importFiles.forEach((file, fileIndex) => {
+        select.appendChild(option(String(fileIndex), file.name));
+      });
+      const current = state.maps[key];
+      select.value = current === undefined ? '' : String(current);
+      select.addEventListener('change', () => {
+        if (select.value === '') delete state.maps[key];
+        else state.maps[key] = Number(select.value);
+      });
+      label.appendChild(select);
+      mapsGrid.appendChild(label);
+    }
+    card.appendChild(mapsGrid);
+    host.importSetsEl.appendChild(card);
+  });
+}
+
+export function confirmImportDialog(host: ImportDialogHost): void {
+  const importSets = host.state.sets;
+  const importFiles = host.state.files;
+  if (importSets.length === 0) {
+    host.importErrorEl.textContent = 'Choose one or more texture images first.';
+    return;
+  }
+  const missingBase = importSets.find((state) => {
+    const index = state.maps.baseColor;
+    return index === undefined || !importFiles[index];
+  });
+  if (missingBase) {
+    host.importErrorEl.textContent = `Choose a base color image for "${missingBase.name || 'texture'}".`;
+    return;
+  }
+  const created: string[] = [];
+  const createdCategories = new Set<string>();
+  for (const state of importSets) {
+    const files: Partial<Record<TextureMapKey, Blob>> = {};
+    const urls = {} as TextureUrls;
+    for (const key of TEXTURE_MAP_KEYS) {
+      const fileIndex = state.maps[key];
+      if (fileIndex === undefined) continue;
+      const file = importFiles[fileIndex];
+      if (!file) continue;
+      files[key] = file;
+      urls[key] = URL.createObjectURL(file);
+    }
+    if (!files.baseColor || !urls.baseColor) continue;
+    const id = newTextureId();
+    const name = state.name.trim() || 'Texture';
+    const category = host.ensureCustomCategory(state.category);
+    const tileWidth = clampTileSize(state.tileWidth, 24);
+    const tileHeight = state.lockTile ? tileWidth : clampTileSize(state.tileHeight, 24);
+    const entry = host.palette.addTexture({
+      kind: 'texture',
+      id,
+      name,
+      category,
+      tileWidth,
+      tileHeight,
+      lockTile: state.lockTile,
+      urls,
+      files: files as TextureFiles,
+    });
+    created.push(id);
+    createdCategories.add(category);
+    host.persistTextureEntry(entry);
+  }
+  if (created.length === 0) return;
+  host.setActiveMaterialId(created[created.length - 1]);
+  host.setActiveCategory(
+    createdCategories.size === 1 ? [...createdCategories][0] : ALL_CATEGORY,
+  );
+  closeImportDialog(host);
+  host.updateTexturePaletteUI();
+  host.rebuild();
+  host.setTexturePanelOpen(true);
+}

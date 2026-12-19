@@ -1,0 +1,432 @@
+import { describe, expect, it } from 'vitest';
+import { PerspectiveCamera, Ray, Vector3 } from 'three';
+import type { App } from '../src/app';
+import { eraseGeometry } from '../src/core/erase';
+import { projectToScreen, rayFromClient, type Viewport } from '../src/core/infer';
+import { ModelIndex } from '../src/core/indexing';
+import { Model, edgeKey, type LooseEdge } from '../src/core/model';
+import { addBox, addLooseEdge } from '../src/core/ops';
+import { EraserTool } from '../src/tools/eraser';
+import { emptySelection, type SelectionView } from '../src/view/view';
+
+const V = (x: number, y: number, z: number) => new Vector3(x, y, z);
+
+function makeBox(w = 24, d = 36, h = 48): Model {
+  const m = new Model();
+  addBox(m, V(0, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), w, d, h);
+  m.prune();
+  return m;
+}
+
+function addRect(m: Model, ids: number[]): number {
+  return m.addFace([ids]);
+}
+
+function needsEdge(model: Model, a: number, b: number): boolean {
+  const key = edgeKey(a, b);
+  return model.looseEdges.some(([x, y]) => edgeKey(x, y) === key)
+    || [...model.faces.values()].some((f) =>
+      f.loops.some((loop) =>
+        loop.some((x, i) => edgeKey(x, loop[(i + 1) % loop.length]) === key),
+      ),
+    );
+}
+
+function hasVertex(model: Model, x: number, y: number, z: number): boolean {
+  return [...model.vertices.values()].some((v) => Math.hypot(v.x - x, v.y - y, v.z - z) < 1e-4);
+}
+
+function topFaceId(model: Model): number {
+  for (const f of model.faces.values()) {
+    if (model.faceNormal(f).dot(V(0, 0, 1)) > 0.99) return f.id;
+  }
+  throw new Error('top face not found');
+}
+
+describe('erase geometry', () => {
+  it('removes loose edges and prunes unused vertices', () => {
+    const m = new Model();
+    const a = m.addVertex(V(0, 0, 0));
+    const b = m.addVertex(V(12, 0, 0));
+    const c = m.addVertex(V(12, 12, 0));
+    addLooseEdge(m, a, b);
+    addLooseEdge(m, b, c);
+    m.prune();
+
+    eraseGeometry(m, { edges: [[a, b]] });
+
+    expect(m.looseEdges).toHaveLength(1);
+    expect(needsEdge(m, b, c)).toBe(true);
+    expect(hasVertex(m, 0, 0, 0)).toBe(false);
+    expect(m.vertices.size).toBe(2);
+  });
+
+  it('removes a clicked face and its now-unused vertices', () => {
+    const m = new Model();
+    const a = m.addVertex(V(0, 0, 0));
+    const b = m.addVertex(V(24, 0, 0));
+    const c = m.addVertex(V(24, 24, 0));
+    const d = m.addVertex(V(0, 24, 0));
+    const id = addRect(m, [a, b, c, d]);
+    m.prune();
+
+    eraseGeometry(m, { faces: [id] });
+
+    expect(m.faces.size).toBe(0);
+    expect(m.looseEdges).toHaveLength(0);
+    expect(m.vertices.size).toBe(0);
+  });
+
+  it('removes only the clicked face of a box', () => {
+    const m = makeBox();
+    const top = topFaceId(m);
+
+    eraseGeometry(m, { faces: [top] });
+
+    expect(m.faces.size).toBe(5);
+    expect(m.faces.has(top)).toBe(false);
+    expect(m.looseEdges).toHaveLength(0);
+    expect(m.vertices.size).toBe(8);
+  });
+
+  it('erases an edge and the two faces that use it', () => {
+    const m = makeBox();
+    const top = m.faces.get(topFaceId(m))!;
+    const loop = top.loops[0];
+    const a = loop[0];
+    const b = loop[1];
+
+    eraseGeometry(m, { edges: [[a, b]] });
+
+    expect(m.faces.size).toBe(4);
+    expect(m.looseEdges).toHaveLength(0);
+    expect(m.vertices.size).toBe(8);
+    const normals = [...m.faces.values()].map((f) => m.faceNormal(f));
+    expect(normals.some((n) => n.z > 0.99)).toBe(false);
+    expect(normals.some((n) => n.y < -0.99)).toBe(false);
+  });
+
+  it('cleans up a whole set of dragged edge targets in one pass', () => {
+    const m = makeBox();
+    const top = m.faces.get(topFaceId(m))!;
+    const loop = top.loops[0];
+    const edges: [number, number][] = loop.map((id, i) => [id, loop[(i + 1) % loop.length]]);
+
+    eraseGeometry(m, { edges });
+
+    expect(m.faces.size).toBe(1);
+    expect(m.looseEdges).toHaveLength(0);
+    expect(m.vertices.size).toBe(4);
+  });
+
+  it('merges two coplanar faces when their shared edge is erased', () => {
+    const m = new Model();
+    const a = m.addVertex(V(0, 0, 0));
+    const b = m.addVertex(V(24, 0, 0));
+    const c = m.addVertex(V(24, 24, 0));
+    const d = m.addVertex(V(0, 24, 0));
+    const e = m.addVertex(V(48, 0, 0));
+    const f = m.addVertex(V(48, 24, 0));
+    addRect(m, [a, b, c, d]);
+    addRect(m, [b, e, f, c]);
+    m.prune();
+
+    eraseGeometry(m, { edges: [[b, c]] });
+
+    expect(m.faces.size).toBe(1);
+    expect(new ModelIndex(m).faces.get([...m.faces.keys()][0])!.area).toBeCloseTo(48 * 24, 4);
+    expect(m.looseEdges).toHaveLength(0);
+    expect(needsEdge(m, b, c)).toBe(false);
+    expect(hasVertex(m, 24, 0, 0)).toBe(false);
+    expect(hasVertex(m, 24, 24, 0)).toBe(false);
+    expect(m.vertices.size).toBe(4);
+  });
+
+  it('removes faces that depend on an edge even when a clicked face is also in the stroke', () => {
+    const m = makeBox();
+    const topId = topFaceId(m);
+    const top = m.faces.get(topId)!;
+    const [a, b] = [top.loops[0][0], top.loops[0][1]];
+
+    eraseGeometry(m, { faces: [topId], edges: [[a, b]] });
+
+    expect(m.faces.size).toBe(4);
+    expect(m.looseEdges).toHaveLength(0);
+  });
+});
+
+function makeMockApp(model: Model = makeBox(), width = 800, height = 600) {
+  const camera = new PerspectiveCamera(45, width / height, 0.1, 10000);
+  camera.up.set(0, 0, 1);
+  camera.position.set(130, -170, 130);
+  camera.lookAt(0, 0, 0);
+  camera.updateProjectionMatrix();
+  camera.updateMatrixWorld();
+  const vp: Viewport = { camera, left: 0, top: 0, width, height };
+  const ray = new Ray();
+  const state = {
+    model,
+    index: new ModelIndex(model),
+    selection: emptySelection() as SelectionView,
+    viewSelection: emptySelection() as SelectionView,
+    hoverFaceId: null as number | null,
+    hoverEdge: null as LooseEdge | null,
+    commits: [] as string[],
+  };
+
+  const app = {
+    get model() {
+      return state.model;
+    },
+    get index() {
+      return state.index;
+    },
+    get selection() {
+      return state.selection;
+    },
+    mouse: { x: 0, y: 0 },
+    ray,
+    localCamera: camera,
+    get vp() {
+      return vp;
+    },
+    view: {
+      camera,
+      setHoverFace(_index: ModelIndex, id: number | null) {
+        state.hoverFaceId = id;
+      },
+      setHoverEdge(_index: ModelIndex, edge: LooseEdge | null) {
+        state.hoverEdge = edge ? [edge[0], edge[1]] : null;
+      },
+      setSelection(_index: ModelIndex, selection: SelectionView) {
+        state.viewSelection = {
+          faces: [...selection.faces],
+          edges: selection.edges.map(([a, b]) => [a, b]),
+        };
+      },
+    },
+    commit(label: string, fn: (m: Model) => void): boolean {
+      state.commits.push(label);
+      const before = state.model.serialize();
+      const next = state.model.clone();
+      fn(next);
+      next.prune();
+      if (next.serialize() === before) return false;
+      state.model = next;
+      state.index = new ModelIndex(next);
+      state.selection = emptySelection();
+      state.viewSelection = emptySelection();
+      return true;
+    },
+  };
+
+  const setCursor = (world: Vector3): void => {
+    const p = projectToScreen(world, camera, vp);
+    app.mouse.x = p.x;
+    app.mouse.y = p.y;
+    rayFromClient(p.x, p.y, camera, vp, ray);
+  };
+
+  return { app: app as unknown as App, state, setCursor, camera, vp, ray };
+}
+
+function click(
+  tool: EraserTool,
+  app: App,
+  setCursor: (world: Vector3) => void,
+  world: Vector3,
+): void {
+  setCursor(world);
+  tool.onMove(app);
+  tool.onPointerDown(app);
+  tool.onPointerUp(app);
+}
+
+function drag(
+  tool: EraserTool,
+  app: App,
+  setCursor: (world: Vector3) => void,
+  from: Vector3,
+  to: Vector3,
+  steps = 12,
+): void {
+  setCursor(from);
+  tool.onMove(app);
+  tool.onPointerDown(app);
+  for (let i = 1; i <= steps; i++) {
+    setCursor(from.clone().lerp(to, i / steps));
+    tool.onMove(app);
+  }
+  tool.onPointerUp(app);
+}
+
+describe('Eraser tool', () => {
+  it('highlights a hovered edge or face and clears the highlight', () => {
+    const { app, state, setCursor } = makeMockApp();
+    const tool = new EraserTool();
+    tool.activate(app);
+
+    setCursor(V(12, 0, 48));
+    tool.onMove(app);
+    expect(state.hoverEdge).not.toBeNull();
+    expect(state.hoverFaceId).toBeNull();
+
+    setCursor(V(12, 18, 48));
+    tool.onMove(app);
+    expect(state.hoverEdge).toBeNull();
+    expect(state.hoverFaceId).toBe(topFaceId(state.model));
+
+    app.mouse.x = 5;
+    app.mouse.y = 5;
+    rayFromClient(5, 5, app.view.camera, app.vp, app.ray);
+    tool.onMove(app);
+    expect(state.hoverEdge).toBeNull();
+    expect(state.hoverFaceId).toBeNull();
+
+    setCursor(V(12, 0, 48));
+    tool.onMove(app);
+    tool.deactivate(app);
+    expect(state.hoverEdge).toBeNull();
+    expect(state.hoverFaceId).toBeNull();
+  });
+
+  it('erases a clicked edge and the two faces around it in one commit', () => {
+    const { app, state, setCursor } = makeMockApp();
+    const tool = new EraserTool();
+    tool.activate(app);
+
+    click(tool, app, setCursor, V(12, 0, 48));
+
+    expect(state.commits).toEqual(['Erase']);
+    expect(state.model.faces.size).toBe(4);
+    expect(state.model.looseEdges).toHaveLength(0);
+    expect(state.model.vertices.size).toBe(8);
+  });
+
+  it('erases a clicked face only and shows it as pending before release', () => {
+    const { app, state, setCursor } = makeMockApp();
+    const tool = new EraserTool();
+    tool.activate(app);
+    const top = topFaceId(state.model);
+
+    setCursor(V(12, 18, 48));
+    tool.onMove(app);
+    tool.onPointerDown(app);
+    expect(state.viewSelection.faces).toEqual([top]);
+    expect(state.model.faces.size).toBe(6);
+    tool.onPointerUp(app);
+
+    expect(state.commits).toEqual(['Erase']);
+    expect(state.model.faces.size).toBe(5);
+    expect(state.model.faces.has(top)).toBe(false);
+    expect(state.model.looseEdges).toHaveLength(0);
+  });
+
+  it('erases a standalone face cleanly on click', () => {
+    const m = new Model();
+    const a = m.addVertex(V(0, 0, 0));
+    const b = m.addVertex(V(24, 0, 0));
+    const c = m.addVertex(V(24, 24, 0));
+    const d = m.addVertex(V(0, 24, 0));
+    addRect(m, [a, b, c, d]);
+    m.prune();
+    const { app, state, setCursor } = makeMockApp(m);
+    const tool = new EraserTool();
+    tool.activate(app);
+
+    click(tool, app, setCursor, V(12, 12, 0));
+
+    expect(state.commits).toEqual(['Erase']);
+    expect(state.model.faces.size).toBe(0);
+    expect(state.model.looseEdges).toHaveLength(0);
+    expect(state.model.vertices.size).toBe(0);
+  });
+
+  it('erases several loose edges along a drag path in one commit', () => {
+    const m = new Model();
+    const edgeIds: number[][] = [];
+    for (const y of [0, 12, 24, 48]) {
+      const a = m.addVertex(V(0, y, 0));
+      const b = m.addVertex(V(24, y, 0));
+      addLooseEdge(m, a, b);
+      edgeIds.push([a, b]);
+    }
+    m.prune();
+    const { app, state, setCursor } = makeMockApp(m);
+    const tool = new EraserTool();
+    tool.activate(app);
+
+    drag(tool, app, setCursor, V(12, -12, 0), V(12, 36, 0));
+
+    expect(state.commits).toEqual(['Erase']);
+    expect(state.model.looseEdges).toHaveLength(1);
+    expect(state.model.looseEdges[0]).toEqual(edgeIds[3]);
+    expect(state.model.vertices.size).toBe(2);
+    expect(state.model.vertices.has(edgeIds[0][0])).toBe(false);
+    expect(state.model.vertices.has(edgeIds[1][0])).toBe(false);
+    expect(state.model.vertices.has(edgeIds[2][0])).toBe(false);
+  });
+
+  it('erases faces crossed by a drag in one commit', () => {
+    const { app, state, setCursor } = makeMockApp();
+    const tool = new EraserTool();
+    tool.activate(app);
+
+    drag(tool, app, setCursor, V(12, 18, 48), V(12, 0, 24));
+
+    expect(state.commits).toEqual(['Erase']);
+    expect(state.model.faces.size).toBe(4);
+    expect(state.model.looseEdges).toHaveLength(0);
+  });
+
+  it('cancels a drag on Escape and changes nothing', () => {
+    const { app, state, setCursor } = makeMockApp();
+    const tool = new EraserTool();
+    tool.activate(app);
+
+    setCursor(V(12, 0, 48));
+    tool.onMove(app);
+    tool.onPointerDown(app);
+    expect(state.viewSelection.edges).toHaveLength(1);
+
+    tool.onCancel(app);
+    expect(state.viewSelection.faces).toHaveLength(0);
+    expect(state.viewSelection.edges).toHaveLength(0);
+    expect(state.hoverFaceId).toBeNull();
+    expect(state.hoverEdge).toBeNull();
+
+    tool.onPointerUp(app);
+    expect(state.commits).toHaveLength(0);
+    expect(state.model.faces.size).toBe(6);
+  });
+
+  it('does nothing when clicking empty space', () => {
+    const { app, state } = makeMockApp();
+    const tool = new EraserTool();
+    tool.activate(app);
+
+    app.mouse.x = 5;
+    app.mouse.y = 5;
+    rayFromClient(5, 5, app.view.camera, app.vp, app.ray);
+    tool.onMove(app);
+    tool.onPointerDown(app);
+    tool.onPointerUp(app);
+
+    expect(state.commits).toHaveLength(0);
+    expect(state.model.faces.size).toBe(6);
+    expect(state.viewSelection.faces).toHaveLength(0);
+    expect(state.viewSelection.edges).toHaveLength(0);
+  });
+
+  it('keeps the hidden left face when dragging from the top center to the front center', () => {
+    const { app, state, setCursor } = makeMockApp(makeBox(24, 24, 48), 582, 1292);
+    const tool = new EraserTool();
+    tool.activate(app);
+
+    drag(tool, app, setCursor, V(12, 12, 48), V(12, 0, 24), 30);
+
+    expect(state.model.faces.size).toBe(4);
+    const normals = [...state.model.faces.values()].map((f) => state.model.faceNormal(f));
+    expect(normals.some((n) => n.x < -0.99)).toBe(true);
+  });
+});

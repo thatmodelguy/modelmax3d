@@ -1,0 +1,489 @@
+import { describe, expect, it } from 'vitest';
+import { PerspectiveCamera, Ray, Vector3 } from 'three';
+import type { App } from '../src/app';
+import { pointSnap, rayFromClient, type SnapResult, type Viewport } from '../src/core/infer';
+import { ModelIndex } from '../src/core/indexing';
+import { Model } from '../src/core/model';
+import { addBox } from '../src/core/ops';
+import { clampPushDistance, snapPushPullDistance } from '../src/core/pushpull';
+import { PushPullTool } from '../src/tools/pushpull';
+
+const V = (x: number, y: number, z: number) => new Vector3(x, y, z);
+
+function makeBox(w = 24, d = 36, h = 48): Model {
+  const m = new Model();
+  addBox(m, V(0, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), w, d, h);
+  m.prune();
+  return m;
+}
+
+function volume(model: Model): number {
+  const index = new ModelIndex(model);
+  let v = 0;
+  for (const t of index.tris) {
+    v += t.a.dot(new Vector3().crossVectors(t.b, t.c)) / 6;
+  }
+  return v;
+}
+
+function mockApp(model: Model, gridSnap: boolean, gridStep = 12) {
+  const camera = new PerspectiveCamera(45, 800 / 600, 0.1, 10000);
+  camera.up.set(0, 0, 1);
+  camera.position.set(180, -500, 400);
+  camera.lookAt(180, 60, 80);
+  camera.updateProjectionMatrix();
+  camera.updateMatrixWorld();
+  const vp: Viewport = { camera, left: 0, top: 0, width: 800, height: 600 };
+  const state = {
+    ghost: null as ModelIndex | null,
+    lastSnap: null as SnapResult | null,
+    lastTip: null as string | null,
+    badge: null as string | null,
+  };
+  const app: {
+    model: Model;
+    index: ModelIndex;
+    ray: Ray;
+    localCamera: PerspectiveCamera;
+    mouse: { x: number; y: number };
+    gridSnap: boolean;
+    gridStep: number;
+    view: {
+      camera: PerspectiveCamera;
+      setGhost(ghost: ModelIndex | null): void;
+      setHoverFace(index: ModelIndex, id: number | null): void;
+    };
+    readonly vp: Viewport;
+    showSnap(snap: SnapResult | null): void;
+    hideSnap(): void;
+    showTip(text: string): void;
+    hideTip(): void;
+    showModifierBadge(symbol: string): void;
+    hideModifierBadge(): void;
+    commit(label: string, fn: (m: Model) => void): boolean;
+  } = {
+    model,
+    index: new ModelIndex(model),
+    ray: new Ray(),
+    localCamera: camera,
+    mouse: { x: 0, y: 0 },
+    gridSnap,
+    gridStep,
+    view: {
+      camera,
+      setGhost(ghost) {
+        state.ghost = ghost;
+      },
+      setHoverFace() {},
+    },
+    get vp() {
+      return vp;
+    },
+    showSnap(snap) {
+      state.lastSnap = snap;
+    },
+    hideSnap() {
+      state.lastSnap = null;
+    },
+    showTip(text) {
+      state.lastTip = text;
+    },
+    hideTip() {
+      state.lastTip = null;
+    },
+    showModifierBadge(symbol) {
+      state.badge = symbol;
+    },
+    hideModifierBadge() {
+      state.badge = null;
+    },
+    commit(_label, fn) {
+      const next = app.model.clone();
+      fn(next);
+      next.prune();
+      const before = app.model.serialize();
+      const after = next.serialize();
+      if (before === after) return false;
+      app.model = next;
+      app.index = new ModelIndex(next);
+      return true;
+    },
+  };
+  const setCursor = (world: Vector3): void => {
+    const p = world.clone().project(camera);
+    app.mouse.x = vp.left + (p.x * 0.5 + 0.5) * vp.width;
+    app.mouse.y = vp.top + (-p.y * 0.5 + 0.5) * vp.height;
+    rayFromClient(app.mouse.x, app.mouse.y, camera, vp, app.ray);
+  };
+  return { app: app as unknown as App, state, setCursor };
+}
+
+/** Drag the top face of a box straight up by rawDistance with the Push/Pull tool. */
+function dragTopUp(gridSnap: boolean, rawDistance: number, step = 12): Model {
+  const { app } = mockApp(makeBox(24, 36, 48), gridSnap, step);
+  const tool = new PushPullTool();
+  tool.activate();
+  const ev = { ctrlKey: false, altKey: false, metaKey: false } as PointerEvent;
+
+  // First press hits the top face at (12, 18, 48).
+  app.ray.origin.set(12, 18, 100);
+  app.ray.direction.set(0, 0, -1);
+  tool.onPointerDown(app as unknown as App, ev);
+
+  // Horizontal ray at height 48 + rawDistance gives that drag distance.
+  app.ray.origin.set(12, 18, 48 + rawDistance);
+  app.ray.direction.set(0, 1, 0);
+  app.mouse = { x: 10, y: 10 };
+  tool.onMove(app as unknown as App);
+  tool.onPointerUp(app as unknown as App);
+  return app.model;
+}
+
+const ctrlDown = { key: 'Control', repeat: false } as KeyboardEvent;
+const ctrlUp = { key: 'Control' } as KeyboardEvent;
+const plainPointer = { ctrlKey: false, altKey: false, metaKey: false } as PointerEvent;
+
+function topZValues(model: Model): number[] {
+  return [...model.faces.values()]
+    .filter((f) => model.faceNormal(f).z > 0.99)
+    .map((f) => model.position(f.loops[0][0]).z)
+    .sort((a, b) => a - b);
+}
+
+/** Start a drag from the top face of a 24 x 36 x 48 box at height z. */
+const appBox = () => mockApp(makeBox(24, 36, 48), false);
+
+function dragTopTo(app: App, tool: PushPullTool, height: number): void {
+  app.ray.origin.set(12, 18, 100);
+  app.ray.direction.set(0, 0, -1);
+  tool.onPointerDown(app, plainPointer);
+  app.ray.origin.set(12, 18, height);
+  app.ray.direction.set(0, 1, 0);
+  app.mouse = { x: 10, y: 10 };
+  tool.onMove(app);
+}
+
+describe('PushPullTool copy modifier', () => {
+  it('holds Ctrl to copy once and hides the badge when Ctrl is released', () => {
+    const { app, state } = appBox();
+    const tool = new PushPullTool();
+    tool.activate();
+    tool.onKeyDown(app, ctrlDown);
+    expect(state.badge).toBe('+');
+
+    dragTopTo(app, tool, 72);
+    expect(state.lastTip).toContain('copy');
+    tool.onPointerUp(app);
+    tool.onKeyUp(app, ctrlUp);
+
+    expect(state.badge).toBeNull();
+    const zs = topZValues(app.model);
+    expect(zs).toHaveLength(2);
+    expect(zs[0]).toBeCloseTo(48, 4);
+    expect(zs[1]).toBeCloseTo(72, 4);
+  });
+
+  it('taps Ctrl to toggle copy mode and keeps the badge on after a copy pull', () => {
+    const { app, state } = appBox();
+    const tool = new PushPullTool();
+    tool.activate();
+    tool.onKeyDown(app, ctrlDown);
+    tool.onKeyUp(app, ctrlUp);
+    expect(state.badge).toBe('+');
+
+    dragTopTo(app, tool, 72);
+    expect(state.lastTip).toContain('copy');
+    tool.onPointerUp(app);
+    expect(state.badge).toBe('+');
+    const zs = topZValues(app.model);
+    expect(zs).toHaveLength(2);
+    expect(zs[0]).toBeCloseTo(48, 4);
+    expect(zs[1]).toBeCloseTo(72, 4);
+
+    // A second tap turns copy mode off.
+    tool.onKeyDown(app, ctrlDown);
+    tool.onKeyUp(app, ctrlUp);
+    expect(state.badge).toBeNull();
+  });
+
+  it('does not leave copy mode on after a typed pull with Ctrl held', () => {
+    const { app, state } = appBox();
+    const tool = new PushPullTool();
+    tool.activate();
+    app.ray.origin.set(12, 18, 100);
+    app.ray.direction.set(0, 0, -1);
+    tool.onPointerDown(app, plainPointer);
+    tool.onKeyDown(app, ctrlDown);
+    expect(state.badge).toBe('+');
+
+    tool.onSubmit(app, '24');
+    tool.onKeyUp(app, ctrlUp);
+
+    expect(state.badge).toBeNull();
+    const zs = topZValues(app.model);
+    expect(zs).toHaveLength(2);
+    expect(zs[0]).toBeCloseTo(48, 4);
+    expect(zs[1]).toBeCloseTo(72, 4);
+  });
+
+  it('does not toggle copy mode when Ctrl is used in a keyboard shortcut', () => {
+    const { app, state } = appBox();
+    const tool = new PushPullTool();
+    tool.activate();
+    tool.onKeyDown(app, ctrlDown);
+    expect(state.badge).toBe('+');
+    tool.onModifierChord(app);
+    expect(state.badge).toBeNull();
+    tool.onKeyUp(app, ctrlUp);
+    expect(state.badge).toBeNull();
+  });
+});
+
+describe('PushPullTool grid snapping', () => {
+  it('snaps the drag distance to the grid step when Snap Grid is on', () => {
+    const snapped = dragTopUp(true, 19);
+    expect(volume(snapped)).toBeCloseTo(24 * 36 * (48 + 24));
+    expect(Math.max(...[...snapped.vertices.values()].map((v) => v.z))).toBeCloseTo(48 + 24, 5);
+  });
+
+  it('keeps the raw drag distance when Snap Grid is off', () => {
+    const raw = dragTopUp(false, 19);
+    expect(volume(raw)).toBeCloseTo(24 * 36 * (48 + 19));
+  });
+
+  it('snaps to 1-inch steps when the grid unit is inches', () => {
+    const inches = dragTopUp(true, 19, 1);
+    expect(volume(inches)).toBeCloseTo(24 * 36 * (48 + 19));
+  });
+
+  it('rounds small drags to zero when Snap Grid is on', () => {
+    const unchanged = dragTopUp(true, 5);
+    expect(volume(unchanged)).toBeCloseTo(24 * 36 * 48);
+  });
+
+  it('rounds distances around the 12 inch grid step the same way for both signs', () => {
+    expect(snapPushPullDistance(5)).toBe(0);
+    expect(snapPushPullDistance(6)).toBe(12);
+    expect(snapPushPullDistance(19)).toBe(24);
+    expect(snapPushPullDistance(-5)).toBe(0);
+    expect(snapPushPullDistance(-6)).toBe(-12);
+    expect(snapPushPullDistance(-7)).toBe(-12);
+  });
+
+  it('rounds distances to 1-inch steps when the grid unit is inches', () => {
+    expect(snapPushPullDistance(5.4, 1)).toBe(5);
+    expect(snapPushPullDistance(5.6, 1)).toBe(6);
+    expect(snapPushPullDistance(-5.6, 1)).toBe(-6);
+  });
+
+  it('applies the face limit after snapping when the limit is not on the grid', () => {
+    const m = makeBox(24, 30, 48);
+    const index = new ModelIndex(m);
+    const front = [...index.faces.values()].find((fi) => fi.normal.y < -0.99)!;
+    // -35 snaps to -36, but the box is only 30 deep, so the face limit wins.
+    expect(clampPushDistance(m, front.face.id, snapPushPullDistance(-35))).toBeCloseTo(-30, 5);
+  });
+});
+
+/** A tall box at the origin and a flat square face on the ground to its right. */
+function twoBoxes(): Model {
+  const m = new Model();
+  addBox(m, V(0, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 120, 120, 192);
+  const ids = [V(240, 0, 0), V(360, 0, 0), V(360, 120, 0), V(240, 120, 0)].map((p) => m.addVertex(p));
+  m.addFace([ids]);
+  m.prune();
+  return m;
+}
+
+describe('PushPullTool geometry snapping', () => {
+  const ev = { ctrlKey: false, altKey: false, metaKey: false } as PointerEvent;
+
+  it('snaps a pushed face up to the height of another box', () => {
+    const model = twoBoxes();
+    const { app, state, setCursor } = mockApp(model, false);
+    const tool = new PushPullTool();
+    tool.activate();
+    const leftTop = [...model.faces.values()].find(
+      (f) => model.faceNormal(f).z > 0.99 && model.position(f.loops[0][0]).x < 100,
+    )!;
+
+    setCursor(V(300, 60, 0));
+    tool.onPointerDown(app, ev);
+    setCursor(V(40, 40, 192));
+    tool.onMove(app);
+
+    expect(state.lastSnap?.label).toBe('Align');
+    expect(state.lastSnap?.faceId).toBe(leftTop.id);
+    expect(state.lastTip).toContain("16'");
+    expect(state.lastTip).toContain('snap');
+    expect(state.ghost).not.toBeNull();
+    const topZ = Math.max(...[...state.ghost!.model.vertices.values()].map((v) => v.z));
+    expect(topZ).toBeCloseTo(192, 4);
+
+    tool.onPointerDown(app, ev);
+    const maxZ = Math.max(...[...app.model.vertices.values()].map((v) => v.z));
+    expect(maxZ).toBeCloseTo(192, 4);
+  });
+
+  it('snaps along a horizontal axis to another face', () => {
+    const m = new Model();
+    addBox(m, V(0, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 120, 120, 120);
+    addBox(m, V(300, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 60, 60, 60);
+    m.prune();
+    const { app, state, setCursor } = mockApp(m, false);
+    const tool = new PushPullTool();
+    tool.activate();
+    const target = [...m.faces.values()].find(
+      (f) => m.faceNormal(f).x < -0.99 && m.position(f.loops[0][0]).x > 290,
+    )!;
+
+    setCursor(V(120, 60, 60));
+    tool.onPointerDown(app, ev);
+    setCursor(V(300, 30, 30));
+    tool.onMove(app);
+
+    expect(state.lastSnap?.label).toBe('Align');
+    expect(state.lastSnap?.faceId).toBe(target.id);
+    expect(state.ghost).not.toBeNull();
+    const moved = [...state.ghost!.model.vertices.values()].some(
+      (v) => Math.abs(v.x - 300) < 1e-4 && Math.abs(v.y - 120) < 1e-4 && Math.abs(v.z - 120) < 1e-4,
+    );
+    expect(moved).toBe(true);
+  });
+
+  it('does not snap to the face being pushed', () => {
+    const model = twoBoxes();
+    const { app, state, setCursor } = mockApp(model, false);
+    const tool = new PushPullTool();
+    tool.activate();
+
+    setCursor(V(300, 60, 0));
+    tool.onPointerDown(app, ev);
+    setCursor(V(320, 80, 0));
+    tool.onMove(app);
+
+    expect(state.lastSnap).toBeNull();
+  });
+
+  it('snaps to a vertex of another box', () => {
+    const model = twoBoxes();
+    const { app, state, setCursor } = mockApp(model, false);
+    const tool = new PushPullTool();
+    tool.activate();
+
+    setCursor(V(300, 60, 0));
+    tool.onPointerDown(app, ev);
+    setCursor(V(0, 0, 192));
+    tool.onMove(app);
+
+    expect(state.lastSnap?.label).toBe('Align');
+    expect(state.lastSnap?.kind).toBe('endpoint');
+    expect(state.ghost).not.toBeNull();
+    const topZ = Math.max(...[...state.ghost!.model.vertices.values()].map((v) => v.z));
+    expect(topZ).toBeCloseTo(192, 4);
+  });
+
+  it('snaps to an edge of another box', () => {
+    const model = twoBoxes();
+    const { app, state, setCursor } = mockApp(model, false);
+    const tool = new PushPullTool();
+    tool.activate();
+
+    setCursor(V(300, 60, 0));
+    tool.onPointerDown(app, ev);
+    setCursor(V(30, 0, 192));
+    tool.onMove(app);
+
+    expect(state.lastSnap?.label).toBe('Align');
+    expect(state.lastSnap?.kind).toBe('edge');
+    expect(state.ghost).not.toBeNull();
+    const topZ = Math.max(...[...state.ghost!.model.vertices.values()].map((v) => v.z));
+    expect(topZ).toBeCloseTo(192, 4);
+  });
+
+  it('snaps an inward push down to another box top', () => {
+    const m = new Model();
+    addBox(m, V(0, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 120, 120, 192);
+    addBox(m, V(240, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 120, 120, 96);
+    m.prune();
+    const { app, state, setCursor } = mockApp(m, false);
+    const tool = new PushPullTool();
+    tool.activate();
+    const shortTop = [...m.faces.values()].find(
+      (f) => m.faceNormal(f).z > 0.99 && m.position(f.loops[0][0]).x > 200,
+    )!;
+
+    setCursor(V(60, 60, 192));
+    tool.onPointerDown(app, ev);
+    setCursor(V(280, 40, 96));
+    tool.onMove(app);
+
+    expect(state.lastSnap?.label).toBe('Align');
+    expect(state.lastSnap?.faceId).toBe(shortTop.id);
+    expect(state.ghost).not.toBeNull();
+    const topZ = Math.max(
+      ...[...state.ghost!.model.vertices.values()].filter((v) => v.x < 200).map((v) => v.z),
+    );
+    expect(topZ).toBeCloseTo(96, 4);
+
+    tool.onPointerDown(app, ev);
+    const tallMaxZ = Math.max(
+      ...[...app.model.vertices.values()].filter((v) => v.x < 200).map((v) => v.z),
+    );
+    expect(tallMaxZ).toBeCloseTo(96, 4);
+  });
+
+  it('lets Snap Grid take priority over geometry snapping', () => {
+    const model = twoBoxes();
+    const { app, state, setCursor } = mockApp(model, true, 12);
+    const tool = new PushPullTool();
+    tool.activate();
+
+    setCursor(V(300, 60, 0));
+    tool.onPointerDown(app, ev);
+    setCursor(V(40, 40, 192));
+    tool.onMove(app);
+
+    expect(state.lastSnap).toBeNull();
+    expect(state.ghost).not.toBeNull();
+    const topZ = Math.max(...[...state.ghost!.model.vertices.values()].map((v) => v.z));
+    expect(topZ).toBeCloseTo(204, 4);
+  });
+
+  it('ignores centers and edge midpoints of excluded faces', () => {
+    const model = makeBox(120, 120, 120);
+    const { app, setCursor } = mockApp(model, false);
+    const top = [...model.faces.values()].find((f) => model.faceNormal(f).z > 0.99)!;
+    const exclude = new Set([top.id]);
+
+    setCursor(V(60, 60, 120));
+    const center = pointSnap(
+      model,
+      app.index,
+      app.view.camera,
+      app.vp,
+      app.ray,
+      app.mouse.x,
+      app.mouse.y,
+      null,
+      undefined,
+      exclude,
+    );
+    expect(center).toBeNull();
+
+    setCursor(V(60, 0, 120));
+    const midpoint = pointSnap(
+      model,
+      app.index,
+      app.view.camera,
+      app.vp,
+      app.ray,
+      app.mouse.x,
+      app.mouse.y,
+      null,
+      undefined,
+      exclude,
+    );
+    expect(midpoint).toBeNull();
+  });
+});

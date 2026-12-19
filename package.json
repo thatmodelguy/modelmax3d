@@ -1,0 +1,87 @@
+{
+  "name": "modelmax3d",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "main": "desktop/main.cjs",
+  "description": "Model Max 3-D desktop modeling app",
+  "repository": "https://github.com/thatmodelguy/modelmax3d",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "desktop": "npm run build && electron .",
+    "desktop:dev": "electron . --dev",
+    "package:win": "npm run build && electron-builder --win --x64",
+    "publish:win": "npm run build && electron-builder --win --x64 --publish always",
+    "launch:win": "node scripts/launch-windows-test.mjs",
+    "launch:win:build": "npm run package:win && npm run launch:win"
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11",
+    "openskp": "^1.11.0",
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.187.0",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
+  },
+  "build": {
+    "appId": "com.modelmax3d.desktop",
+    "productName": "Model Max 3-D",
+    "asar": true,
+    "publish": {
+      "provider": "github",
+      "owner": "thatmodelguy",
+      "repo": "modelmax3d",
+      "releaseType": "release"
+    },
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "desktop/**/*",
+      "package.json",
+      "!node_modules/**/*"
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "portable": {
+      "artifactName": "ModelMax3D-${version}-win-${arch}.${ext}"
+    },
+    "nsis": {
+      "artifactName": "ModelMax3D-Setup-${version}-win-${arch}.${ext}",
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Model Max 3-D",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "installerHeaderIcon": "build/icon.ico"
+    }
+  }
+}

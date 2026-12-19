@@ -1,0 +1,649 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Model Max 3-D</title>
+  </head>
+  <body>
+    <div id="app">
+      <div id="viewport"></div>
+
+      <div id="brand">Model Max 3-D</div>
+
+      <nav id="toolButtons" aria-label="Tools">
+        <button type="button" data-tool="select" data-tooltip="Select (Space)" aria-label="Select (Space)">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3.5" y="4.5" width="17" height="15" rx="1.5" stroke-dasharray="2.6 2.6" />
+          </svg>
+        </button>
+        <button type="button" data-tool="line" data-tooltip="Line (L)" aria-label="Line (L)">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M5.5 18.5 18.5 5.5" />
+            <circle cx="5.5" cy="18.5" r="1.7" fill="currentColor" stroke="none" />
+            <circle cx="18.5" cy="5.5" r="1.7" fill="currentColor" stroke="none" />
+          </svg>
+        </button>
+        <button type="button" data-tool="box" data-tooltip="Box (R)" aria-label="Box (R)">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="m21 8-9-5-9 5v8l9 5 9-5V8Z" />
+            <path d="m3 8 9 5 9-5" />
+            <path d="M12 13v9" />
+          </svg>
+        </button>
+        <button type="button" data-tool="circle" data-tooltip="Circle (C)" aria-label="Circle (C)">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="8" />
+            <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
+          </svg>
+        </button>
+        <button type="button" data-tool="arc" data-tooltip="2 Point Arc (A)" aria-label="2 Point Arc (A)">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 18c2-8 7-12 16-12" />
+            <path d="M4 18 20 6" stroke-dasharray="2.4 2.4" />
+            <circle cx="4" cy="18" r="1.7" fill="currentColor" stroke="none" />
+            <circle cx="20" cy="6" r="1.7" fill="currentColor" stroke="none" />
+          </svg>
+        </button>
+        <button type="button" data-tool="offset" data-tooltip="Offset (O)" aria-label="Offset (O)">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 5h16v14H4z" />
+            <path d="M8 9h8v6H8z" />
+          </svg>
+        </button>
+        <button type="button" data-tool="eraser" data-tooltip="Eraser (E)" aria-label="Eraser (E)">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4.5 15.5 13 7l5.5 5.5-8.5 8.5H7L4.5 15.5Z" />
+            <path d="m9.5 11 5.5 5.5" />
+            <path d="M12 21h8" />
+          </svg>
+        </button>
+        <button type="button" data-tool="hide" data-tooltip="Hide (H)" aria-label="Hide (H)">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z" />
+            <circle cx="12" cy="12" r="2.6" />
+            <path d="m4 4 16 16" />
+          </svg>
+        </button>
+        <button type="button" data-tool="tape" data-tooltip="Tape Measure (T)" aria-label="Tape Measure (T)">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3" y="7" width="11" height="10" rx="2.5" />
+            <circle cx="7.5" cy="12" r="2" />
+            <path d="M14 10h7v4h-7" />
+            <path d="M16.5 10v2M19 10v2" />
+          </svg>
+        </button>
+        <button type="button" data-tool="paint" data-tooltip="Paint Bucket (B)" aria-label="Paint Bucket (B)">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M5 9h11l-1.5 9h-8z" />
+            <path d="M8 9V7a2.5 2.5 0 0 1 5 0v2" />
+            <path d="M19 13c1 1.5 1.5 2.5 1.5 3.5a1.5 1.5 0 0 1-3 0c0-1 .5-2 1.5-3.5Z" />
+          </svg>
+        </button>
+        <button type="button" data-tool="flip" data-tooltip="Flip Faces" aria-label="Flip Faces">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M3 18 7.5 8.5 12 18Z" fill="currentColor" />
+            <path d="M12 18 16.5 8.5 21 18Z" />
+            <path d="M5 5.5c4-2.5 10-2.5 14 0" />
+            <path d="m16.5 3 3 2.5-2.5 2.5" />
+          </svg>
+        </button>
+        <button type="button" data-tool="pushpull" data-tooltip="Push/Pull (P)" aria-label="Push/Pull (P)">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 17.5h16v3H4z" />
+            <path d="M12 17.5V4" />
+            <path d="m7 9 5-5 5 5" />
+          </svg>
+        </button>
+        <button type="button" data-tool="follow" data-tooltip="Follow Me (F)" aria-label="Follow Me (F)">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 17c0-7 4-10 11-10h5" />
+            <path d="m17 4 4 3-4 3" />
+            <rect x="3" y="14" width="6" height="6" rx="1" />
+          </svg>
+        </button>
+        <button type="button" data-tool="bevel" data-tooltip="Bevel (V)" aria-label="Bevel (V)">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 4.5h9L20 11.5v8H4z" />
+            <path d="M11 4.5 20 13.5" />
+          </svg>
+        </button>
+        <button type="button" data-tool="move" data-tooltip="Move (M)" aria-label="Move (M)">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 2.5v19M2.5 12h19" />
+            <path d="m9 5.5 3-3 3 3M9 18.5l3 3 3-3M5.5 9 2.5 12l3 3M18.5 9l3 3-3 3" />
+          </svg>
+        </button>
+        <button type="button" data-tool="rotate" data-tooltip="Rotate (Q)" aria-label="Rotate (Q)">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
+            <path d="M21 3v5h-5" />
+            <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
+            <path d="M8 16H3v5" />
+          </svg>
+        </button>
+        <button type="button" data-tool="scale" data-tooltip="Scale (S)" aria-label="Scale (S)">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3.5" y="11.5" width="9" height="9" rx="1" />
+            <path d="M12.5 11.5 20.5 3.5" />
+            <path d="M14.5 3.5h6v6" />
+          </svg>
+        </button>
+        <button type="button" data-tool="array" data-tooltip="Array" aria-label="Array">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3" y="4" width="6" height="6" rx="0.8" />
+            <rect x="9" y="9" width="6" height="6" rx="0.8" />
+            <rect x="15" y="14" width="6" height="6" rx="0.8" />
+            <path d="M9 7h4v2M15 12h2v2" />
+          </svg>
+        </button>
+        <button type="button" data-tool="window" data-tooltip="Window Builder" aria-label="Window Builder">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3" y="5" width="18" height="14" rx="1" />
+            <path d="M12 5v14M3 12h18" />
+          </svg>
+        </button>
+      </nav>
+
+      <header id="toolbar">
+        <div class="tool-group tool-options hidden" id="hideOptions">
+          <span class="tool-field" id="hideCount">Hidden: 0</span>
+          <button type="button" class="shade-btn" id="unhideAllBtn" title="Show all hidden faces, edges, and groups">Unhide All</button>
+        </div>
+        <div class="tool-group tool-options hidden" id="bevelOptions">
+          <label class="tool-field" title="Chamfer angle from the more level face next to the edge">
+            Angle
+            <input id="bevelAngle" type="number" min="1" max="179" step="1" value="45" aria-label="Bevel angle in degrees" />&deg;
+          </label>
+          <label class="tool-check" title="Round the selected edges">
+            <input id="bevelRound" type="checkbox" /> Round
+          </label>
+          <label class="tool-field hidden" id="bevelSegmentsField" title="Segments in a rounded edge">
+            Segments
+            <input id="bevelSegments" type="number" min="2" max="32" step="1" value="6" aria-label="Rounded edge segments" />
+          </label>
+        </div>
+        <div class="tool-group tool-options hidden" id="lineOptions">
+          <label class="tool-check" title="Keep drawing the next line from the end point of the last line">
+            <input id="lineChain" type="checkbox" checked /> Continue Lines
+          </label>
+        </div>
+        <div class="tool-group tool-options hidden" id="selectOptions">
+          <span class="tool-field" title="Shading of the selected faces">Shade</span>
+          <button type="button" class="shade-btn" id="shadeFlatBtn" title="Flat shading for the selected faces">Flat</button>
+          <button type="button" class="shade-btn" id="shadeSmoothBtn" title="Smooth shading for the selected faces">Smooth</button>
+          <label class="tool-field slider-field" title="Smoothing strength for the selected smooth faces; higher values also fade the lines between smooth faces">
+            Smoothness
+            <input id="shadeSmoothness" type="range" min="0" max="100" step="1" value="100" aria-label="Smoothness percent" disabled />
+            <span id="shadeSmoothnessValue" class="slider-value">100%</span>
+          </label>
+        </div>
+        <div class="tool-group tool-options hidden" id="flipOptions">
+          <span class="tool-field" title="Faces seen from their back side are red">Back faces are red</span>
+          <button type="button" class="shade-btn" id="flipAllBackBtn" title="Flip every red back face that is visible from this view">Flip All Backwards</button>
+          <button type="button" class="shade-btn" id="orientOutwardBtn" title="Make every face of each closed solid point outward, including hidden faces">Orient Outward</button>
+        </div>
+        <div class="tool-group tool-options hidden" id="paintOptions">
+          <span class="tool-field" id="paintTextureLabel">Paint: Default</span>
+          <button type="button" class="shade-btn" id="paintPaletteBtn" title="Open the texture palette">Texture Palette</button>
+        </div>
+        <div class="tool-group tool-options hidden" id="rotateOptions">
+          <label class="tool-field" title="Axis of rotation">
+            Axis
+            <select id="rotateAxis" aria-label="Rotation axis">
+              <option value="z">Z (up)</option>
+              <option value="x">X</option>
+              <option value="y">Y</option>
+            </select>
+          </label>
+          <label class="tool-field" title="Point to rotate around">
+            Pivot
+            <select id="rotatePivot" aria-label="Rotation pivot">
+              <option value="selection">Selection center</option>
+              <option value="origin">World origin</option>
+              <option value="point">Picked point</option>
+            </select>
+          </label>
+          <button type="button" class="pivot-pick-btn hidden" id="rotatePickPivot">Pick Pivot</button>
+        </div>
+        <div class="tool-group tool-options hidden" id="arrayOptions">
+          <label class="tool-field" title="Total copies, including the original and the final copy">
+            Count
+            <input id="arrayCount" type="number" min="2" step="1" value="2" aria-label="Array count" />
+          </label>
+          <button type="button" class="shade-btn" id="applyArrayBtn" title="Turn array copies into separate objects">Apply Array</button>
+        </div>
+        <div class="tool-group tool-options hidden" id="scaleOptions">
+          <span class="tool-field" title="Axes to stretch along">Axes</span>
+          <label class="tool-check" title="Stretch along X">
+            <input id="scaleAxisX" type="checkbox" checked /> X
+          </label>
+          <label class="tool-check" title="Stretch along Y">
+            <input id="scaleAxisY" type="checkbox" checked /> Y
+          </label>
+          <label class="tool-check" title="Stretch along Z">
+            <input id="scaleAxisZ" type="checkbox" checked /> Z
+          </label>
+          <label class="tool-field" title="Point to scale around">
+            Pivot
+            <select id="scalePivot" aria-label="Scale pivot">
+              <option value="selection">Selection center</option>
+              <option value="origin">World origin</option>
+              <option value="point">Picked point</option>
+            </select>
+          </label>
+          <button type="button" class="pivot-pick-btn hidden" id="scalePickPivot">Pick Pivot</button>
+        </div>
+        <div class="tool-group">
+          <button type="button" id="gridSnapBtn" title="Snap to Grid (G)" aria-pressed="false">Snap Grid</button>
+          <label class="tool-field" title="Grid spacing">
+            Grid
+            <select id="gridUnit" aria-label="Grid spacing">
+              <option value="feet">Feet</option>
+              <option value="inches">Inches</option>
+            </select>
+          </label>
+        </div>
+        <div class="divider"></div>
+        <div class="tool-group">
+          <button type="button" id="scaleFigureBtn" title="Show or hide the 6 ft scale figure" aria-pressed="false">Scale Figure</button>
+          <button type="button" id="placeFigureBtn" title="Click the model or ground to move the 6 ft scale figure" aria-pressed="false">Place Figure</button>
+        </div>
+        <div class="divider"></div>
+        <div class="tool-group">
+          <button type="button" id="groupsPanelBtn" title="Open groups panel" aria-pressed="false">Groups</button>
+          <button type="button" id="texturePanelBtn" title="Open texture palette" aria-pressed="false">Textures</button>
+          <button type="button" id="themeBtn" title="Toggle dark theme" aria-pressed="false">Dark Mode</button>
+        </div>
+        <div class="divider"></div>
+        <div class="tool-group">
+          <button type="button" id="newProjectBtn" title="Start a new empty project">New</button>
+          <button type="button" id="openProjectBtn" title="Open a saved Model Max 3-D project">Open</button>
+          <div class="recent-menu-wrap">
+            <button type="button" id="openRecentBtn" title="Open a recently used project" aria-haspopup="menu" aria-expanded="false">Open Recent</button>
+            <div id="recentProjectsMenu" class="recent-menu hidden" role="menu" aria-label="Recent projects"></div>
+          </div>
+          <input id="openProjectInput" class="hidden" type="file" accept=".json,.modelmax.json" />
+          <button type="button" id="saveProjectBtn" title="Save the model and textures as a project file">Save</button>
+          <button type="button" id="exportBtn" title="Export the model as OBJ or FBX">Export</button>
+        </div>
+        <div class="divider"></div>
+        <div class="tool-group">
+          <button type="button" id="importSkpBtn" title="Import a SketchUp model (.skp or .skb)">Import SKP</button>
+          <input id="skpFileInput" class="hidden" type="file" accept=".skp,.skb" />
+        </div>
+        <div class="divider"></div>
+        <div class="tool-group">
+          <button type="button" id="undoBtn" title="Undo (Ctrl+Z)">Undo</button>
+          <button type="button" id="redoBtn" title="Redo (Ctrl+Y)">Redo</button>
+        </div>
+      </header>
+
+      <div id="cameraHelp">
+        <span class="camera-help-text">Middle-drag: orbit &middot; Right-drag: pan &middot; Wheel: zoom</span>
+        <label class="camera-zoom-field" title="Mouse wheel zoom speed">
+          Zoom
+          <input id="zoomSpeed" type="range" min="10" max="500" step="5" value="100" aria-label="Zoom speed percent" />
+          <span id="zoomSpeedValue" class="slider-value">100%</span>
+        </label>
+      </div>
+
+      <div id="axisWidget" aria-label="Camera axis views">
+        <svg class="axis-lines" viewBox="0 0 112 112" aria-hidden="true">
+          <line class="axis-line axis-line-x" data-axis-line="x" />
+          <line class="axis-line axis-line-y" data-axis-line="y" />
+          <line class="axis-line axis-line-z" data-axis-line="z" />
+        </svg>
+        <button type="button" class="axis-endpoint axis-x axis-positive" data-axis="+x" title="View from +X" aria-label="View from +X">X</button>
+        <button type="button" class="axis-endpoint axis-x axis-negative" data-axis="-x" title="View from -X" aria-label="View from -X"></button>
+        <button type="button" class="axis-endpoint axis-y axis-positive" data-axis="+y" title="View from +Y" aria-label="View from +Y">Y</button>
+        <button type="button" class="axis-endpoint axis-y axis-negative" data-axis="-y" title="View from -Y" aria-label="View from -Y"></button>
+        <button type="button" class="axis-endpoint axis-z axis-positive" data-axis="+z" title="View from +Z" aria-label="View from +Z">Z</button>
+        <button type="button" class="axis-endpoint axis-z axis-negative" data-axis="-z" title="View from -Z" aria-label="View from -Z"></button>
+      </div>
+
+      <aside id="texturePanel" class="hidden" aria-label="Texture palette">
+        <div class="texture-panel-head">
+          <strong>Texture Palette</strong>
+          <div class="texture-panel-actions">
+            <button type="button" id="addTextureBtn">Add Texture</button>
+            <button type="button" id="newCategoryBtn" title="Add, rename, or delete texture categories">Categories</button>
+            <button type="button" id="texturePanelClose" title="Close texture palette" aria-label="Close texture palette">&times;</button>
+          </div>
+        </div>
+        <div id="textureCategories" class="texture-categories" role="group" aria-label="Texture categories"></div>
+        <div id="textureList" class="texture-list"></div>
+      </aside>
+
+      <aside id="groupsPanel" class="hidden" aria-label="Groups">
+        <div class="groups-panel-head">
+          <strong>Groups &amp; Components</strong>
+          <div class="groups-panel-actions">
+            <button type="button" id="newGroupBtn" title="Create a group from the selection">New Group</button>
+            <button type="button" id="newComponentBtn" title="Create a reusable component from the selection">New Component</button>
+            <button type="button" id="purgeUnusedBtn" class="group-action" title="Delete definitions with no instances">Purge</button>
+            <button type="button" id="groupsPanelClose" title="Close groups panel" aria-label="Close groups panel">&times;</button>
+          </div>
+        </div>
+        <div class="group-context-bar">
+          <span id="groupContextLabel" class="group-context-label">World</span>
+          <button type="button" id="exitGroupBtn" class="group-action" title="Leave the active group or component" disabled>Exit Group</button>
+        </div>
+        <button type="button" id="groupByColorBtn" title="Click a face to group all faces with the same color or texture" aria-pressed="false">Group by Color/Texture</button>
+        <div class="group-bulk-actions">
+          <button type="button" id="makeUniqueSelectedBtn" class="group-action" title="Give the selected instances a new linked definition">Make Unique Selected</button>
+          <button type="button" id="replaceSelectedBtn" class="group-action" title="Point the selected instances at another definition">Replace Selected...</button>
+        </div>
+        <div class="component-library-head">Component Library</div>
+        <div id="componentLibrary" class="component-library"></div>
+        <div id="groupList" class="group-list"></div>
+      </aside>
+
+      <aside id="windowPanel" class="hidden" aria-label="Window builder">
+        <div class="window-panel-head">
+          <strong>Window Builder</strong>
+          <button type="button" id="windowPanelClose" title="Close window builder" aria-label="Close window builder">&times;</button>
+        </div>
+        <div id="windowTarget" class="window-target"></div>
+        <div class="window-section-head">Frame</div>
+        <div class="window-fields">
+          <label title="Border thickness in the face plane">Width (in)
+            <input id="windowFrameWidth" type="number" step="any" min="0.01" />
+          </label>
+          <label title="Extrusion depth along the face normal">Depth (in)
+            <input id="windowFrameDepth" type="number" step="any" min="0.01" />
+          </label>
+          <label title="Offset along the face normal">Offset (in)
+            <input id="windowFrameOffset" type="number" step="any" />
+          </label>
+        </div>
+        <label class="window-check">
+          <input id="windowIncludeSash" type="checkbox" checked /> Include sash
+        </label>
+        <div class="window-fields">
+          <label title="Inner sash border thickness">Sash width (in)
+            <input id="windowSashWidth" type="number" step="any" min="0.01" />
+          </label>
+          <label title="Inner sash depth">Sash depth (in)
+            <input id="windowSashDepth" type="number" step="any" min="0.01" />
+          </label>
+        </div>
+        <div class="window-section-head">Pane grid</div>
+        <div class="window-fields">
+          <label title="Number of pane rows">Rows
+            <input id="windowRows" type="number" step="1" min="1" max="20" />
+          </label>
+          <label title="Number of pane columns">Columns
+            <input id="windowCols" type="number" step="1" min="1" max="20" />
+          </label>
+          <label title="Width of muntins and mullions">Muntin width (in)
+            <input id="windowMuntinWidth" type="number" step="any" min="0" />
+          </label>
+          <label title="Depth of muntins and mullions">Muntin depth (in)
+            <input id="windowMuntinDepth" type="number" step="any" min="0.01" />
+          </label>
+        </div>
+        <div class="window-section-head">Glazing</div>
+        <div class="window-fields">
+          <label title="Glass pane thickness">Glass thickness (in)
+            <input id="windowGlassThickness" type="number" step="any" min="0.001" />
+          </label>
+          <label title="Glass shift along the face normal">Glass inset (in)
+            <input id="windowGlassInset" type="number" step="any" />
+          </label>
+        </div>
+        <label class="window-check">
+          <input id="windowCutOpening" type="checkbox" checked /> Cut wall opening
+        </label>
+        <label class="window-check" title="Also cut a matching hole in a parallel back wall face and add four inner reveal faces when the wall is within 24 in thick">
+          <input id="windowCutThrough" type="checkbox" /> Cut through thin wall
+        </label>
+        <div class="window-actions">
+          <button type="button" id="windowCancel">Cancel</button>
+          <button type="button" id="windowConfirm" class="primary">Apply</button>
+        </div>
+      </aside>
+
+      <div id="importDialog" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Import PBR textures">
+        <div class="modal-card">
+          <div class="modal-head">
+            <strong>Import PBR Textures</strong>
+            <button type="button" id="importClose" title="Close" aria-label="Close">&times;</button>
+          </div>
+          <label class="import-file-label">
+            Choose texture images
+            <input id="textureImportFiles" type="file" accept="image/*" multiple />
+          </label>
+          <p class="import-help">
+            Pick all map files for one or more textures. Map types are guessed from names like
+            brick_color.png, brick_normal.png, brick_roughness.png, brick_metalness.png,
+            brick_ao.png, and brick_height.png. You can correct them below. Type a category name
+            such as Wood, Metal, Brick, or Tile. A new name makes a new category. Set the tile size
+            in inches or feet.
+          </p>
+          <datalist id="importCategoryOptions"></datalist>
+          <div id="importSets" class="import-sets"></div>
+          <div class="modal-actions">
+            <span id="importError" class="texture-error"></span>
+            <button type="button" id="importCancel">Cancel</button>
+            <button type="button" id="importConfirm" class="primary">Add Textures</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="textureEditDialog" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Edit texture">
+        <div class="modal-card modal-medium">
+          <div class="modal-head">
+            <strong id="textureEditTitle">Edit Texture</strong>
+            <button type="button" id="textureEditClose" title="Close" aria-label="Close">&times;</button>
+          </div>
+          <div class="edit-fields-row">
+            <label class="edit-field">Name
+              <input id="textureEditName" type="text" autocomplete="off" />
+            </label>
+            <label class="edit-field">Category
+              <input id="textureEditCategory" type="text" list="textureCategoryOptions" placeholder="Textures" autocomplete="off" />
+            </label>
+          </div>
+          <datalist id="textureCategoryOptions"></datalist>
+          <div class="edit-tile-row">
+            <label><span id="textureEditWidthLabel">Width (in)</span> <input id="textureEditWidth" type="number" min="0.1" step="0.1" /></label>
+            <label><span id="textureEditHeightLabel">Height (in)</span> <input id="textureEditHeight" type="number" min="0.1" step="0.1" /></label>
+            <label>Units
+              <select id="textureEditUnit">
+                <option value="in">Inches</option>
+                <option value="ft">Feet</option>
+              </select>
+            </label>
+            <label class="import-lock"><input id="textureEditLock" type="checkbox" /> Lock</label>
+          </div>
+          <div class="edit-maps-head">Map images</div>
+          <div id="textureEditMaps" class="edit-maps"></div>
+          <div class="modal-actions">
+            <button type="button" id="textureEditCancel">Cancel</button>
+            <button type="button" id="textureEditSave" class="primary">Save</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="categoryDialog" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Texture categories">
+        <div class="modal-card modal-small">
+          <div class="modal-head">
+            <strong>Texture Categories</strong>
+            <button type="button" id="categoryClose" title="Close" aria-label="Close">&times;</button>
+          </div>
+          <div class="category-add-row">
+            <input id="categoryName" type="text" placeholder="New category, such as Wood" autocomplete="off" aria-label="New category name" />
+            <button type="button" id="categoryCreate" class="primary">Add</button>
+          </div>
+          <div id="categoryError" class="texture-error"></div>
+          <div class="category-manage-head">Your categories</div>
+          <div id="categoryList" class="category-list"></div>
+          <div class="modal-actions">
+            <button type="button" id="categoryCancel">Close</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="componentDialog" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Make component">
+        <div class="modal-card modal-medium">
+          <div class="modal-head">
+            <strong>New Component</strong>
+            <button type="button" id="componentDialogClose" title="Close" aria-label="Close">&times;</button>
+          </div>
+          <label class="edit-field">Name
+            <input id="componentName" type="text" autocomplete="off" placeholder="Component name" />
+          </label>
+          <div class="component-options-row">
+            <label>Glue
+              <select id="componentGlue">
+                <option value="none">None</option>
+                <option value="any">Any</option>
+                <option value="horizontal">Horizontal</option>
+                <option value="vertical">Vertical</option>
+                <option value="sloped">Sloped</option>
+              </select>
+            </label>
+            <label class="import-lock"><input id="componentCuts" type="checkbox" /> Cuts opening</label>
+          </div>
+          <div class="component-axes-title">Local origin (blank X, Y, Z uses the bounds minimum)</div>
+          <div class="component-grid">
+            <label>X <input id="componentOriginX" type="number" step="any" placeholder="min" /></label>
+            <label>Y <input id="componentOriginY" type="number" step="any" placeholder="min" /></label>
+            <label>Z <input id="componentOriginZ" type="number" step="any" placeholder="min" /></label>
+          </div>
+          <div class="component-axes-title">Local axes in parent space</div>
+          <div class="component-grid">
+            <label>X axis <input id="componentAxisXX" type="number" step="any" value="1" /></label>
+            <label>Y <input id="componentAxisXY" type="number" step="any" value="0" /></label>
+            <label>Z <input id="componentAxisXZ" type="number" step="any" value="0" /></label>
+          </div>
+          <div class="component-grid">
+            <label>Y axis <input id="componentAxisYX" type="number" step="any" value="0" /></label>
+            <label>Y <input id="componentAxisYY" type="number" step="any" value="1" /></label>
+            <label>Z <input id="componentAxisYZ" type="number" step="any" value="0" /></label>
+          </div>
+          <div class="component-grid">
+            <label>Z axis <input id="componentAxisZX" type="number" step="any" value="0" /></label>
+            <label>Y <input id="componentAxisZY" type="number" step="any" value="0" /></label>
+            <label>Z <input id="componentAxisZZ" type="number" step="any" value="1" /></label>
+          </div>
+          <div id="componentError" class="texture-error"></div>
+          <div class="modal-actions">
+            <button type="button" id="componentCancel">Cancel</button>
+            <button type="button" id="componentConfirm" class="primary">Make Component</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="replaceDialog" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Replace component">
+        <div class="modal-card modal-small">
+          <div class="modal-head">
+            <strong>Replace Component</strong>
+            <button type="button" id="replaceDialogClose" title="Close" aria-label="Close">&times;</button>
+          </div>
+          <label class="edit-field">Definition
+            <select id="replaceDefinitionSelect"></select>
+          </label>
+          <p class="import-help">The selected instances keep their current transforms and materials.</p>
+          <div id="replaceError" class="texture-error"></div>
+          <div class="modal-actions">
+            <button type="button" id="replaceCancel">Cancel</button>
+            <button type="button" id="replaceConfirm" class="primary">Replace</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="exportDialog" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Export model">
+        <div class="modal-card modal-small">
+          <div class="modal-head">
+            <strong>Export Model</strong>
+            <button type="button" id="exportClose" title="Close" aria-label="Close">&times;</button>
+          </div>
+          <label class="edit-field">File name
+            <input id="exportName" type="text" autocomplete="off" placeholder="Model name" />
+          </label>
+          <label class="edit-field">What to export
+            <select id="exportScope">
+              <option value="all">Entire model</option>
+              <option value="selection">Selection only</option>
+            </select>
+          </label>
+          <label class="edit-field">Format
+            <select id="exportFormat">
+              <option value="obj">OBJ (.obj)</option>
+              <option value="fbx">FBX (.fbx)</option>
+            </select>
+          </label>
+          <label class="edit-field">Units
+            <select id="exportUnits">
+              <option value="in">Inches (same scale as the app)</option>
+              <option value="cm">Centimeters</option>
+              <option value="m">Meters</option>
+            </select>
+          </label>
+          <label class="edit-field">Texture format
+            <select id="exportTextureFormat">
+              <option value="png">PNG (.png)</option>
+              <option value="dds">DDS (.dds, uncompressed)</option>
+            </select>
+          </label>
+          <label class="import-lock">
+            <input id="exportIncludeHidden" type="checkbox" /> Include hidden geometry and groups
+          </label>
+          <p id="exportHelp" class="import-help">
+            Every group and component is exported as a separate object. Nested groups keep
+            their hierarchy. Choose Selection only to export just the selected groups, components,
+            or selected faces. Units and scale are written into the file so the model keeps its
+            size in other programs. Textures are also downloaded as separate files in the chosen
+            format.
+          </p>
+          <div id="exportError" class="texture-error"></div>
+          <div class="modal-actions">
+            <button type="button" id="exportCancel">Cancel</button>
+            <button type="button" id="exportConfirm" class="primary">Export</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="contextMenu" class="context-menu hidden" role="menu" aria-label="Context menu">
+        <div class="context-menu-group">
+          <button type="button" class="context-menu-item" aria-haspopup="true" aria-expanded="true" tabindex="-1">
+            Flip Along <span aria-hidden="true">&#9656;</span>
+          </button>
+          <div id="contextFlipSubmenu" class="context-submenu" role="menu" aria-label="Flip Along">
+            <button type="button" class="context-menu-item" data-flip-axis="x" role="menuitem">Red Axis (F6)</button>
+            <button type="button" class="context-menu-item" data-flip-axis="y" role="menuitem">Green Axis (F5)</button>
+            <button type="button" class="context-menu-item" data-flip-axis="z" role="menuitem">Blue Axis (F4)</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="snapDot" class="hidden"></div>
+      <div id="snapLabel" class="hidden"></div>
+      <div id="measureTip" class="hidden"></div>
+      <div id="modifierBadge" class="hidden" aria-hidden="true">+</div>
+      <div id="selectBox" class="hidden"></div>
+
+      <div id="importProgress" class="hidden" role="status" aria-live="polite" aria-label="SketchUp import progress">
+        <div class="import-progress-head">
+          <span id="importProgressTitle">Importing model</span>
+          <span id="importProgressPercent"></span>
+        </div>
+        <div id="importProgressTrack" class="import-progress-track" role="progressbar" aria-label="Import progress" aria-valuemin="0" aria-valuemax="100">
+          <div id="importProgressFill" class="import-progress-fill"></div>
+        </div>
+        <div id="importProgressDetail" class="import-progress-detail">Reading file...</div>
+      </div>
+
+      <footer id="statusbar">
+        <div id="statusHint"></div>
+        <div id="measureBox">
+          <label id="measureLabel" for="measureInput"></label>
+          <input id="measureInput" type="text" autocomplete="off" spellcheck="false" />
+        </div>
+      </footer>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

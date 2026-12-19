@@ -1,0 +1,735 @@
+import { describe, expect, it } from 'vitest';
+import { Vector3 } from 'three';
+import { ModelIndex } from '../src/core/indexing';
+import { Model } from '../src/core/model';
+import { addBox, addLooseEdge } from '../src/core/ops';
+import { bevelEdge, bevelEdges } from '../src/core/bevel';
+
+const V = (x: number, y: number, z: number) => new Vector3(x, y, z);
+
+function makeBox(w = 24, d = 36, h = 48): Model {
+  const m = new Model();
+  addBox(m, V(0, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), w, d, h);
+  m.prune();
+  return m;
+}
+
+function makeBoxWithReversedFaces(): Model {
+  const src = makeBox(24, 36, 48);
+  const m = new Model();
+  for (const v of src.vertices.values()) m.vertices.set(v.id, { ...v });
+  m.nextVertexId = src.nextVertexId;
+  for (const f of [...src.faces.values()].reverse()) m.addFace(f.loops.map((l) => [...l]));
+  m.prune();
+  return m;
+}
+
+/** Right triangular prism with a non-90 degree edge at B/E. */
+function makeTriangularPrism(): { m: Model; b: number; e: number } {
+  const m = new Model();
+  const A = m.addVertex(V(0, 0, 0));
+  const B = m.addVertex(V(24, 0, 0));
+  const C = m.addVertex(V(0, 36, 0));
+  const D = m.addVertex(V(0, 0, 48));
+  const E = m.addVertex(V(24, 0, 48));
+  const F = m.addVertex(V(0, 36, 48));
+  m.addFace([[A, C, B]]);
+  m.addFace([[D, E, F]]);
+  // Put the sloped face before the front face to test the reference rule.
+  m.addFace([[B, C, F, E]]);
+  m.addFace([[A, B, E, D]]);
+  m.addFace([[A, D, F, C]]);
+  m.prune();
+  return { m, b: B, e: E };
+}
+
+function vertexId(model: Model, x: number, y: number, z: number): number {
+  for (const v of model.vertices.values()) {
+    if (Math.hypot(v.x - x, v.y - y, v.z - z) < 1e-4) return v.id;
+  }
+  throw new Error(`vertex (${x}, ${y}, ${z}) not found`);
+}
+
+function volume(model: Model): number {
+  const index = new ModelIndex(model);
+  let v = 0;
+  for (const t of index.tris) {
+    v += t.a.dot(new Vector3().crossVectors(t.b, t.c)) / 6;
+  }
+  return v;
+}
+
+/** True when every edge of the mesh is shared by exactly two faces. */
+function manifoldOK(model: Model): boolean {
+  const index = new ModelIndex(model);
+  if (model.looseEdges.length > 0) return false;
+  for (const e of index.edgeList) {
+    if (e.faces.length !== 2) return false;
+  }
+  return true;
+}
+
+/** U-channel prism with concave faces, like the architecture test shapes. */
+function makeChannel(): Model {
+  const m = new Model();
+  const ids = new Map<string, number>();
+  const v = (x: number, y: number, z: number): number => {
+    const key = `${x},${y},${z}`;
+    let id = ids.get(key);
+    if (id === undefined) {
+      id = m.addVertex(V(x, y, z));
+      ids.set(key, id);
+    }
+    return id;
+  };
+  const loops = [
+    [[0, 0, 0], [60, 0, 0], [60, 0, 30], [40, 0, 30], [40, 0, 10], [20, 0, 10], [20, 0, 30], [0, 0, 30]],
+    [[60, 50, 0], [0, 50, 0], [0, 50, 30], [20, 50, 30], [20, 50, 10], [40, 50, 10], [40, 50, 30], [60, 50, 30]],
+    [[0, 50, 0], [60, 50, 0], [60, 0, 0], [0, 0, 0]],
+    [[60, 0, 0], [60, 50, 0], [60, 50, 30], [60, 0, 30]],
+    [[0, 50, 0], [0, 0, 0], [0, 0, 30], [0, 50, 30]],
+    [[0, 0, 30], [20, 0, 30], [20, 50, 30], [0, 50, 30]],
+    [[40, 0, 30], [60, 0, 30], [60, 50, 30], [40, 50, 30]],
+    [[20, 0, 10], [40, 0, 10], [40, 50, 10], [20, 50, 10]],
+    [[40, 0, 30], [40, 50, 30], [40, 50, 10], [40, 0, 10]],
+    [[20, 50, 30], [20, 0, 30], [20, 0, 10], [20, 50, 10]],
+  ];
+  for (const loop of loops) m.addFace([loop.map(([x, y, z]) => v(x, y, z))]);
+  m.prune();
+  return m;
+}
+
+describe('bevelEdge', () => {
+  it('bevels a horizontal top edge of a box into a chamfer face', () => {
+    const m = makeBox(24, 36, 48);
+    const a = vertexId(m, 0, 0, 48);
+    const b = vertexId(m, 24, 0, 48);
+    const d = 6;
+    expect(bevelEdge(m, a, b, d)).toBe(true);
+
+    // Original 8 corners, minus the 2 edge ends, plus 4 new points.
+    expect(m.vertices.size).toBe(10);
+    expect(m.faces.size).toBe(7);
+    expect(m.looseEdges).toHaveLength(0);
+    expect(manifoldOK(m)).toBe(true);
+
+    // Removed corner is a triangular prism: 1/2 * d * d * edge length.
+    const expectedRemoved = 0.5 * d * d * 24;
+    expect(volume(m)).toBeCloseTo(24 * 36 * 48 - expectedRemoved, 4);
+
+    const idx = new ModelIndex(m);
+    // The new face faces half way between the top (+z) and front (-y) faces.
+    const chamfer = [...idx.faces.values()].find((fi) => {
+      const expected = V(0, -1, 1).normalize();
+      return fi.normal.dot(expected) > 0.999;
+    });
+    expect(chamfer).toBeDefined();
+    expect(chamfer!.face.smooth).toBe(false);
+    expect(chamfer!.area).toBeCloseTo(24 * Math.hypot(d, d), 5);
+    expect(chamfer!.face.loops).toHaveLength(1);
+    expect(chamfer!.face.loops[0]).toHaveLength(4);
+
+    // Top and front faces lost a strip of width d; left and right faces lost a
+    // corner triangle of legs d.
+    const byNormal = (dir: Vector3) => [...idx.faces.values()].find((fi) => fi.normal.dot(dir) > 0.999)!;
+    expect(byNormal(V(0, 0, 1)).area).toBeCloseTo(24 * 36 - 24 * d, 5);
+    expect(byNormal(V(0, -1, 0)).area).toBeCloseTo(24 * 48 - 24 * d, 5);
+    expect(byNormal(V(1, 0, 0)).area).toBeCloseTo(36 * 48 - 0.5 * d * d, 5);
+    expect(byNormal(V(-1, 0, 0)).area).toBeCloseTo(36 * 48 - 0.5 * d * d, 5);
+    expect(byNormal(V(0, 1, 0)).area).toBeCloseTo(24 * 48, 5);
+    expect(byNormal(V(0, 0, -1)).area).toBeCloseTo(24 * 36, 5);
+
+    // The old edge end points are gone and the new points sit at distance d from
+    // the old edge line on the top and front faces.
+    expect([...m.vertices.values()].some((v) => Math.hypot(v.x - 0, v.y - 0, v.z - 48) < 1e-6)).toBe(false);
+    expect(vertexId(m, 0, 6, 48)).toBeGreaterThan(0);
+    expect(vertexId(m, 24, 6, 48)).toBeGreaterThan(0);
+    expect(vertexId(m, 0, 0, 42)).toBeGreaterThan(0);
+    expect(vertexId(m, 24, 0, 42)).toBeGreaterThan(0);
+  });
+
+  it('bevels a vertical edge of a box', () => {
+    const m = makeBox(24, 36, 48);
+    const a = vertexId(m, 24, 0, 0);
+    const b = vertexId(m, 24, 0, 48);
+    const d = 4;
+    expect(bevelEdge(m, a, b, d)).toBe(true);
+    expect(m.faces.size).toBe(7);
+    expect(m.vertices.size).toBe(10);
+    expect(manifoldOK(m)).toBe(true);
+    expect(volume(m)).toBeCloseTo(24 * 36 * 48 - 0.5 * d * d * 48, 4);
+    const idx = new ModelIndex(m);
+    const chamfer = [...idx.faces.values()].find((fi) => fi.normal.dot(V(1, -1, 0).normalize()) > 0.999);
+    expect(chamfer).toBeDefined();
+    expect(chamfer!.area).toBeCloseTo(48 * Math.hypot(d, d), 5);
+  });
+
+  it('bevels a box edge with an unequal corner (top back edge)', () => {
+    const m = makeBox(24, 36, 48);
+    // Edge along x at y = 36, z = 48 (top and back faces meet here).
+    const a = vertexId(m, 0, 36, 48);
+    const b = vertexId(m, 24, 36, 48);
+    const d = 5;
+    expect(bevelEdge(m, a, b, d)).toBe(true);
+    expect(m.faces.size).toBe(7);
+    expect(m.vertices.size).toBe(10);
+    expect(manifoldOK(m)).toBe(true);
+    expect(volume(m)).toBeCloseTo(24 * 36 * 48 - 0.5 * d * d * 24, 4);
+  });
+
+  it('rejects zero, negative and too large distances without changing the model', () => {
+    for (const d of [0, -3, 40, 100]) {
+      const m = makeBox(24, 36, 48);
+      const before = m.serialize();
+      const a = vertexId(m, 0, 0, 48);
+      const b = vertexId(m, 24, 0, 48);
+      expect(bevelEdge(m, a, b, d)).toBe(false);
+      expect(m.serialize()).toBe(before);
+    }
+  });
+
+  it('rejects missing edges, loose edges and edges with only one face', () => {
+    const m = makeBox(24, 36, 48);
+    const before = m.serialize();
+    const a = vertexId(m, 0, 0, 48);
+    expect(bevelEdge(m, a, 99999, 6)).toBe(false);
+
+    // A loose edge alone.
+    const loose = new Model();
+    const p = loose.addVertex(V(0, 0, 0));
+    const q = loose.addVertex(V(10, 0, 0));
+    addLooseEdge(loose, p, q);
+    expect(bevelEdge(loose, p, q, 2)).toBe(false);
+
+    // An edge of a single face has only one adjacent face.
+    const single = new Model();
+    const ids = [V(0, 0, 0), V(10, 0, 0), V(10, 10, 0), V(0, 10, 0)].map((v) => single.addVertex(v));
+    single.addFace([ids]);
+    expect(bevelEdge(single, ids[0], ids[1], 2)).toBe(false);
+
+    expect(m.serialize()).toBe(before);
+  });
+});
+
+describe('bevelEdges', () => {
+  it('bevels two edges that do not share end points', () => {
+    const m = makeBox(24, 36, 48);
+    const a = vertexId(m, 0, 0, 48);
+    const b = vertexId(m, 24, 0, 48);
+    const c = vertexId(m, 0, 36, 0);
+    const d = vertexId(m, 24, 36, 0);
+    const size = 3;
+    expect(bevelEdges(m, [[a, b], [c, d]], size)).toBe(true);
+    expect(m.faces.size).toBe(8);
+    expect(m.vertices.size).toBe(12);
+    expect(manifoldOK(m)).toBe(true);
+    expect(volume(m)).toBeCloseTo(24 * 36 * 48 - 2 * 0.5 * size * size * 24, 4);
+  });
+
+  it('skips edges that cannot be beveled and still bevels the valid ones', () => {
+    const m = makeBox(24, 36, 48);
+    const a = vertexId(m, 0, 0, 48);
+    const b = vertexId(m, 24, 0, 48);
+    const loose = m.addVertex(V(200, 0, 0));
+    const loose2 = m.addVertex(V(220, 0, 0));
+    addLooseEdge(m, loose, loose2);
+    expect(bevelEdges(m, [[loose, loose2], [a, b]], 4)).toBe(true);
+    expect(m.faces.size).toBe(7);
+    expect(m.looseEdges).toHaveLength(1);
+    // Every face edge is still shared by exactly two faces; the loose edge stays.
+    for (const e of new ModelIndex(m).edgeList) {
+      if (e.faces.length > 0) expect(e.faces.length).toBe(2);
+    }
+    expect(bevelEdges(m, [[loose, loose2]], 4)).toBe(false);
+  });
+
+  it('miters two adjacent top edges that meet at a corner', () => {
+    const m = makeBox(24, 36, 48);
+    const a = vertexId(m, 0, 0, 48);
+    const b = vertexId(m, 24, 0, 48);
+    const c = vertexId(m, 24, 36, 48);
+    const d = 6;
+    expect(bevelEdges(m, [[a, b], [b, c]], d)).toBe(true);
+
+    // 6 box faces plus 2 chamfer faces. 8 corners minus 3 beveled ends plus 6 new points.
+    expect(m.faces.size).toBe(8);
+    expect(m.vertices.size).toBe(11);
+    expect(m.looseEdges).toHaveLength(0);
+    expect(manifoldOK(m)).toBe(true);
+
+    // Per height slice the two wedges remove t*24 + t*36 - t*t for t from 0 to d.
+    expect(volume(m)).toBeCloseTo(24 * 36 * 48 - 30 * d * d + d * d * d / 3, 4);
+
+    // Top corner between the two bevels and the point on the front-right edge.
+    const t = vertexId(m, 18, 6, 48);
+    const q = vertexId(m, 24, 0, 42);
+    expect(t).toBeGreaterThan(0);
+    expect(q).toBeGreaterThan(0);
+    expect([...m.vertices.values()].some((v) => Math.hypot(v.x - 24, v.y, v.z - 48) < 1e-6)).toBe(false);
+
+    const idx = new ModelIndex(m);
+    const byNormal = (dir: Vector3) => [...idx.faces.values()].find((fi) => fi.normal.dot(dir) > 0.999)!;
+    const topFront = byNormal(V(0, -1, 1).normalize());
+    const topRight = byNormal(V(1, 0, 1).normalize());
+    expect(topFront.area).toBeCloseTo((18 + 24) / 2 * Math.hypot(d, d), 5);
+    expect(topRight.area).toBeCloseTo((30 + 36) / 2 * Math.hypot(d, d), 5);
+    // Both chamfers share the miter edge between the top corner and the front-right edge.
+    const edgeHasBoth = idx.edgeList.some(
+      (e) =>
+        ((e.a === t && e.b === q) || (e.a === q && e.b === t)) &&
+        e.faces.includes(topFront.face.id) &&
+        e.faces.includes(topRight.face.id),
+    );
+    expect(edgeHasBoth).toBe(true);
+    expect(byNormal(V(0, 0, 1)).area).toBeCloseTo(18 * 30, 5);
+    expect(byNormal(V(0, -1, 0)).area).toBeCloseTo(24 * 42, 5);
+    expect(byNormal(V(1, 0, 0)).area).toBeCloseTo(36 * 42, 5);
+  });
+
+  it('miters three edges that meet at one corner', () => {
+    const m = makeBox(24, 36, 48);
+    const topFrontA = vertexId(m, 0, 0, 48);
+    const corner = vertexId(m, 24, 0, 48);
+    const topRightQ = vertexId(m, 24, 36, 48);
+    const bottomCorner = vertexId(m, 24, 0, 0);
+    const d = 6;
+    expect(
+      bevelEdges(
+        m,
+        [
+          [topFrontA, corner],
+          [corner, topRightQ],
+          [bottomCorner, corner],
+        ],
+        d,
+      ),
+    ).toBe(true);
+
+    expect(m.faces.size).toBe(9);
+    expect(m.vertices.size).toBe(14);
+    expect(m.looseEdges).toHaveLength(0);
+    expect(manifoldOK(m)).toBe(true);
+    expect(volume(m)).toBeCloseTo(39690, 2);
+
+    // The three chamfer faces meet at one point: (24, 0, 48) moved in by d/2 on each axis.
+    const miter = vertexId(m, 21, 3, 45);
+    expect(miter).toBeGreaterThan(0);
+    expect(vertexId(m, 18, 6, 48)).toBeGreaterThan(0);
+    expect(vertexId(m, 18, 0, 42)).toBeGreaterThan(0);
+    expect(vertexId(m, 24, 6, 42)).toBeGreaterThan(0);
+    expect([...m.vertices.values()].some((v) => Math.hypot(v.x - 24, v.y, v.z - 48) < 1e-6)).toBe(false);
+
+    const idx = new ModelIndex(m);
+    const chamferNormals = [V(0, -1, 1), V(1, 0, 1), V(1, -1, 0)].map((n) => n.normalize());
+    for (const n of chamferNormals) {
+      const face = [...idx.faces.values()].find((fi) => fi.normal.dot(n) > 0.999);
+      expect(face).toBeDefined();
+      expect(face!.face.loops[0]).toContain(miter);
+    }
+  });
+
+  it('bevels all four top edges of a box with miters', () => {
+    const m = makeBox(24, 36, 48);
+    const a = vertexId(m, 0, 0, 48);
+    const b = vertexId(m, 24, 0, 48);
+    const c = vertexId(m, 24, 36, 48);
+    const e = vertexId(m, 0, 36, 48);
+    const d = 6;
+    expect(
+      bevelEdges(
+        m,
+        [
+          [a, b],
+          [b, c],
+          [c, e],
+          [e, a],
+        ],
+        d,
+      ),
+    ).toBe(true);
+
+    expect(m.faces.size).toBe(10);
+    expect(m.looseEdges).toHaveLength(0);
+    expect(manifoldOK(m)).toBe(true);
+    // At height H - d + t the remaining section is a rectangle (w - 2t) by (d - 2t),
+    // so the removed area in the slice is 120t - 4t^2 for t from 0 to d.
+    const removed = 60 * d * d - (4 / 3) * d * d * d;
+    expect(volume(m)).toBeCloseTo(24 * 36 * 48 - removed, 4);
+
+    for (const [x, y] of [
+      [6, 6],
+      [18, 6],
+      [18, 30],
+      [6, 30],
+    ]) {
+      expect(vertexId(m, x, y, 48)).toBeGreaterThan(0);
+    }
+    const idx = new ModelIndex(m);
+    const top = [...idx.faces.values()].find((fi) => fi.normal.dot(V(0, 0, 1)) > 0.999)!;
+    expect(top.area).toBeCloseTo(12 * 24, 5);
+  });
+
+  it('rejects a group of bevels that would remove a whole face, without changing the model', () => {
+    const m = makeBox(24, 36, 48);
+    const a = vertexId(m, 0, 0, 48);
+    const b = vertexId(m, 24, 0, 48);
+    const c = vertexId(m, 24, 36, 48);
+    const e = vertexId(m, 0, 36, 48);
+    const before = m.serialize();
+    // Each top edge can be beveled by 13 alone, but all four together would
+    // make the top face empty.
+    expect(bevelEdges(m, [[a, b], [b, c], [c, e], [e, a]], 13)).toBe(false);
+    expect(m.serialize()).toBe(before);
+  });
+
+  it('treats a repeated edge in either direction as the same edge', () => {
+    const m = makeBox(24, 36, 48);
+    const a = vertexId(m, 0, 0, 48);
+    const b = vertexId(m, 24, 0, 48);
+    expect(bevelEdges(m, [[a, b], [b, a]], 6)).toBe(true);
+    expect(m.faces.size).toBe(7);
+    expect(m.vertices.size).toBe(10);
+    expect(manifoldOK(m)).toBe(true);
+  });
+});
+
+describe('bevel on non-convex solids', () => {
+  it('bevels concave edges with chamfer, angle and round', () => {
+    for (const options of [{}, { angle: 30 }, { round: true, segments: 4 }]) {
+      const m = makeChannel();
+      const before = volume(m);
+      const a = vertexId(m, 20, 0, 10);
+      const b = vertexId(m, 40, 0, 10);
+      expect(bevelEdges(m, [[a, b]], 0.5, options)).toBe(true);
+      expect(manifoldOK(m)).toBe(true);
+      expect(volume(m)).not.toBeCloseTo(before, 3);
+    }
+  });
+
+  it('bevels all edges of a concave face at once', () => {
+    for (const options of [{}, { angle: 30 }, { round: true, segments: 4 }]) {
+      const m = makeChannel();
+      const front = [...m.faces.values()].find((f) => f.loops[0].length === 8 && m.faceNormal(f).y < -0.99)!;
+      const loop = front.loops[0];
+      const edges: [number, number][] = loop.map((id, i) => [id, loop[(i + 1) % loop.length]]);
+      expect(bevelEdges(m, edges, 0.5, options)).toBe(true);
+      expect(manifoldOK(m)).toBe(true);
+    }
+  });
+
+  it('accepts small bevel distances on long edges', () => {
+    const m = makeChannel();
+    const loop = [...m.faces.values()].find((f) => f.loops[0].length === 8)!.loops[0];
+    const edges: [number, number][] = loop.map((id, i) => [id, loop[(i + 1) % loop.length]]);
+    expect(bevelEdges(m, edges, 0.01)).toBe(true);
+    expect(manifoldOK(m)).toBe(true);
+  });
+
+  it('rejects a non-convex bevel that is too large without changing the model', () => {
+    const m = makeChannel();
+    const before = m.serialize();
+    const a = vertexId(m, 0, 0, 0);
+    const b = vertexId(m, 60, 0, 0);
+    expect(bevelEdges(m, [[a, b]], 80)).toBe(false);
+    expect(m.serialize()).toBe(before);
+  });
+});
+
+describe('bevel angle and rounding', () => {
+  it('chamfers at 30 degrees from the top face', () => {
+    const m = makeBox(24, 36, 48);
+    const a = vertexId(m, 0, 0, 48);
+    const b = vertexId(m, 24, 0, 48);
+    const d = 6;
+    expect(bevelEdges(m, [[a, b]], d, { angle: 30 })).toBe(true);
+    expect(m.faces.size).toBe(7);
+    expect(m.vertices.size).toBe(10);
+    expect(manifoldOK(m)).toBe(true);
+
+    const other = d * Math.tan(Math.PI / 6);
+    expect(vertexId(m, 0, d, 48)).toBeGreaterThan(0);
+    expect(vertexId(m, 24, d, 48)).toBeGreaterThan(0);
+    expect(vertexId(m, 0, 0, 48 - other)).toBeGreaterThan(0);
+    expect(vertexId(m, 24, 0, 48 - other)).toBeGreaterThan(0);
+
+    const expected = V(0, -Math.sin(Math.PI / 6), Math.cos(Math.PI / 6));
+    const idx = new ModelIndex(m);
+    const chamfer = [...idx.faces.values()].find((fi) => fi.normal.dot(expected) > 0.999);
+    expect(chamfer).toBeDefined();
+    expect(volume(m)).toBeCloseTo(24 * 36 * 48 - 0.5 * d * other * 24, 4);
+  });
+
+  it('uses the same angle reference when face order or edge direction changes', () => {
+    const m = makeBoxWithReversedFaces();
+    const a = vertexId(m, 0, 0, 48);
+    const b = vertexId(m, 24, 0, 48);
+    const d = 6;
+    // The top face has the highest face id here, but it is still the reference
+    // because its normal is closest to Z.
+    expect(bevelEdges(m, [[b, a]], d, { angle: 30 })).toBe(true);
+    expect(manifoldOK(m)).toBe(true);
+    const other = d * Math.tan(Math.PI / 6);
+    expect(vertexId(m, 0, d, 48)).toBeGreaterThan(0);
+    expect(vertexId(m, 24, d, 48)).toBeGreaterThan(0);
+    expect(vertexId(m, 0, 0, 48 - other)).toBeGreaterThan(0);
+    expect(vertexId(m, 24, 0, 48 - other)).toBeGreaterThan(0);
+  });
+
+  it('measures the angle from the reference face on a non-90 degree edge', () => {
+    const { m, b, e } = makeTriangularPrism();
+    const before = volume(m);
+    expect(bevelEdges(m, [[e, b]], 4, { angle: 30 })).toBe(true);
+    expect(manifoldOK(m)).toBe(true);
+    expect(volume(m)).toBeLessThan(before);
+    // Reference is the front face (normal -Y), not the sloped face with the
+    // lower id. The cut face normal is 30 degrees from the front normal.
+    const expected = V(0.5, -Math.sqrt(3) / 2, 0);
+    const idx = new ModelIndex(m);
+    const chamfer = [...idx.faces.values()].find((fi) => fi.normal.dot(expected) > 0.999);
+    expect(chamfer).toBeDefined();
+    // Distance 4 is measured on the front face, from x = 24 to x = 20.
+    expect(vertexId(m, 20, 0, 0)).toBeGreaterThan(0);
+    expect(vertexId(m, 20, 0, 48)).toBeGreaterThan(0);
+  });
+
+  it('chamfers at 60 degrees from the top face and moves the wider cut to the front', () => {
+    const m = makeBox(24, 36, 48);
+    const a = vertexId(m, 0, 0, 48);
+    const b = vertexId(m, 24, 0, 48);
+    const d = 4;
+    expect(bevelEdge(m, a, b, d, { angle: 60 })).toBe(true);
+    expect(manifoldOK(m)).toBe(true);
+    const other = d * Math.tan(Math.PI / 3);
+    expect(vertexId(m, 0, d, 48)).toBeGreaterThan(0);
+    expect(vertexId(m, 0, 0, 48 - other)).toBeGreaterThan(0);
+    expect(volume(m)).toBeCloseTo(24 * 36 * 48 - 0.5 * d * other * 24, 4);
+  });
+
+  it('rejects angles outside the edge range and distances that do not fit', () => {
+    for (const angle of [0, 90, 120, 180]) {
+      const m = makeBox(24, 36, 48);
+      const before = m.serialize();
+      const a = vertexId(m, 0, 0, 48);
+      const b = vertexId(m, 24, 0, 48);
+      expect(bevelEdges(m, [[a, b]], 4, { angle })).toBe(false);
+      expect(m.serialize()).toBe(before);
+    }
+    const m = makeBox(24, 36, 48);
+    const before = m.serialize();
+    const a = vertexId(m, 0, 0, 48);
+    const b = vertexId(m, 24, 0, 48);
+    expect(bevelEdges(m, [[a, b]], 40, { angle: 30 })).toBe(false);
+    expect(m.serialize()).toBe(before);
+  });
+
+  it('bevels each solid separately in a multi-solid model with angle and round', () => {
+    const makePair = () => {
+      const m = makeBox(24, 36, 48);
+      addBox(m, V(100, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 24, 36, 48);
+      m.prune();
+      return m;
+    };
+    const cases = [
+      { options: { angle: 30 }, faces: 13 },
+      { options: { angle: 45 }, faces: 13 },
+      { options: { round: true, segments: 4 }, faces: 16 },
+    ];
+    for (const { options, faces } of cases) {
+      const m = makePair();
+      const a = vertexId(m, 0, 0, 48);
+      const b = vertexId(m, 24, 0, 48);
+      expect(bevelEdges(m, [[a, b]], 4, options)).toBe(true);
+      expect(m.faces.size).toBe(faces);
+      expect(manifoldOK(m)).toBe(true);
+    }
+  });
+
+  it('rounds one box edge with a faceted arc', () => {
+    const m = makeBox(24, 36, 48);
+    const a = vertexId(m, 0, 0, 48);
+    const b = vertexId(m, 24, 0, 48);
+    const radius = 6;
+    const segments = 6;
+    const before = volume(m);
+    expect(bevelEdges(m, [[a, b]], radius, { round: true, segments })).toBe(true);
+    expect(m.faces.size).toBe(6 + segments);
+    expect(m.looseEdges).toHaveLength(0);
+    expect(manifoldOK(m)).toBe(true);
+
+    const removed = before - volume(m);
+    expect(removed).toBeGreaterThan(0);
+    expect(removed).toBeLessThan(0.5 * radius * radius * 24);
+
+    const idx = new ModelIndex(m);
+    const arcFaces = [...idx.faces.values()].filter(
+      (fi) => fi.normal.y < -0.01 && fi.normal.z > 0.01 && Math.abs(fi.normal.x) < 1e-3,
+    );
+    expect(arcFaces).toHaveLength(segments);
+    for (const fi of arcFaces) expect(fi.face.smooth).toBe(true);
+    for (const fi of idx.faces.values()) {
+      if (!arcFaces.includes(fi)) expect(fi.face.smooth).toBe(false);
+    }
+
+    // New points on the rounded edge stay close to the arc of radius R
+    // around the centre (y = R, z = 48 - R).
+    const center = { y: radius, z: 48 - radius };
+    const near = [...m.vertices.values()].filter(
+      (v) => Math.hypot(v.y - center.y, v.z - center.z) < radius + 1,
+    );
+    expect(near.length).toBeGreaterThanOrEqual(segments + 1);
+    for (const v of near) {
+      const r = Math.hypot(v.y - center.y, v.z - center.z);
+      expect(r).toBeGreaterThanOrEqual(radius - 1e-3);
+      expect(r).toBeLessThanOrEqual(radius / Math.cos(Math.PI / (4 * segments)) + 0.02);
+    }
+  });
+
+  it('rounds all four top edges with miters', () => {
+    const m = makeBox(24, 36, 48);
+    const a = vertexId(m, 0, 0, 48);
+    const b = vertexId(m, 24, 0, 48);
+    const c = vertexId(m, 24, 36, 48);
+    const e = vertexId(m, 0, 36, 48);
+    const before = volume(m);
+    expect(
+      bevelEdges(
+        m,
+        [
+          [a, b],
+          [b, c],
+          [c, e],
+          [e, a],
+        ],
+        6,
+        { round: true, segments: 4 },
+      ),
+    ).toBe(true);
+    expect(m.looseEdges).toHaveLength(0);
+    expect(manifoldOK(m)).toBe(true);
+    expect(volume(m)).toBeLessThan(before);
+    expect([...m.vertices.values()].some((v) => Math.hypot(v.x - 24, v.y - 0, v.z - 48) < 1e-6)).toBe(false);
+  });
+
+  it('rounds every edge of a box with closed miters', () => {
+    const m = makeBox(24, 36, 48);
+    const edges = new ModelIndex(m).edgeList.map((e) => [e.a, e.b] as [number, number]);
+    const before = volume(m);
+    expect(bevelEdges(m, edges, 4, { round: true, segments: 3 })).toBe(true);
+    expect(m.looseEdges).toHaveLength(0);
+    expect(manifoldOK(m)).toBe(true);
+    expect(volume(m)).toBeLessThan(before);
+  });
+
+  it('rejects a rounded bevel that is too large without changing the model', () => {
+    const m = makeBox(24, 36, 48);
+    const a = vertexId(m, 0, 0, 48);
+    const b = vertexId(m, 24, 0, 48);
+    const c = vertexId(m, 24, 36, 48);
+    const e = vertexId(m, 0, 36, 48);
+    const before = m.serialize();
+    expect(
+      bevelEdges(
+        m,
+        [
+          [a, b],
+          [b, c],
+          [c, e],
+          [e, a],
+        ],
+        20,
+        { round: true, segments: 4 },
+      ),
+    ).toBe(false);
+    expect(m.serialize()).toBe(before);
+  });
+});
+
+/** True when every face loop lies in one plane. */
+function allFacesPlanar(model: Model): boolean {
+  const idx = new ModelIndex(model);
+  for (const fi of idx.faces.values()) {
+    for (const loop of fi.face.loops) {
+      const pts = loop.map((id) => model.position(id));
+      const d0 = fi.normal.dot(pts[0]);
+      if (pts.some((p) => Math.abs(fi.normal.dot(p) - d0) > 1e-3)) return false;
+    }
+  }
+  return true;
+}
+
+/** Convex wedge with a very thin top ridge, like the sample project. */
+function makeThinWedge(): Model {
+  const m = new Model();
+  const v = (x: number, y: number, z: number) => m.addVertex(V(x, y, z));
+  const fl = v(-84.435, 0, 0);
+  const fr = v(84.435, 0, 0);
+  const br = v(84.435, 137.776, 0);
+  const bl = v(-84.435, 137.776, 0);
+  const rfl = v(-0.0535, 0, 105.906);
+  const rfr = v(0.0535, 0, 105.906);
+  const rbl = v(-0.0535, 137.776, 105.906);
+  const rbr = v(0.0535, 137.776, 105.906);
+  m.addFace([[bl, br, fr, fl]]);
+  m.addFace([[rbl, rfl, rfr, rbr]]);
+  m.addFace([[fl, fr, rfr, rfl]]);
+  m.addFace([[fl, rfl, rbl, bl]]);
+  m.addFace([[rfr, fr, br, rbr]]);
+  m.addFace([[br, bl, rbl, rbr]]);
+  m.prune();
+  return m;
+}
+
+describe('bevel sample cases', () => {
+  it('mitres all edges of a non-convex channel without corner caps', () => {
+    const m = makeChannel();
+    const before = volume(m);
+    const edges = new ModelIndex(m).edgeList.map((e) => [e.a, e.b] as [number, number]);
+    expect(bevelEdges(m, edges, 1, { angle: 45 })).toBe(true);
+    expect(manifoldOK(m)).toBe(true);
+    expect(m.faces.size).toBe(10 + 24);
+    expect([...m.faces.values()].every((f) => f.loops[0].length >= 4)).toBe(true);
+    expect(allFacesPlanar(m)).toBe(true);
+    expect(volume(m)).toBeLessThan(before);
+  });
+
+  it('rounds all edges of a non-convex channel with planar corner patches', () => {
+    const m = makeChannel();
+    const before = volume(m);
+    const edges = new ModelIndex(m).edgeList.map((e) => [e.a, e.b] as [number, number]);
+    expect(bevelEdges(m, edges, 1, { round: true, segments: 4 })).toBe(true);
+    expect(manifoldOK(m)).toBe(true);
+    expect(allFacesPlanar(m)).toBe(true);
+    expect(volume(m)).toBeLessThan(before);
+  });
+
+  it('bevels every edge of one convex solid in a multi-solid model', () => {
+    const m = makeBox(24, 36, 48);
+    addBox(m, V(100, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 24, 36, 48);
+    m.prune();
+    const edges = new ModelIndex(m)
+      .edgeList.filter((e) => m.position(e.a).x < 50 && m.position(e.b).x < 50)
+      .map((e) => [e.a, e.b] as [number, number]);
+    expect(bevelEdges(m, edges, 3, { angle: 45 })).toBe(true);
+    expect(manifoldOK(m)).toBe(true);
+    expect(m.faces.size).toBe(18 + 6);
+    expect([...m.faces.values()].some((f) => f.loops[0].length === 3)).toBe(false);
+  });
+
+  it('bevels a convex wedge with a collapsed thin top face', () => {
+    for (const options of [{ angle: 45 }, { round: true, segments: 4 }]) {
+      const m = makeThinWedge();
+      const before = volume(m);
+      const edges = new ModelIndex(m).edgeList.map((e) => [e.a, e.b] as [number, number]);
+      expect(bevelEdges(m, edges, 1, options)).toBe(true);
+      expect(manifoldOK(m)).toBe(true);
+      expect(allFacesPlanar(m)).toBe(true);
+      expect(volume(m)).toBeLessThan(before);
+    }
+    const m = makeThinWedge();
+    const face = [...m.faces.values()].find((f) => f.loops[0].length === 4 && m.faceNormal(f).y < -0.9)!;
+    const loop = face.loops[0];
+    const edges = loop.map((id, i) => [id, loop[(i + 1) % loop.length]] as [number, number]);
+    expect(bevelEdges(m, edges, 1, { angle: 45 })).toBe(true);
+    expect(manifoldOK(m)).toBe(true);
+  });
+});

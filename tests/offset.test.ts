@@ -1,0 +1,655 @@
+import { describe, expect, it } from 'vitest';
+import { PerspectiveCamera, Ray, Vector3 } from 'three';
+import type { App } from '../src/app';
+import type { Pt } from '../src/core/arrange2d';
+import { inferSnap, rayFromClient, type SnapResult, type Viewport } from '../src/core/infer';
+import { ModelIndex } from '../src/core/indexing';
+import { Model } from '../src/core/model';
+import {
+  offsetClosedLoop2D,
+  offsetOpenChain2D,
+  prepareOffset,
+} from '../src/core/offset';
+import { addBox, addLooseEdge } from '../src/core/ops';
+import { OffsetTool } from '../src/tools/offset';
+import { emptySelection, type SelectionView } from '../src/view/view';
+
+const V = (x: number, y: number, z: number) => new Vector3(x, y, z);
+
+function makeBox(w = 48, d = 48, h = 48): Model {
+  const m = new Model();
+  addBox(m, V(0, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), w, d, h);
+  m.prune();
+  return m;
+}
+
+function faceIdByNormal(model: Model, normal: Vector3): number {
+  for (const f of model.faces.values()) {
+    if (model.faceNormal(f).dot(normal) > 0.99) return f.id;
+  }
+  throw new Error('face not found');
+}
+
+function topFaceId(model: Model): number {
+  return faceIdByNormal(model, V(0, 0, 1));
+}
+
+function topEdgeSelection(model: Model): [number, number][] {
+  const face = model.faces.get(topFaceId(model))!;
+  const loop = face.loops[0];
+  const edges: [number, number][] = [];
+  for (let i = 0; i < loop.length; i++) edges.push([loop[i], loop[(i + 1) % loop.length]]);
+  return edges;
+}
+
+function hasVertex(model: Model, x: number, y: number, z: number): boolean {
+  return [...model.vertices.values()].some((v) => Math.hypot(v.x - x, v.y - y, v.z - z) < 1e-4);
+}
+
+function manifoldOK(model: Model): boolean {
+  if (model.looseEdges.length > 0) return false;
+  return new ModelIndex(model).edgeList.every((e) => e.faces.length === 2);
+}
+
+function topAreas(model: Model): number[] {
+  return [...new ModelIndex(model).faces.values()]
+    .filter((fi) => fi.normal.z > 0.99)
+    .map((fi) => fi.area)
+    .sort((a, b) => a - b);
+}
+
+function makeMockApp(model: Model = makeBox()) {
+  const camera = new PerspectiveCamera(45, 800 / 600, 0.1, 10000);
+  camera.up.set(0, 0, 1);
+  camera.position.set(130, -170, 130);
+  camera.lookAt(0, 0, 0);
+  camera.updateProjectionMatrix();
+  camera.updateMatrixWorld();
+  const vp: Viewport = { camera, left: 0, top: 0, width: 800, height: 600 };
+  const ray = new Ray();
+  const state = {
+    model,
+    index: new ModelIndex(model),
+    selection: emptySelection() as SelectionView,
+    ghost: null as ModelIndex | null,
+    lastTip: null as string | null,
+    lastFlash: null as string | null,
+    lastSnap: null as SnapResult | null,
+    hoverFaceId: null as number | null,
+  };
+  const app = {
+    selectedGroupId: null as number | null,
+    get selectedGroup() {
+      return null;
+    },
+    localCamera: camera,
+    resolveCurrentPivot() {
+      return null;
+    },
+    get model() {
+      return state.model;
+    },
+    get index() {
+      return state.index;
+    },
+    get selection() {
+      return state.selection;
+    },
+    setSelection(selection: SelectionView) {
+      state.selection = {
+        faces: [...selection.faces],
+        edges: selection.edges.map(([a, b]) => [a, b]),
+      };
+    },
+    mouse: { x: 0, y: 0 },
+    ray,
+    view: {
+      camera,
+      setGhost(ghost: ModelIndex | null) {
+        state.ghost = ghost;
+      },
+      setHoverFace(_index: ModelIndex, id: number | null) {
+        state.hoverFaceId = id;
+      },
+    },
+    get vp() {
+      return vp;
+    },
+    snap(): SnapResult | null {
+      return inferSnap(state.model, state.index, camera, vp, app.mouse.x, app.mouse.y);
+    },
+    showSnap(snap: SnapResult | null) {
+      state.lastSnap = snap;
+    },
+    hideSnap() {
+      state.lastSnap = null;
+    },
+    showTip(text: string) {
+      state.lastTip = text;
+    },
+    hideTip() {
+      state.lastTip = null;
+    },
+    flash(text: string) {
+      state.lastFlash = text;
+    },
+    commit(_label: string, fn: (m: Model) => void): boolean {
+      const before = state.model.serialize();
+      const next = state.model.clone();
+      fn(next);
+      next.prune();
+      if (before === next.serialize()) return false;
+      state.model = next;
+      state.index = new ModelIndex(next);
+      state.selection = emptySelection();
+      return true;
+    },
+  };
+  const setCursor = (world: Vector3): void => {
+    const p = world.clone().project(camera);
+    app.mouse.x = vp.left + (p.x * 0.5 + 0.5) * vp.width;
+    app.mouse.y = vp.top + (-p.y * 0.5 + 0.5) * vp.height;
+    rayFromClient(app.mouse.x, app.mouse.y, camera, vp, ray);
+  };
+  const selectFace = (id: number): void => {
+    state.selection = { faces: [id], edges: [] };
+  };
+  return { app: app as unknown as App, state, setCursor, selectFace };
+}
+
+function rect(x0: number, y0: number, x1: number, y1: number): Pt[] {
+  return [
+    { x: x0, y: y0 },
+    { x: x1, y: y0 },
+    { x: x1, y: y1 },
+    { x: x0, y: y1 },
+  ];
+}
+
+describe('offset geometry', () => {
+  it('offsets a closed loop inward and outward and rejects a collapse', () => {
+    const square = rect(0, 0, 24, 24);
+    const inset = offsetClosedLoop2D(square, 4)!;
+    expect(inset).toEqual([
+      { x: 4, y: 4 },
+      { x: 20, y: 4 },
+      { x: 20, y: 20 },
+      { x: 4, y: 20 },
+    ]);
+    const outset = offsetClosedLoop2D(square, -4)!;
+    expect(outset).toEqual([
+      { x: -4, y: -4 },
+      { x: 28, y: -4 },
+      { x: 28, y: 28 },
+      { x: -4, y: 28 },
+    ]);
+    expect(offsetClosedLoop2D(square, 12)).toBeNull();
+    expect(offsetClosedLoop2D(square, 0)).toBeNull();
+  });
+
+  it('offsets a clockwise loop in the same direction', () => {
+    const square = rect(0, 0, 24, 24).reverse();
+    const inset = offsetClosedLoop2D(square, 4)!;
+    expect(inset).toHaveLength(4);
+    for (const p of inset) {
+      expect(p.x).toBeGreaterThanOrEqual(4 - 1e-6);
+      expect(p.x).toBeLessThanOrEqual(20 + 1e-6);
+      expect(p.y).toBeGreaterThanOrEqual(4 - 1e-6);
+      expect(p.y).toBeLessThanOrEqual(20 + 1e-6);
+    }
+  });
+
+  it('offsets an open L-shaped chain with a mitered corner', () => {
+    const chain: Pt[] = [
+      { x: 0, y: 0 },
+      { x: 24, y: 0 },
+      { x: 24, y: 24 },
+    ];
+    const left = offsetOpenChain2D(chain, 4)!;
+    expect(left[0].x).toBeCloseTo(0, 6);
+    expect(left[0].y).toBeCloseTo(4, 6);
+    expect(left[1].x).toBeCloseTo(20, 6);
+    expect(left[1].y).toBeCloseTo(4, 6);
+    expect(left[2].x).toBeCloseTo(20, 6);
+    expect(left[2].y).toBeCloseTo(24, 6);
+    const right = offsetOpenChain2D(chain, -4)!;
+    expect(right[1].x).toBeCloseTo(28, 6);
+    expect(right[1].y).toBeCloseTo(-4, 6);
+  });
+});
+
+describe('offset targets', () => {
+  it('offsets a face inward by splitting it into an inner face and a ring', () => {
+    const m = makeBox();
+    const id = topFaceId(m);
+    const prep = prepareOffset(m, new ModelIndex(m), { faces: [id], edges: [] });
+    expect('target' in prep).toBe(true);
+    if (!('target' in prep)) return;
+    expect(prep.target.apply(m, 4)).toBe(true);
+    expect(m.faces.size).toBe(7);
+    expect(m.looseEdges).toHaveLength(0);
+    expect(manifoldOK(m)).toBe(true);
+    const areas = topAreas(m);
+    expect(areas[0]).toBeCloseTo(48 * 48 - 40 * 40, 4);
+    expect(areas[1]).toBeCloseTo(40 * 40, 4);
+    expect(hasVertex(m, 4, 4, 48)).toBe(true);
+    expect(hasVertex(m, 44, 44, 48)).toBe(true);
+  });
+
+  it('offsets a face outward by moving its boundary vertices', () => {
+    const m = makeBox();
+    const id = topFaceId(m);
+    const prep = prepareOffset(m, new ModelIndex(m), { faces: [id], edges: [] });
+    if (!('target' in prep)) throw new Error('target missing');
+    expect(prep.target.apply(m, -4)).toBe(true);
+    expect(m.faces.size).toBe(6);
+    expect(m.looseEdges).toHaveLength(0);
+    expect(manifoldOK(m)).toBe(true);
+    expect(new ModelIndex(m).faces.get(id)!.area).toBeCloseTo(56 * 56, 4);
+    expect(hasVertex(m, -4, -4, 48)).toBe(true);
+    expect(hasVertex(m, 52, 52, 48)).toBe(true);
+    expect(hasVertex(m, 0, 0, 0)).toBe(true);
+  });
+
+  it('treats the selected outer face edges like the face outline', () => {
+    const m = makeBox();
+    const prep = prepareOffset(m, new ModelIndex(m), {
+      faces: [],
+      edges: topEdgeSelection(m),
+    });
+    expect('target' in prep).toBe(true);
+    if (!('target' in prep)) return;
+    expect(prep.target.apply(m, 4)).toBe(true);
+    expect(m.faces.size).toBe(7);
+    const areas = topAreas(m);
+    expect(areas[0]).toBeCloseTo(48 * 48 - 40 * 40, 4);
+    expect(areas[1]).toBeCloseTo(40 * 40, 4);
+  });
+
+  it('offsets an open loose edge chain and adds end connectors', () => {
+    const m = new Model();
+    const a = m.addVertex(V(0, 0, 0));
+    const b = m.addVertex(V(24, 0, 0));
+    const c = m.addVertex(V(24, 24, 0));
+    addLooseEdge(m, a, b);
+    addLooseEdge(m, b, c);
+    m.prune();
+    const prep = prepareOffset(m, new ModelIndex(m), {
+      faces: [],
+      edges: [
+        [a, b],
+        [b, c],
+      ],
+    });
+    if (!('target' in prep)) throw new Error('target missing');
+    expect(prep.target.signedDistanceAt(V(12, 6, 0))).toBeCloseTo(6, 4);
+    expect(prep.target.signedDistanceAt(V(12, -6, 0))).toBeCloseTo(-6, 4);
+    expect(prep.target.apply(m, 4)).toBe(true);
+    expect(m.faces.size).toBe(0);
+    expect(m.looseEdges).toHaveLength(6);
+    expect(hasVertex(m, 0, 4, 0)).toBe(true);
+    expect(hasVertex(m, 20, 4, 0)).toBe(true);
+    expect(hasVertex(m, 20, 24, 0)).toBe(true);
+  });
+
+  it('offsets a closed loop of loose edges', () => {
+    const m = new Model();
+    const ids = [V(0, 0, 0), V(24, 0, 0), V(24, 16, 0), V(0, 16, 0)].map((p) => m.addVertex(p));
+    const edges: [number, number][] = [];
+    for (let i = 0; i < 4; i++) {
+      const a = ids[i];
+      const b = ids[(i + 1) % 4];
+      addLooseEdge(m, a, b);
+      edges.push([a, b]);
+    }
+    m.prune();
+    const prep = prepareOffset(m, new ModelIndex(m), { faces: [], edges });
+    if (!('target' in prep)) throw new Error('target missing');
+    expect(prep.target.signedDistanceAt(V(12, 8, 0))).toBeCloseTo(8, 4);
+    expect(prep.target.signedDistanceAt(V(-6, 8, 0))).toBeCloseTo(-6, 4);
+    expect(prep.target.apply(m, 4)).toBe(true);
+    expect(m.faces.size).toBe(0);
+    expect(m.looseEdges).toHaveLength(8);
+    expect(hasVertex(m, 4, 4, 0)).toBe(true);
+    expect(hasVertex(m, 20, 4, 0)).toBe(true);
+    expect(hasVertex(m, 20, 12, 0)).toBe(true);
+    expect(hasVertex(m, 4, 12, 0)).toBe(true);
+  });
+
+  it('offsets an open edge chain lying on a face and splits the face', () => {
+    const m = makeBox(24, 36, 48);
+    const top = topFaceId(m);
+    const face = m.faces.get(top)!;
+    const loop = face.loops[0];
+    // Find two connected top boundary edges.
+    const edges: [number, number][] = [
+      [loop[0], loop[1]],
+      [loop[1], loop[2]],
+    ];
+    const prep = prepareOffset(m, new ModelIndex(m), { faces: [], edges });
+    if (!('target' in prep)) throw new Error('target missing');
+    expect(prep.target.apply(m, 4)).toBe(true);
+    expect(m.faces.size).toBe(7);
+    expect(m.looseEdges).toHaveLength(0);
+    expect(manifoldOK(m)).toBe(true);
+  });
+
+  it('rejects single, disconnected, and non-coplanar edges', () => {
+    const m = new Model();
+    const a = m.addVertex(V(0, 0, 0));
+    const b = m.addVertex(V(24, 0, 0));
+    const c = m.addVertex(V(24, 24, 0));
+    const d = m.addVertex(V(24, 24, 12));
+    const e = m.addVertex(V(48, 0, 0));
+    const f = m.addVertex(V(72, 0, 0));
+    addLooseEdge(m, a, b);
+    addLooseEdge(m, b, c);
+    addLooseEdge(m, c, d);
+    addLooseEdge(m, e, f);
+    m.prune();
+    const idx = new ModelIndex(m);
+    expect('error' in prepareOffset(m, idx, { faces: [], edges: [] })).toBe(true);
+    expect('error' in prepareOffset(m, idx, { faces: [], edges: [[a, b]] })).toBe(true);
+    expect(
+      'error' in prepareOffset(m, idx, { faces: [], edges: [[a, b], [e, f]] }),
+    ).toBe(true);
+    expect(
+      'error' in prepareOffset(m, idx, { faces: [], edges: [[a, b], [b, c], [c, d]] }),
+    ).toBe(true);
+  });
+});
+
+describe('Offset tool', () => {
+  it('previews from the cursor and commits an inward offset on a click', () => {
+    const { app, state, setCursor, selectFace } = makeMockApp();
+    const tool = new OffsetTool();
+    tool.activate();
+    selectFace(topFaceId(state.model));
+
+    setCursor(V(10, 10, 48));
+    tool.onMove(app);
+    expect(state.ghost).not.toBeNull();
+    expect(state.lastTip).toBe('10"');
+
+    tool.onPointerDown(app);
+    tool.onPointerUp(app);
+    expect(state.ghost).toBeNull();
+    expect(state.lastTip).toBeNull();
+    expect(state.model.faces.size).toBe(7);
+    const areas = topAreas(state.model);
+    expect(areas[0]).toBeCloseTo(28 * 28, 4);
+    expect(areas[1]).toBeCloseTo(48 * 48 - 28 * 28, 4);
+  });
+
+  it('offsets outward when the cursor is outside the face', () => {
+    const { app, state, setCursor, selectFace } = makeMockApp();
+    const tool = new OffsetTool();
+    tool.activate();
+    selectFace(topFaceId(state.model));
+
+    setCursor(V(60, 24, 48));
+    tool.onMove(app);
+    expect(state.ghost).not.toBeNull();
+    expect(state.lastTip).toBe('1\'');
+    tool.onPointerDown(app);
+    tool.onPointerUp(app);
+
+    expect(state.model.faces.size).toBe(6);
+    expect(new ModelIndex(state.model).faces.get(topFaceId(state.model))!.area).toBeCloseTo(72 * 72, 4);
+    expect(hasVertex(state.model, -12, -12, 48)).toBe(true);
+    expect(hasVertex(state.model, 60, 60, 48)).toBe(true);
+  });
+
+  it('accepts typed distances and flips direction with a negative value', () => {
+    {
+      const { app, state, setCursor, selectFace } = makeMockApp();
+      const tool = new OffsetTool();
+      tool.activate();
+      selectFace(topFaceId(state.model));
+      setCursor(V(10, 10, 48));
+      tool.onInput(app, 'x');
+      expect(state.ghost).toBeNull();
+      tool.onInput(app, '4');
+      expect(state.ghost).not.toBeNull();
+      expect(state.lastTip).toBe('4"');
+      expect(tool.onSubmit(app, '4')).toBe(false);
+      const areas = topAreas(state.model);
+      expect(areas[0]).toBeCloseTo(48 * 48 - 40 * 40, 4);
+      expect(areas[1]).toBeCloseTo(40 * 40, 4);
+    }
+    {
+      const { app, state, setCursor, selectFace } = makeMockApp();
+      const tool = new OffsetTool();
+      tool.activate();
+      selectFace(topFaceId(state.model));
+      setCursor(V(10, 10, 48));
+      expect(tool.onSubmit(app, '-4')).toBe(false);
+      expect(new ModelIndex(state.model).faces.get(topFaceId(state.model))!.area).toBeCloseTo(
+        56 * 56,
+        4,
+      );
+    }
+  });
+
+  it('offsets selected loose edges with a typed distance', () => {
+    const m = new Model();
+    const a = m.addVertex(V(0, 0, 0));
+    const b = m.addVertex(V(24, 0, 0));
+    const c = m.addVertex(V(24, 24, 0));
+    addLooseEdge(m, a, b);
+    addLooseEdge(m, b, c);
+    m.prune();
+    const { app, state, setCursor } = makeMockApp(m);
+    state.selection = {
+      faces: [],
+      edges: [
+        [a, b],
+        [b, c],
+      ],
+    };
+    const tool = new OffsetTool();
+    tool.activate();
+    setCursor(V(12, 6, 0));
+    tool.onMove(app);
+    expect(state.ghost).not.toBeNull();
+    expect(state.lastTip).toBe('6"');
+    expect(tool.onSubmit(app, '4')).toBe(false);
+    expect(state.model.looseEdges).toHaveLength(6);
+    expect(hasVertex(state.model, 0, 4, 0)).toBe(true);
+    expect(hasVertex(state.model, 20, 4, 0)).toBe(true);
+    expect(hasVertex(state.model, 20, 24, 0)).toBe(true);
+  });
+
+  it('highlights a hovered face and offsets it with two clicks without selecting it', () => {
+    const { app, state, setCursor } = makeMockApp();
+    const tool = new OffsetTool();
+    tool.activate();
+    const top = topFaceId(state.model);
+
+    setCursor(V(10, 10, 48));
+    tool.onMove(app);
+    expect(state.hoverFaceId).toBe(top);
+    expect(state.selection.faces).toHaveLength(0);
+    expect(state.selection.edges).toHaveLength(0);
+    expect(state.ghost).toBeNull();
+
+    // First click starts the offset and does not commit it.
+    tool.onPointerDown(app);
+    tool.onPointerUp(app);
+    expect(state.hoverFaceId).toBeNull();
+    expect(state.model.faces.size).toBe(6);
+    expect(state.ghost).toBeNull();
+
+    setCursor(V(6, 6, 48));
+    tool.onMove(app);
+    expect(state.ghost).not.toBeNull();
+    expect(state.lastTip).toBe('6"');
+
+    // Second click finishes it.
+    tool.onPointerDown(app);
+    expect(state.model.faces.size).toBe(7);
+    expect(state.ghost).toBeNull();
+    const areas = topAreas(state.model);
+    expect(areas[0]).toBeCloseTo(48 * 48 - 36 * 36, 4);
+    expect(areas[1]).toBeCloseTo(36 * 36, 4);
+  });
+
+  it('offsets preselected loose edges with a preview and a click', () => {
+    const m = new Model();
+    const a = m.addVertex(V(0, 0, 0));
+    const b = m.addVertex(V(24, 0, 0));
+    const c = m.addVertex(V(24, 24, 0));
+    addLooseEdge(m, a, b);
+    addLooseEdge(m, b, c);
+    m.prune();
+    const { app, state, setCursor } = makeMockApp(m);
+    state.selection = {
+      faces: [],
+      edges: [
+        [a, b],
+        [b, c],
+      ],
+    };
+    const tool = new OffsetTool();
+    tool.activate();
+    setCursor(V(12, 6, 0));
+    tool.onMove(app);
+    expect(state.ghost).not.toBeNull();
+    expect(state.lastTip).toBe('6"');
+    expect(state.hoverFaceId).toBeNull();
+    tool.onPointerDown(app);
+    tool.onPointerUp(app);
+    expect(state.ghost).toBeNull();
+    expect(state.lastTip).toBeNull();
+    expect(state.model.looseEdges).toHaveLength(6);
+    expect(hasVertex(state.model, 0, 6, 0)).toBe(true);
+    expect(hasVertex(state.model, 18, 6, 0)).toBe(true);
+  });
+
+  it('clears the hover highlight and active session on Escape', () => {
+    const { app, state, setCursor } = makeMockApp();
+    const tool = new OffsetTool();
+    tool.activate();
+
+    setCursor(V(24, 24, 48));
+    tool.onMove(app);
+    expect(state.hoverFaceId).not.toBeNull();
+    tool.onCancel(app);
+    expect(state.hoverFaceId).toBeNull();
+
+    tool.onMove(app);
+    expect(state.hoverFaceId).not.toBeNull();
+    tool.onPointerDown(app);
+    setCursor(V(10, 10, 48));
+    tool.onMove(app);
+    expect(state.ghost).not.toBeNull();
+    const before = state.model.serialize();
+    tool.onCancel(app);
+    expect(state.ghost).toBeNull();
+    expect(state.lastTip).toBeNull();
+    expect(state.hoverFaceId).toBeNull();
+    expect(state.model.serialize()).toBe(before);
+
+    setCursor(V(24, 24, 48));
+    tool.onMove(app);
+    expect(state.hoverFaceId).not.toBeNull();
+  });
+
+  it('starts a hover offset on an outside point and commits when clicking again', () => {
+    const { app, state, setCursor } = makeMockApp();
+    const tool = new OffsetTool();
+    tool.activate();
+    setCursor(V(24, 24, 48));
+    tool.onMove(app);
+    tool.onPointerDown(app);
+    setCursor(V(60, 24, 48));
+    tool.onMove(app);
+    expect(state.ghost).not.toBeNull();
+    expect(state.lastTip).toBe('1\'');
+    tool.onPointerDown(app);
+    expect(state.model.faces.size).toBe(6);
+    expect(hasVertex(state.model, -12, -12, 48)).toBe(true);
+    expect(hasVertex(state.model, 60, 60, 48)).toBe(true);
+  });
+
+  it('accepts a typed distance after clicking a hovered face', () => {
+    const { app, state, setCursor } = makeMockApp();
+    const tool = new OffsetTool();
+    tool.activate();
+    setCursor(V(24, 24, 48));
+    tool.onMove(app);
+    tool.onPointerDown(app);
+    setCursor(V(10, 10, 48));
+    tool.onInput(app, '4');
+    expect(state.ghost).not.toBeNull();
+    expect(state.lastTip).toBe('4"');
+    expect(tool.onSubmit(app, '4')).toBe(false);
+    const areas = topAreas(state.model);
+    expect(areas[0]).toBeCloseTo(48 * 48 - 40 * 40, 4);
+    expect(areas[1]).toBeCloseTo(40 * 40, 4);
+  });
+
+  it('clears the hover highlight off the face and ignores a click on empty ground', () => {
+    const { app, state, setCursor } = makeMockApp();
+    const tool = new OffsetTool();
+    tool.activate();
+    setCursor(V(24, 24, 48));
+    tool.onMove(app);
+    expect(state.hoverFaceId).not.toBeNull();
+    setCursor(V(120, 120, 0));
+    tool.onMove(app);
+    expect(state.hoverFaceId).toBeNull();
+    const before = state.model.serialize();
+    tool.onPointerDown(app);
+    tool.onPointerUp(app);
+    expect(state.model.serialize()).toBe(before);
+    expect(state.ghost).toBeNull();
+  });
+
+  it('explains why a selection cannot be offset', () => {
+    const { app, state, selectFace } = makeMockApp();
+    const tool = new OffsetTool();
+    tool.activate();
+    const before = state.model.serialize();
+    expect(tool.onSubmit(app, '4')).toBe(false);
+    expect(state.lastFlash).toContain('Hover over a face');
+    expect(state.model.serialize()).toBe(before);
+    selectFace(topFaceId(state.model));
+    expect(tool.onSubmit(app, '0')).toBe(false);
+    expect(state.lastFlash).toContain('Enter a distance');
+  });
+
+  it('cancels a preview without changing the model', () => {
+    const { app, state, setCursor, selectFace } = makeMockApp();
+    const tool = new OffsetTool();
+    tool.activate();
+    selectFace(topFaceId(state.model));
+    setCursor(V(10, 10, 48));
+    tool.onMove(app);
+    expect(state.ghost).not.toBeNull();
+    const before = state.model.serialize();
+    tool.onCancel(app);
+    expect(state.ghost).toBeNull();
+    expect(state.lastTip).toBeNull();
+    expect(state.model.serialize()).toBe(before);
+  });
+
+  it('does not treat a selected group as an offset selection', () => {
+    const { app, state, setCursor } = makeMockApp();
+    const tool = new OffsetTool();
+    tool.activate();
+    app.selectedGroupId = 7;
+    state.selection = { faces: [], edges: [] };
+
+    setCursor(V(24, 24, 48));
+    tool.onMove(app);
+    expect(state.hoverFaceId).not.toBeNull();
+    expect(state.ghost).toBeNull();
+
+    const before = state.model.serialize();
+    expect(tool.onSubmit(app, '4')).toBe(false);
+    expect(state.lastFlash).toContain('Hover over a face');
+    expect(state.model.serialize()).toBe(before);
+  });
+});
+

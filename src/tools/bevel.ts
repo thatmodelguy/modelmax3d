@@ -1,0 +1,221 @@
+import { Vector3 } from 'three';
+import type { App } from '../app';
+import { bevelEdges, type BevelOptions } from '../core/bevel';
+import { raycastFaces } from '../core/indexing';
+import { rayFromClient, snapLengthToGrid } from '../core/infer';
+import { edgeKey } from '../core/model';
+import { pickEdge } from '../core/selection';
+import { formatLength, parseLength } from '../core/units';
+import { TransformTool } from './transform-common';
+
+interface DragState {
+  startX: number;
+  startY: number;
+  /** World inches per screen pixel at the selected edge. */
+  unit: number;
+  edges: [number, number][];
+}
+
+type HoverTarget =
+  | { kind: 'edge'; edge: [number, number] }
+  | { kind: 'face'; faceId: number };
+
+export class BevelTool extends TransformTool {
+  readonly id = 'bevel';
+  readonly name = 'Bevel';
+  readonly measurementLabel = 'Distance';
+  readonly placeholder = '6" or 3';
+  readonly hint =
+    'Select one or more faces or edges with Select (hold Shift to add more), or hover over a face or edge with nothing selected. Selected faces bevel all their edges. Choose an angle or Round, then drag in the view or type a size and press Enter. Esc cancels.';
+
+  private drag: DragState | null = null;
+  private hoverTarget: HoverTarget | null = null;
+
+  protected resetState(): void {
+    this.drag = null;
+    this.hoverTarget = null;
+  }
+
+  protected reset(app: App): void {
+    super.reset(app);
+    app.view.setHoverFace(app.index, null);
+    app.view.setHoverEdge(app.index, null);
+  }
+
+  private addEdge(
+    app: App,
+    a: number,
+    b: number,
+    seen: Set<string>,
+    out: [number, number][],
+  ): void {
+    const key = edgeKey(a, b);
+    if (seen.has(key)) return;
+    const rec = app.index.edges.get(key);
+    if (!rec || rec.faces.length !== 2) return;
+    seen.add(key);
+    out.push([a, b]);
+  }
+
+  private addFaceEdges(
+    app: App,
+    faceId: number,
+    seen: Set<string>,
+    out: [number, number][],
+  ): void {
+    const face = app.model.faces.get(faceId);
+    if (!face) return;
+    for (const loop of face.loops) {
+      for (let i = 0; i < loop.length; i++) {
+        this.addEdge(app, loop[i], loop[(i + 1) % loop.length], seen, out);
+      }
+    }
+  }
+
+  /** Solid edges from the selected edges and from every loop of each selected face. */
+  private selectedEdges(app: App): [number, number][] {
+    const out: [number, number][] = [];
+    const seen = new Set<string>();
+    for (const [a, b] of app.selection.edges) this.addEdge(app, a, b, seen, out);
+    for (const faceId of app.selection.faces) this.addFaceEdges(app, faceId, seen, out);
+    return out;
+  }
+
+  private hoverEdges(app: App): [number, number][] {
+    const target = this.hoverTarget;
+    if (!target) return [];
+    const out: [number, number][] = [];
+    const seen = new Set<string>();
+    if (target.kind === 'edge') this.addEdge(app, target.edge[0], target.edge[1], seen, out);
+    else this.addFaceEdges(app, target.faceId, seen, out);
+    return out;
+  }
+
+  /** Selection wins; with nothing selected, use the hovered face or edge. */
+  private targetEdges(app: App): [number, number][] {
+    const selected = this.selectedEdges(app);
+    return selected.length > 0 ? selected : this.hoverEdges(app);
+  }
+
+  private updateHover(app: App): void {
+    const edge = pickEdge(app.model, app.index, app.localCamera, app.vp, app.mouse.x, app.mouse.y);
+    if (edge) {
+      this.hoverTarget = { kind: 'edge', edge };
+      app.view.setHoverEdge(app.index, edge);
+      app.view.setHoverFace(app.index, null);
+      return;
+    }
+    const ray = rayFromClient(app.mouse.x, app.mouse.y, app.localCamera, app.vp);
+    const hit = raycastFaces(app.index, ray);
+    this.hoverTarget = hit ? { kind: 'face', faceId: hit.faceId } : null;
+    app.view.setHoverEdge(app.index, null);
+    app.view.setHoverFace(app.index, hit ? hit.faceId : null);
+  }
+
+  private dragDistance(app: App, drag: DragState): number {
+    const travel = app.mouse.x - drag.startX - (app.mouse.y - drag.startY);
+    const raw = Math.max(0, travel * drag.unit);
+    return app.gridSnap ? Math.max(0, snapLengthToGrid(raw, app.gridStep)) : raw;
+  }
+
+  private unitsPerPixel(app: App, edges: [number, number][]): number {
+    const [a, b] = edges[0];
+    const mid = app.model.position(a).add(app.model.position(b)).multiplyScalar(0.5);
+    const cam = app.localCamera;
+    const camPos = cam.getWorldPosition(new Vector3());
+    const viewDir = cam.getWorldDirection(new Vector3());
+    const depth = Math.max(1e-3, mid.sub(camPos).dot(viewDir));
+    const worldHeight = 2 * depth * Math.tan((cam.fov * Math.PI) / 360);
+    return worldHeight / Math.max(1, app.vp.height);
+  }
+
+  private options(app: App): BevelOptions {
+    return { angle: app.bevelAngle, round: app.bevelRound, segments: app.bevelSegments };
+  }
+
+  private showPreview(app: App, edges: [number, number][], dist: number): void {
+    if (dist < 1e-4) {
+      this.preview.clear(app);
+      return;
+    }
+    const options = this.options(app);
+    const mode = options.round ? `r${options.segments}` : `a${options.angle}`;
+    const key = `${dist.toFixed(4)}|${mode}`;
+    this.preview.show(app, key, formatLength(dist, 2), (clone) =>
+      bevelEdges(clone, edges, dist, options),
+    );
+  }
+
+  onMove(app: App): void {
+    const drag = this.drag;
+    if (drag) {
+      this.showPreview(app, drag.edges, this.dragDistance(app, drag));
+      return;
+    }
+    if (this.selectedEdges(app).length > 0) {
+      this.hoverTarget = null;
+      app.view.setHoverFace(app.index, null);
+      app.view.setHoverEdge(app.index, null);
+      return;
+    }
+    this.updateHover(app);
+  }
+
+  onPointerDown(app: App): void {
+    const edges = this.targetEdges(app);
+    if (edges.length === 0) {
+      app.flash('Hover over a face or edge, or select faces or edges with the Select tool first.');
+      return;
+    }
+    this.drag = {
+      startX: app.mouse.x,
+      startY: app.mouse.y,
+      unit: this.unitsPerPixel(app, edges),
+      edges,
+    };
+    this.preview.reset(app);
+    app.view.setHoverFace(app.index, null);
+    app.view.setHoverEdge(app.index, null);
+  }
+
+  onPointerUp(app: App): void {
+    const drag = this.drag;
+    if (!drag) return;
+    this.resetState();
+    const dist = this.dragDistance(app, drag);
+    if (dist < 1e-4) {
+      this.reset(app);
+      return;
+    }
+    this.commitBevel(app, drag.edges, dist);
+  }
+
+  private commitBevel(app: App, edges: [number, number][], dist: number): void {
+    const changed = app.commit('Bevel', (m) => {
+      bevelEdges(m, edges, dist, this.options(app));
+    });
+    this.reset(app);
+    if (changed) {
+      app.showHint(this.hint);
+      return;
+    }
+    app.flash('Could not bevel the selection at that distance.');
+    // Keep the edge or face under the cursor ready for a smaller size.
+    if (this.selectedEdges(app).length === 0) this.updateHover(app);
+  }
+
+  onSubmit(app: App, text: string): boolean {
+    const len = parseLength(text);
+    if (len === null || len <= 1e-6) {
+      app.flash('Enter a bevel distance like 6" or 3.');
+      return false;
+    }
+    const edges = this.drag?.edges ?? this.targetEdges(app);
+    if (edges.length === 0) {
+      app.flash('Hover over a face or edge, or select faces or edges with the Select tool first.');
+      return false;
+    }
+    this.commitBevel(app, edges, len);
+    return false;
+  }
+}

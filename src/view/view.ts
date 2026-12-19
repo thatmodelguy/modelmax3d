@@ -1,0 +1,899 @@
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { GRID_STEP, gridStep, type GridUnit } from '../core/infer';
+import { ModelIndex } from '../core/indexing';
+import { edgeKey } from '../core/model';
+import {
+  edgePositions,
+  edgeRenderData,
+  selectedEdgePositions,
+  selectedEdgeRenderData,
+  transformTrianglesForRender,
+  triNormals,
+  triPositions,
+  triUVs,
+} from './geometry';
+import {
+  bindCameraNavigation,
+  DEFAULT_CAMERA_FAR,
+  DEFAULT_CAMERA_MAX_DISTANCE,
+  DEFAULT_CAMERA_POSITION,
+  MIN_CAMERA_DISTANCE,
+} from './cameraNavigation';
+import { createScaleFigure } from './scaleFigure';
+import type { TexturePalette } from './textures';
+
+export {
+  clampZoomSpeed,
+  DEFAULT_CAMERA_FAR,
+  DEFAULT_CAMERA_MAX_DISTANCE,
+  DEFAULT_CAMERA_POSITION,
+  MAX_ZOOM_SPEED,
+  MIN_CAMERA_DISTANCE,
+  MIN_ZOOM_SPEED,
+} from './cameraNavigation';
+
+export type ViewTheme = 'light' | 'dark';
+
+export interface SelectionView {
+  faces: number[];
+  /** Selected edges (face boundary edges and loose edges) as vertex id pairs. */
+  edges: [number, number][];
+}
+
+export function emptySelection(): SelectionView {
+  return { faces: [], edges: [] };
+}
+
+function emptyGeometry(): THREE.BufferGeometry {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3));
+  return g;
+}
+
+function lineSegments(material: THREE.Material): THREE.LineSegments {
+  const obj = new THREE.LineSegments(emptyGeometry(), material);
+  obj.frustumCulled = false;
+  return obj;
+}
+
+function meshWith(material: THREE.Material, renderOrder = 0): THREE.Mesh {
+  const obj = new THREE.Mesh(emptyGeometry(), material);
+  obj.frustumCulled = false;
+  obj.renderOrder = renderOrder;
+  return obj;
+}
+
+const SELECTION_FACE_OPACITY = 0.42;
+/** Faint tint while a shading drag previews the face shading. */
+const SELECTION_PREVIEW_OPACITY = 0.1;
+
+/** Three.js scene, camera, guides and all model / overlay meshes. */
+function circleTexture(): THREE.Texture | null {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = 64;
+  canvas.height = 64;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.clearRect(0, 0, 64, 64);
+  ctx.beginPath();
+  ctx.arc(32, 32, 26, 0, Math.PI * 2);
+  ctx.fillStyle = '#ffffff';
+  ctx.fill();
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.needsUpdate = true;
+  return texture;
+}
+
+export interface RenderNode {
+  index: ModelIndex;
+  transform: THREE.Matrix4;
+  materials: Map<number, string | null>;
+  dimmed: boolean;
+}
+
+export class View {
+  readonly renderer: THREE.WebGLRenderer;
+  readonly scene: THREE.Scene;
+  readonly camera: THREE.PerspectiveCamera;
+  readonly controls: OrbitControls;
+  readonly canvas: HTMLCanvasElement;
+  /** Pick the world point under the cursor for orbit rotation. Set by App. */
+  pickOrbitPoint: ((clientX: number, clientY: number) => THREE.Vector3 | null) | null = null;
+  /** Mouse wheel zoom speed multiplier. Set by App from the Zoom slider. */
+  zoomSpeed = 1;
+
+  private readonly solidMesh: THREE.Mesh;
+  private readonly dimmedMesh: THREE.Mesh;
+  private readonly dimmedLines: THREE.LineSegments;
+  private readonly groupBoxLines: THREE.LineSegments;
+  private readonly inferenceGuideLines: THREE.LineSegments;
+  private readonly inferenceAnchorDots: THREE.Points;
+  private readonly inferenceAnchorRings: THREE.Points;
+  private readonly backFaceMesh: THREE.Mesh;
+  private readonly backFaceMaterial: THREE.MeshBasicMaterial;
+  private readonly texturedGroup = new THREE.Group();
+  private texturedMeshes: Array<{ front: THREE.Mesh; back: THREE.Mesh | null; geometry: THREE.BufferGeometry }> = [];
+  private readonly solidLines: THREE.LineSegments;
+  private readonly hoverMesh: THREE.Mesh;
+  private readonly hoverEdgeLines: THREE.LineSegments;
+  private readonly selectionMesh: THREE.Mesh;
+  private readonly selectionFaceMaterial: THREE.MeshLambertMaterial;
+  private readonly selectionLines: THREE.LineSegments;
+  private readonly ghostMesh: THREE.Mesh;
+  private readonly ghostLines: THREE.LineSegments;
+  private readonly previewLines: THREE.LineSegments;
+  private readonly previewMesh: THREE.Mesh;
+  private readonly previewOutline: THREE.LineSegments;
+  private readonly pivotMarker: THREE.Group;
+  private readonly scaleFigure: THREE.Group;
+  private readonly gridFeet = new THREE.Group();
+  private readonly gridInches = new THREE.Group();
+  private readonly themeLines: Array<{ material: THREE.LineBasicMaterial; light: number; dark: number }> = [];
+  private hoverFaceId: number | null = null;
+  private hoverEdgeKey: string | null = null;
+  private activeTransform = new THREE.Matrix4();
+
+  constructor(container: HTMLElement, private readonly palette: TexturePalette) {
+    const width = window.innerWidth;
+    const height = window.innerHeight;
+
+    this.renderer = new THREE.WebGLRenderer({ antialias: true });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setSize(width, height);
+    container.appendChild(this.renderer.domElement);
+    this.canvas = this.renderer.domElement;
+    this.palette.setMaxAnisotropy(this.renderer.capabilities.getMaxAnisotropy());
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0xeef1f5);
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    const room = new RoomEnvironment();
+    this.scene.environment = pmrem.fromScene(room, 0.04).texture;
+    room.dispose();
+    pmrem.dispose();
+
+    this.camera = new THREE.PerspectiveCamera(
+      45,
+      width / height,
+      MIN_CAMERA_DISTANCE,
+      DEFAULT_CAMERA_FAR,
+    );
+    this.camera.up.set(0, 0, 1);
+    this.camera.position.set(...DEFAULT_CAMERA_POSITION);
+    this.scene.add(this.camera);
+
+    // Soft ambient light plus a light that travels with the camera.
+    this.scene.add(new THREE.HemisphereLight(0xffffff, 0xb6c0cd, 1.1));
+    const sun = new THREE.DirectionalLight(0xffffff, 1.3);
+    sun.position.set(0.55, 1.0, 1.15);
+    sun.target = this.camera;
+    this.camera.add(sun);
+
+    this.controls = new OrbitControls(this.camera, this.canvas);
+    this.controls.target.set(0, 0, 0);
+    this.controls.enableDamping = false;
+    this.controls.screenSpacePanning = true;
+    this.controls.minDistance = MIN_CAMERA_DISTANCE;
+    this.controls.maxDistance = DEFAULT_CAMERA_MAX_DISTANCE;
+    // Left button is for the tools. Right drag pans. The wheel and middle drag
+    // use the custom handlers below so zoom keeps its speed and orbits around
+    // the point under the cursor.
+    (this.controls as unknown as { mouseButtons: Record<string, unknown> }).mouseButtons = {
+      LEFT: null,
+      MIDDLE: null,
+      RIGHT: THREE.MOUSE.PAN,
+    };
+    this.controls.update();
+
+    bindCameraNavigation(
+      this.canvas,
+      this.camera,
+      this.controls,
+      (x, y) => this.pickOrbitPoint?.(x, y) ?? null,
+      () => this.zoomSpeed,
+    );
+    this.buildGuides();
+
+    const faceMaterial = new THREE.MeshLambertMaterial({
+      color: 0xf4f1ea,
+      side: THREE.FrontSide,
+      polygonOffset: true,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1,
+    });
+    this.backFaceMaterial = new THREE.MeshBasicMaterial({
+      color: 0xdc2626,
+      side: THREE.BackSide,
+      polygonOffset: true,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1,
+    });
+    const edgeMaterial = new THREE.LineBasicMaterial({
+      vertexColors: true,
+      transparent: true,
+      depthWrite: false,
+    });
+
+    this.solidMesh = meshWith(faceMaterial);
+    this.backFaceMesh = meshWith(this.backFaceMaterial);
+    this.dimmedMesh = meshWith(
+      new THREE.MeshBasicMaterial({
+        color: 0x94a3b8,
+        transparent: true,
+        opacity: 0.12,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        polygonOffset: true,
+        polygonOffsetFactor: 1,
+        polygonOffsetUnits: 1,
+      }),
+      1,
+    );
+    this.dimmedLines = lineSegments(
+      new THREE.LineBasicMaterial({ color: 0x64748b, transparent: true, opacity: 0.25, depthWrite: false }),
+    );
+    this.dimmedLines.renderOrder = 1;
+    this.solidLines = lineSegments(edgeMaterial);
+    this.groupBoxLines = lineSegments(
+      new THREE.LineBasicMaterial({ color: 0xf97316, depthTest: false, transparent: true, opacity: 0.95 }),
+    );
+    this.groupBoxLines.renderOrder = 7;
+    this.inferenceGuideLines = lineSegments(
+      new THREE.LineDashedMaterial({
+        vertexColors: true,
+        dashSize: 5,
+        gapSize: 4,
+        depthTest: false,
+        transparent: true,
+        opacity: 0.95,
+      }),
+    );
+    this.inferenceGuideLines.renderOrder = 8;
+    const markerTexture = circleTexture();
+    const markerGeometry = emptyGeometry();
+    this.inferenceAnchorRings = new THREE.Points(
+      markerGeometry,
+      new THREE.PointsMaterial({
+        color: 0xf59e0b,
+        size: 18,
+        sizeAttenuation: false,
+        depthTest: false,
+        transparent: true,
+        opacity: 0.4,
+        map: markerTexture,
+        alphaTest: 0.05,
+      }),
+    );
+    this.inferenceAnchorRings.renderOrder = 9;
+    this.inferenceAnchorRings.frustumCulled = false;
+    this.inferenceAnchorDots = new THREE.Points(
+      markerGeometry,
+      new THREE.PointsMaterial({
+        color: 0xfbbf24,
+        size: 7,
+        sizeAttenuation: false,
+        depthTest: false,
+        transparent: true,
+        map: markerTexture,
+        alphaTest: 0.05,
+      }),
+    );
+    this.inferenceAnchorDots.renderOrder = 10;
+    this.inferenceAnchorDots.frustumCulled = false;
+    this.inferenceAnchorRings.visible = false;
+    this.inferenceAnchorDots.visible = false;
+    this.scene.add(
+      this.solidMesh,
+      this.dimmedMesh,
+      this.backFaceMesh,
+      this.texturedGroup,
+      this.solidLines,
+      this.dimmedLines,
+      this.groupBoxLines,
+      this.inferenceGuideLines,
+      this.inferenceAnchorRings,
+      this.inferenceAnchorDots,
+    );
+
+    this.hoverMesh = meshWith(
+      new THREE.MeshBasicMaterial({
+        color: 0x3b82f6,
+        transparent: true,
+        opacity: 0.22,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
+      }),
+      2,
+    );
+    this.hoverEdgeLines = lineSegments(new THREE.LineBasicMaterial({ color: 0x38bdf8 }));
+    this.hoverEdgeLines.renderOrder = 2;
+    // Lit with face normals so smooth shading stays visible under the selection tint.
+    this.selectionFaceMaterial = new THREE.MeshLambertMaterial({
+      color: 0x3b82f6,
+      transparent: true,
+      opacity: SELECTION_FACE_OPACITY,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
+    this.selectionMesh = meshWith(this.selectionFaceMaterial, 2);
+    this.selectionLines = lineSegments(
+      new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false }),
+    );
+    this.selectionLines.renderOrder = 1;
+    this.scene.add(this.hoverMesh, this.hoverEdgeLines, this.selectionMesh, this.selectionLines);
+
+    this.ghostMesh = meshWith(
+      new THREE.MeshLambertMaterial({
+        color: 0x60a5fa,
+        transparent: true,
+        opacity: 0.38,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
+      }),
+      1,
+    );
+    this.ghostLines = lineSegments(new THREE.LineBasicMaterial({ color: 0x2563eb }));
+    this.scene.add(this.ghostMesh, this.ghostLines);
+
+    this.previewMesh = meshWith(
+      new THREE.MeshBasicMaterial({
+        color: 0x60a5fa,
+        transparent: true,
+        opacity: 0.28,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
+      }),
+      2,
+    );
+    this.previewOutline = lineSegments(new THREE.LineBasicMaterial({ color: 0x1d4ed8 }));
+    this.previewLines = lineSegments(new THREE.LineBasicMaterial({ color: 0x1d4ed8 }));
+    this.scene.add(this.previewMesh, this.previewOutline, this.previewLines);
+
+    this.pivotMarker = new THREE.Group();
+    const pivotMaterial = new THREE.MeshBasicMaterial({
+      color: 0xf97316,
+      depthTest: false,
+      transparent: true,
+      opacity: 0.95,
+    });
+    const pivotDot = new THREE.Mesh(new THREE.SphereGeometry(1, 12, 8), pivotMaterial);
+    pivotDot.renderOrder = 6;
+    const c = 1.8;
+    const crossGeometry = new THREE.BufferGeometry();
+    crossGeometry.setAttribute(
+      'position',
+      new THREE.BufferAttribute(
+        new Float32Array([-c, 0, 0, c, 0, 0, 0, -c, 0, 0, c, 0, 0, 0, -c, 0, 0, c]),
+        3,
+      ),
+    );
+    const pivotCross = new THREE.LineSegments(
+      crossGeometry,
+      new THREE.LineBasicMaterial({ color: 0xf97316, depthTest: false, transparent: true, opacity: 0.95 }),
+    );
+    pivotCross.renderOrder = 6;
+    this.pivotMarker.add(pivotDot, pivotCross);
+    this.pivotMarker.visible = false;
+    this.scene.add(this.pivotMarker);
+
+    this.scaleFigure = createScaleFigure();
+    this.scaleFigure.visible = false;
+    this.scene.add(this.scaleFigure);
+
+    this.renderer.setAnimationLoop(() => {
+      this.controls.update();
+      if (this.pivotMarker.visible) {
+        const dist = this.camera.position.distanceTo(this.pivotMarker.position);
+        const height = Math.max(1, this.renderer.domElement.clientHeight);
+        const scale = (2 * dist * Math.tan((this.camera.fov * Math.PI) / 360) * 4) / height;
+        this.pivotMarker.scale.setScalar(scale);
+      }
+      this.renderer.render(this.scene, this.camera);
+    });
+  }
+
+  private buildGuides(): void {
+    const ext = 30 * GRID_STEP; // 30 feet each way
+    const makeLines = (arr: number[], light: number, dark: number) => {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(arr), 3));
+      const material = new THREE.LineBasicMaterial({ color: light });
+      this.themeLines.push({ material, light, dark });
+      const obj = new THREE.LineSegments(g, material);
+      obj.frustumCulled = false;
+      return obj;
+    };
+    const makeGrid = (unit: GridUnit): THREE.Group => {
+      const step = gridStep(unit);
+      const count = Math.round(ext / step);
+      const fine: number[] = [];
+      const minor: number[] = [];
+      const major: number[] = [];
+      for (let i = -count; i <= count; i++) {
+        if (i === 0) continue;
+        const c = i * step;
+        let target: number[];
+        if (unit === 'inches') {
+          if (i % 120 === 0) target = major;
+          else if (i % 12 === 0) target = minor;
+          else target = fine;
+        } else {
+          target = i % 10 === 0 ? major : minor;
+        }
+        target.push(-ext, c, 0, ext, c, 0);
+        target.push(c, -ext, 0, c, ext, 0);
+      }
+      const grid = new THREE.Group();
+      if (fine.length > 0) grid.add(makeLines(fine, 0xe4e9f0, 0x2a3441));
+      grid.add(makeLines(minor, 0xd6dde7, 0x34404f));
+      grid.add(makeLines(major, 0xbac5d4, 0x4b5b6e));
+      return grid;
+    };
+    this.gridFeet.add(makeGrid('feet'));
+    this.gridInches.add(makeGrid('inches'));
+    this.gridInches.visible = false;
+    this.scene.add(this.gridFeet, this.gridInches);
+
+    const axes = new THREE.Group();
+    const axis = (x: number, y: number, z: number, light: number, dark: number, opacity: number) => {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(new Float32Array([0, 0, 0, x, y, z]), 3));
+      const material = new THREE.LineBasicMaterial({ color: light, transparent: opacity < 1, opacity });
+      this.themeLines.push({ material, light, dark });
+      const line = new THREE.Line(g, material);
+      line.frustumCulled = false;
+      axes.add(line);
+    };
+    axis(ext, 0, 0, 0xdc2626, 0xf87171, 0.9);
+    axis(0, ext, 0, 0x16a34a, 0x4ade80, 0.9);
+    axis(0, 0, 260, 0x2563eb, 0x60a5fa, 0.9);
+    axis(-ext, 0, 0, 0xdc2626, 0xf87171, 0.22);
+    axis(0, -ext, 0, 0x16a34a, 0x4ade80, 0.22);
+    axis(0, 0, -40, 0x2563eb, 0x60a5fa, 0.22);
+    this.scene.add(axes);
+  }
+
+  /** Show the grid for the chosen unit: feet or inches. */
+  setGridUnit(unit: GridUnit): void {
+    this.gridFeet.visible = unit === 'feet';
+    this.gridInches.visible = unit === 'inches';
+  }
+
+  /** Switch the scene background and guide colors between light and dark. */
+  setTheme(theme: ViewTheme): void {
+    this.scene.background = new THREE.Color(theme === 'dark' ? 0x111827 : 0xeef1f5);
+    for (const item of this.themeLines) {
+      item.material.color.setHex(theme === 'dark' ? item.dark : item.light);
+    }
+  }
+
+  /** Point the camera at the target from one of the six axis directions. */
+  setCameraAxis(axis: string): void {
+    const dir = new THREE.Vector3();
+    switch (axis) {
+      case '+x': dir.set(1, 0, 0); break;
+      case '-x': dir.set(-1, 0, 0); break;
+      case '+y': dir.set(0, 1, 0); break;
+      case '-y': dir.set(0, -1, 0); break;
+      case '+z': dir.set(0, 0, 1); break;
+      case '-z': dir.set(0, 0, -1); break;
+      default: return;
+    }
+    const target = this.controls.target;
+    const dist = Math.max(this.camera.position.distanceTo(target), this.controls.minDistance);
+    this.camera.up.set(0, 0, 1);
+    if (Math.abs(dir.z) > 0.5) this.camera.up.set(0, 1, 0);
+    this.camera.position.copy(target).addScaledVector(dir, dist);
+    this.camera.lookAt(target);
+    this.controls.update();
+  }
+
+  private setLinePositions(
+    obj: THREE.LineSegments,
+    positions: Float32Array | null,
+    colors?: Float32Array | null,
+  ): void {
+    obj.geometry.dispose();
+    const g = new THREE.BufferGeometry();
+    if (positions && positions.length > 0) {
+      g.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      if (colors && colors.length * 3 === positions.length * 4) {
+        g.setAttribute('color', new THREE.BufferAttribute(colors, 4));
+      }
+    } else {
+      g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3));
+    }
+    obj.geometry = g;
+    obj.visible = !!positions && positions.length > 0;
+  }
+
+  private setTriPositions(
+    obj: THREE.Mesh,
+    positions: Float32Array | null,
+    normals?: Float32Array | null,
+  ): void {
+    obj.geometry.dispose();
+    const g = new THREE.BufferGeometry();
+    if (positions && positions.length > 0) {
+      g.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      if (normals && normals.length === positions.length) {
+        g.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+      } else {
+        g.computeVertexNormals();
+      }
+    } else {
+      g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3));
+    }
+    obj.geometry = g;
+    obj.visible = !!positions && positions.length > 0;
+  }
+
+  /** Solid front faces and red back faces share one geometry. */
+  private setSolidGeometry(positions: Float32Array | null, normals?: Float32Array | null): void {
+    this.setTriPositions(this.solidMesh, positions, normals);
+    if (this.backFaceMesh.geometry !== this.solidMesh.geometry) this.backFaceMesh.geometry.dispose();
+    this.backFaceMesh.geometry = this.solidMesh.geometry;
+    this.backFaceMesh.visible = this.solidMesh.visible;
+  }
+
+  private clearTexturedMeshes(): void {
+    for (const item of this.texturedMeshes) {
+      this.texturedGroup.remove(item.front);
+      if (item.back) this.texturedGroup.remove(item.back);
+      item.geometry.dispose();
+    }
+    this.texturedMeshes = [];
+  }
+
+  private transformPositions(positions: Float32Array, matrix: THREE.Matrix4): Float32Array {
+    const e = matrix.elements;
+    const out = new Float32Array(positions.length);
+    for (let i = 0; i < positions.length; i += 3) {
+      const x = positions[i];
+      const y = positions[i + 1];
+      const z = positions[i + 2];
+      out[i] = e[0] * x + e[4] * y + e[8] * z + e[12];
+      out[i + 1] = e[1] * x + e[5] * y + e[9] * z + e[13];
+      out[i + 2] = e[2] * x + e[6] * y + e[10] * z + e[14];
+    }
+    return out;
+  }
+
+  private concatFloat(parts: Float32Array[]): Float32Array | null {
+    if (parts.length === 0) return null;
+    let total = 0;
+    for (const part of parts) total += part.length;
+    const out = new Float32Array(total);
+    let offset = 0;
+    for (const part of parts) {
+      out.set(part, offset);
+      offset += part.length;
+    }
+    return out;
+  }
+
+  /** Set the active context transform used for hover, selection and preview overlays. */
+  setActiveTransform(matrix: THREE.Matrix4): void {
+    this.activeTransform.copy(matrix);
+  }
+
+  /** Render all visible groups in world space, dimming nodes outside the active context. */
+  updateScene(nodes: RenderNode[]): void {
+    this.clearTexturedMeshes();
+    const solidPositions: Float32Array[] = [];
+    const solidNormals: Float32Array[] = [];
+    const edgePositionsList: Float32Array[] = [];
+    const edgeColorsList: Float32Array[] = [];
+    const dimPositions: Float32Array[] = [];
+    const dimNormals: Float32Array[] = [];
+    const dimEdges: Float32Array[] = [];
+
+    for (const node of nodes) {
+      const { index, transform, materials, dimmed } = node;
+      if (dimmed) {
+        const allFaces = new Set<number>(index.faces.keys());
+        if (allFaces.size > 0) {
+          const tri = transformTrianglesForRender(
+            triPositions(index, allFaces),
+            triNormals(index, allFaces),
+            transform,
+          );
+          dimPositions.push(tri.positions);
+          if (tri.normals) dimNormals.push(tri.normals);
+        }
+        const edges = edgeRenderData(index);
+        if (edges.positions.length > 0) {
+          dimEdges.push(this.transformPositions(edges.positions, transform));
+        }
+        continue;
+      }
+
+      const defaultFaces = new Set<number>();
+      const groups = new Map<string, Set<number>>();
+      for (const fi of index.faces.values()) {
+        const id = materials.get(fi.face.id) ?? fi.face.materialId;
+        if (id && this.palette.entries.has(id)) {
+          let faceIds = groups.get(id);
+          if (!faceIds) {
+            faceIds = new Set<number>();
+            groups.set(id, faceIds);
+          }
+          faceIds.add(fi.face.id);
+        } else {
+          defaultFaces.add(fi.face.id);
+        }
+      }
+      if (defaultFaces.size > 0) {
+        const tri = transformTrianglesForRender(
+          triPositions(index, defaultFaces),
+          triNormals(index, defaultFaces),
+          transform,
+        );
+        solidPositions.push(tri.positions);
+        if (tri.normals) solidNormals.push(tri.normals);
+      }
+      for (const [id, faceIds] of groups) {
+        const entry = this.palette.entries.get(id)!;
+        const geometry = new THREE.BufferGeometry();
+        const tri = transformTrianglesForRender(
+          triPositions(index, faceIds),
+          triNormals(index, faceIds),
+          transform,
+        );
+        geometry.setAttribute('position', new THREE.BufferAttribute(tri.positions, 3));
+        geometry.setAttribute('normal', new THREE.BufferAttribute(tri.normals!, 3));
+        if (entry.kind === 'texture') {
+          geometry.setAttribute(
+            'uv',
+            new THREE.BufferAttribute(triUVs(index, faceIds, entry.tileWidth, entry.tileHeight), 2),
+          );
+        }
+        const front = new THREE.Mesh(geometry, entry.material);
+        front.frustumCulled = false;
+        if (entry.material.transparent) {
+          this.texturedGroup.add(front);
+          this.texturedMeshes.push({ front, back: null, geometry });
+        } else {
+          const back = new THREE.Mesh(geometry, this.backFaceMaterial);
+          back.frustumCulled = false;
+          this.texturedGroup.add(front, back);
+          this.texturedMeshes.push({ front, back, geometry });
+        }
+      }
+      const edges = edgeRenderData(index);
+      if (edges.positions.length > 0) {
+        edgePositionsList.push(this.transformPositions(edges.positions, transform));
+        edgeColorsList.push(edges.colors);
+      }
+    }
+
+    const solidPos = this.concatFloat(solidPositions);
+    const solidNorm = this.concatFloat(solidNormals);
+    this.setSolidGeometry(solidPos, solidNorm);
+    this.setLinePositions(this.solidLines, this.concatFloat(edgePositionsList), this.concatFloat(edgeColorsList));
+    this.setTriPositions(this.dimmedMesh, this.concatFloat(dimPositions), this.concatFloat(dimNormals));
+    this.setLinePositions(this.dimmedLines, this.concatFloat(dimEdges));
+    this.hoverFaceId = null;
+    this.setTriPositions(this.hoverMesh, null);
+    this.hoverEdgeKey = null;
+    this.setLinePositions(this.hoverEdgeLines, null);
+    this.setTriPositions(this.selectionMesh, null);
+    this.setLinePositions(this.selectionLines, null);
+  }
+
+  setHoverFace(index: ModelIndex, faceId: number | null): void {
+    if (faceId === this.hoverFaceId) return;
+    this.hoverFaceId = faceId;
+    const positions = faceId === null ? null : triPositions(index, new Set([faceId]));
+    this.setTriPositions(
+      this.hoverMesh,
+      positions
+        ? transformTrianglesForRender(positions, null, this.activeTransform).positions
+        : null,
+    );
+  }
+
+  /** Lower the selection face tint while a Smoothness drag previews the shading. */
+  setSelectionPreview(on: boolean): void {
+    this.selectionFaceMaterial.opacity = on ? SELECTION_PREVIEW_OPACITY : SELECTION_FACE_OPACITY;
+  }
+
+  /** Highlight the edge that a click will select. */
+  setHoverEdge(index: ModelIndex, edge: [number, number] | null): void {
+    const key = edge ? edgeKey(edge[0], edge[1]) : null;
+    if (key === this.hoverEdgeKey) return;
+    this.hoverEdgeKey = key;
+    const pos = edge ? selectedEdgePositions(index, [edge]) : null;
+    this.setLinePositions(
+      this.hoverEdgeLines,
+      pos ? this.transformPositions(pos, this.activeTransform) : null,
+    );
+  }
+
+  setSelection(index: ModelIndex, selection: SelectionView): void {
+    const faceIds = selection.faces.length > 0 ? new Set(selection.faces) : null;
+    const triPos = faceIds ? triPositions(index, faceIds) : null;
+    const triNorm = faceIds ? triNormals(index, faceIds) : null;
+    const selectedTris = triPos
+      ? transformTrianglesForRender(triPos, triNorm, this.activeTransform)
+      : null;
+    this.setTriPositions(
+      this.selectionMesh,
+      selectedTris ? selectedTris.positions : null,
+      selectedTris ? selectedTris.normals : null,
+    );
+    const selEdges = selection.edges.length > 0 ? selectedEdgeRenderData(index, selection.edges) : null;
+    this.setLinePositions(
+      this.selectionLines,
+      selEdges ? this.transformPositions(selEdges.positions, this.activeTransform) : null,
+      selEdges?.colors ?? null,
+    );
+  }
+
+  /** Outer bounding box of the selected group, as world-space line segments. */
+  setGroupBox(positions: Float32Array | null): void {
+    this.setLinePositions(this.groupBoxLines, positions);
+  }
+
+  /** Dotted inference guide lines in world space, colored per axis. */
+  setInferenceGuides(guides: Array<{ from: THREE.Vector3; to: THREE.Vector3; color: string }> | null): void {
+    if (!guides || guides.length === 0) {
+      this.inferenceGuideLines.visible = false;
+      return;
+    }
+    const old = this.inferenceGuideLines.geometry;
+    const geometry = new THREE.BufferGeometry();
+    const list = guides;
+    const positions = new Float32Array(list.length * 6);
+    const colors = new Float32Array(list.length * 6);
+    for (let i = 0; i < list.length; i++) {
+      const guide = list[i];
+      const p = i * 6;
+      positions[p] = guide.from.x;
+      positions[p + 1] = guide.from.y;
+      positions[p + 2] = guide.from.z;
+      positions[p + 3] = guide.to.x;
+      positions[p + 4] = guide.to.y;
+      positions[p + 5] = guide.to.z;
+      const color = new THREE.Color(guide.color);
+      colors[p] = color.r;
+      colors[p + 1] = color.g;
+      colors[p + 2] = color.b;
+      colors[p + 3] = color.r;
+      colors[p + 4] = color.g;
+      colors[p + 5] = color.b;
+    }
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    this.inferenceGuideLines.geometry = geometry;
+    this.inferenceGuideLines.computeLineDistances();
+    this.inferenceGuideLines.visible = true;
+    old.dispose();
+  }
+
+  /** Highlighted dots and rings for active inference anchors in world space. */
+  setInferenceAnchors(points: THREE.Vector3[] | null): void {
+    const old = this.inferenceAnchorDots.geometry;
+    const geometry = new THREE.BufferGeometry();
+    const list = points ?? [];
+    if (list.length === 0) {
+      geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3));
+      this.inferenceAnchorDots.geometry = geometry;
+      this.inferenceAnchorRings.geometry = geometry;
+      this.inferenceAnchorDots.visible = false;
+      this.inferenceAnchorRings.visible = false;
+      if (old !== geometry) old.dispose();
+      return;
+    }
+    const positions = new Float32Array(list.length * 3);
+    for (let i = 0; i < list.length; i++) {
+      positions[i * 3] = list[i].x;
+      positions[i * 3 + 1] = list[i].y;
+      positions[i * 3 + 2] = list[i].z;
+    }
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    this.inferenceAnchorDots.geometry = geometry;
+    this.inferenceAnchorRings.geometry = geometry;
+    this.inferenceAnchorDots.visible = true;
+    this.inferenceAnchorRings.visible = true;
+    if (old !== geometry) old.dispose();
+  }
+
+  /** Translucent preview of a whole model state (used by Push/Pull). */
+  setGhost(index: ModelIndex | null): void {
+    if (!index) {
+      this.setTriPositions(this.ghostMesh, null);
+      this.setLinePositions(this.ghostLines, null);
+      return;
+    }
+    const ghostTri = transformTrianglesForRender(
+      triPositions(index),
+      triNormals(index),
+      this.activeTransform,
+    );
+    this.setTriPositions(this.ghostMesh, ghostTri.positions, ghostTri.normals);
+    this.setLinePositions(
+      this.ghostLines,
+      this.transformPositions(edgePositions(index), this.activeTransform),
+    );
+  }
+
+  /** Show or hide the view-only 6 ft scale figure. */
+  setScaleFigureVisible(visible: boolean): void {
+    this.scaleFigure.visible = visible;
+  }
+
+  /** Move the scale figure so its feet stand at a world-space point. */
+  setScaleFigurePosition(position: THREE.Vector3): void {
+    this.scaleFigure.position.copy(position);
+  }
+
+  /** Show the orange pivot marker at a point in active-context local space. */
+  setPivot(point: THREE.Vector3 | null): void {
+    if (!point) {
+      this.pivotMarker.visible = false;
+      return;
+    }
+    this.pivotMarker.position.copy(point).applyMatrix4(this.activeTransform);
+    this.pivotMarker.visible = true;
+  }
+
+  /** Preview line segments in active-context local space: x1,y1,z1,x2,y2,z2... */
+  setPreviewLines(positions: number[] | null): void {
+    if (!positions || positions.length === 0) {
+      this.setLinePositions(this.previewLines, null);
+      return;
+    }
+    const local = new Float32Array(positions);
+    this.setLinePositions(this.previewLines, this.transformPositions(local, this.activeTransform));
+  }
+
+  /** Translucent flat polygon with an outline (used for the Box base rectangle). */
+  setPreviewPolygon(points: THREE.Vector3[] | null): void {
+    if (!points || points.length < 3) {
+      this.setTriPositions(this.previewMesh, null);
+      this.setLinePositions(this.previewOutline, null);
+      return;
+    }
+    const world = points.map((p) => p.clone().applyMatrix4(this.activeTransform));
+    const tris: number[] = [];
+    for (let i = 1; i + 1 < world.length; i++) {
+      tris.push(
+        world[0].x, world[0].y, world[0].z,
+        world[i].x, world[i].y, world[i].z,
+        world[i + 1].x, world[i + 1].y, world[i + 1].z,
+      );
+    }
+    const outline: number[] = [];
+    for (let i = 0; i < world.length; i++) {
+      const a = world[i];
+      const b = world[(i + 1) % world.length];
+      outline.push(a.x, a.y, a.z, b.x, b.y, b.z);
+    }
+    this.setTriPositions(this.previewMesh, new Float32Array(tris));
+    this.setLinePositions(this.previewOutline, new Float32Array(outline));
+  }
+
+  resize(): void {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    this.renderer.setSize(w, h);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+  }
+}
