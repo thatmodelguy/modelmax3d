@@ -14,8 +14,8 @@
     "typecheck": "tsc --noEmit",
     "desktop": "npm run build && electron .",
     "desktop:dev": "electron . --dev",
-    "package:win": "npm run build && electron-builder --win --x64",
-    "publish:win": "npm run build && electron-builder --win --x64 --publish always",
+    "package:win": "npm run build && electron-builder --win --x64 --config electron-builder.config.cjs",
+    "publish:win": "node scripts/publish-win.mjs",
     "launch:win": "node scripts/launch-windows-test.mjs",
     "launch:win:build": "npm run package:win && npm run launch:win"
   },
