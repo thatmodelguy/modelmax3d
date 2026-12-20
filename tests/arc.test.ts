@@ -98,6 +98,38 @@ describe('arc geometry', () => {
     expect([...new ModelIndex(m).faces.values()][0].area).toBeCloseTo(48 * 48, 4);
   });
 
+  it('splits existing loose lines where an arc joins them at a corner', () => {
+    const m = new Model();
+    const bottom = m.addVertex(V(0, 0, 0));
+    const corner = m.addVertex(V(0, 0, 48));
+    const right = m.addVertex(V(48, 0, 48));
+    addLooseEdge(m, bottom, corner);
+    addLooseEdge(m, corner, right);
+    m.prune();
+
+    expect(addArcEdges(m, V(0, 0, 24), V(24, 0, 48), -8, V(0, 1, 0), V(0, 0, -1), 8)).toBe(true);
+    m.prune();
+
+    // The arc and the two corner pieces form the closed corner face; each long
+    // line is now split at the arc end, so only the outer pieces stay loose.
+    expect(m.faces.size).toBe(1);
+    expect([...m.faces.values()][0].loops[0]).toHaveLength(10);
+    expect(m.looseEdges).toHaveLength(2);
+    expect(hasVertex(m, 0, 0, 24)).toBe(true);
+    expect(hasVertex(m, 24, 0, 48)).toBe(true);
+    const start = [...m.vertices.values()].find((v) => Math.hypot(v.x, v.y, v.z - 24) < 1e-4)!;
+    const idx = new ModelIndex(m);
+    const incident = idx.edgeList.filter((e) => e.a === start.id || e.b === start.id);
+    expect(incident).toHaveLength(3);
+    expect(
+      m.looseEdges.some(([a, b]) => {
+        const pa = m.position(a);
+        const pb = m.position(b);
+        return pa.z === 0 && pb.z === 48 && pa.x === 0 && pb.x === 0;
+      }),
+    ).toBe(false);
+  });
+
   it('adds free-space arc edges and closes a face with an existing chord', () => {
     const m = new Model();
     expect(addArcEdges(m, V(0, 24, 0), V(48, 24, 0), 12, V(0, 0, 1), V(0, 0, -1))).toBe(true);

@@ -30,7 +30,8 @@ function collectEdgeFaces(model: Model): Map<string, number[]> {
  * - A loose edge is removed.
  * - An edge shared by two coplanar, same-facing faces removes that seam and
  *   merges the faces into one.
- * - Any other edge removes every face that uses it.
+ * - Any other edge removes every face that uses it. If only one removed face
+ *   used an edge, that edge stays as a loose edge; shared edges are cleaned up.
  * - A clicked face is removed on its own.
  * - Faces that can no longer exist are removed whole; unused vertices are pruned.
  */
@@ -112,9 +113,48 @@ export function eraseGeometry(model: Model, targets: EraseTargets): void {
     else groups.set(root, [id]);
   }
 
+  // When an erased edge removes a face, keep that face's other edges as loose
+  // edges if only that face used them. For example, erasing one corner line of
+  // a face bounded by an arc keeps the arc in the model. Edges shared by two
+  // doomed faces are cleaned up with the group instead.
+  const doomedEdgeFaces = new Map<string, { count: number; edge: [number, number] }>();
+  for (const id of doomed) {
+    if (explicitFaces.has(id)) continue;
+    const face = model.faces.get(id);
+    if (!face) continue;
+    for (const loop of face.loops) {
+      for (let i = 0; i < loop.length; i++) {
+        const a = loop[i];
+        const b = loop[(i + 1) % loop.length];
+        const key = edgeKey(a, b);
+        if (a === b || edges.has(key)) continue;
+        const entry = doomedEdgeFaces.get(key);
+        if (entry) entry.count++;
+        else doomedEdgeFaces.set(key, { count: 1, edge: [a, b] });
+      }
+    }
+  }
+  const keepEdges = new Map<string, [number, number]>();
+  for (const [key, entry] of doomedEdgeFaces) {
+    if (entry.count === 1) keepEdges.set(key, entry.edge);
+  }
+
   for (const id of doomed) model.removeFace(id);
   for (const group of groups.values()) {
     if (group.length >= 2) mergeCoplanarFaces(model, group);
+  }
+  const usedKeys = new Set<string>();
+  for (const face of model.faces.values()) {
+    for (const loop of face.loops) {
+      for (let i = 0; i < loop.length; i++) {
+        usedKeys.add(edgeKey(loop[i], loop[(i + 1) % loop.length]));
+      }
+    }
+  }
+  for (const [key, [a, b]] of keepEdges) {
+    if (usedKeys.has(key) || edges.has(key)) continue;
+    if (!model.vertices.has(a) || !model.vertices.has(b)) continue;
+    model.addLooseEdge(a, b);
   }
   if (edges.size > 0) {
     model.looseEdges = model.looseEdges.filter(([a, b]) => !edges.has(edgeKey(a, b)));

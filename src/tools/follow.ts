@@ -1,3 +1,4 @@
+import { Vector3 } from 'three';
 import type { App } from '../app';
 import { followMe } from '../core/follow';
 import { edgeHidden, ModelIndex, raycastFaces, type EdgeRec } from '../core/indexing';
@@ -6,6 +7,9 @@ import { pickEdge } from '../core/selection';
 import type { Tool } from './types';
 
 type EdgePair = [number, number];
+
+const MAX_GAP_EDGES = 64;
+const SMOOTH_TURN_COS = 0.9;
 
 export class FollowTool implements Tool {
   readonly id = 'follow';
@@ -133,8 +137,9 @@ export class FollowTool implements Tool {
   }
 
   /**
-   * On a simple closed loop of edges, fill the short gap between the path end
-   * and the hovered edge. This keeps the trace going when the mouse skips edges.
+   * On a simple chain or closed loop of edges, fill the short gap between the
+   * path end and the hovered edge. This keeps the trace going when the mouse
+   * skips edges, such as the small segments of an arc.
    */
   private extendPathToEdge(app: App, edge: EdgePair): boolean {
     const profileId = this.profileId;
@@ -170,41 +175,92 @@ export class FollowTool implements Tool {
         }
       }
     }
-    if ([...seen].some((v) => (adj.get(v)?.length ?? 0) !== 2)) return false;
-
-    const starts = [this.pathVertices[this.pathVertices.length - 1], this.pathVertices[0]];
+    const degrees = [...seen].map((v) => adj.get(v)?.length ?? 0);
+    if (degrees.some((d) => d < 1)) return false;
+    const path = this.pathVertices;
+    if (path.length < 2) return false;
     const targets = new Set([hovered.a, hovered.b]);
     let best: EdgePair[] | null = null;
-    for (const start of starts) {
-      const prev = new Map<number, { from: number; edge: EdgePair }>();
-      prev.set(start, { from: -1, edge: [-1, -1] });
-      const queue = [start];
-      let found: number | null = null;
-      for (let qi = 0; qi < queue.length && found === null; qi++) {
-        const cur = queue[qi];
-        if (cur !== start && targets.has(cur)) {
-          found = cur;
-          break;
+
+    if (degrees.every((d) => d === 2)) {
+      // Simple closed loop: fill the gap in either direction.
+      for (const start of [path[path.length - 1], path[0]]) {
+        const prev = new Map<number, { from: number; edge: EdgePair }>();
+        prev.set(start, { from: -1, edge: [-1, -1] });
+        const queue = [start];
+        let found: number | null = null;
+        for (let qi = 0; qi < queue.length && found === null; qi++) {
+          const cur = queue[qi];
+          if (cur !== start && targets.has(cur)) {
+            found = cur;
+            break;
+          }
+          for (const e of adj.get(cur) ?? []) {
+            if (!component.has(e.key) || this.pathKeys.has(e.key)) continue;
+            const other = e.a === cur ? e.b : e.a;
+            if (prev.has(other)) continue;
+            prev.set(other, { from: cur, edge: [e.a, e.b] });
+            queue.push(other);
+          }
         }
-        for (const e of adj.get(cur) ?? []) {
-          if (!component.has(e.key) || this.pathKeys.has(e.key)) continue;
-          const other = e.a === cur ? e.b : e.a;
-          if (prev.has(other)) continue;
-          prev.set(other, { from: cur, edge: [e.a, e.b] });
-          queue.push(other);
+        if (found === null) continue;
+        const chain: EdgePair[] = [];
+        let cur = found;
+        while (cur !== start) {
+          const p = prev.get(cur)!;
+          chain.push(p.edge);
+          cur = p.from;
         }
+        chain.reverse();
+        if (chain.length <= MAX_GAP_EDGES && (!best || chain.length < best.length)) best = chain;
       }
-      if (found === null) continue;
-      const chain: EdgePair[] = [];
-      let cur = found;
-      while (cur !== start) {
-        const p = prev.get(cur)!;
-        chain.push(p.edge);
-        cur = p.from;
+    } else {
+      // Open path, possibly with branches at arc corners: follow only smooth
+      // turns from a path end. Do not jump across a sharp corner to a far edge.
+      const starts = [
+        {
+          vertex: path[path.length - 1],
+          dir: app.model.position(path[path.length - 1]).sub(app.model.position(path[path.length - 2])),
+        },
+        {
+          vertex: path[0],
+          dir: app.model.position(path[0]).sub(app.model.position(path[1])),
+        },
+      ];
+      for (const spec of starts) {
+        if (spec.dir.lengthSq() < 1e-12) continue;
+        spec.dir.normalize();
+        const seenDirected = new Set<string>();
+        const queue: Array<{ vertex: number; dir: Vector3; chain: EdgePair[]; visited: Set<number> }> = [
+          { vertex: spec.vertex, dir: spec.dir, chain: [], visited: new Set([spec.vertex]) },
+        ];
+        let found: EdgePair[] | null = null;
+        for (let qi = 0; qi < queue.length && !found; qi++) {
+          const cur = queue[qi];
+          if (cur.chain.length > 0 && targets.has(cur.vertex)) {
+            found = cur.chain;
+            break;
+          }
+          if (cur.chain.length >= MAX_GAP_EDGES) continue;
+          for (const e of adj.get(cur.vertex) ?? []) {
+            if (!component.has(e.key) || this.pathKeys.has(e.key)) continue;
+            const other = e.a === cur.vertex ? e.b : e.a;
+            if (cur.visited.has(other)) continue;
+            const step = app.model.position(other).sub(app.model.position(cur.vertex));
+            const len = step.length();
+            if (len < 1e-9) continue;
+            step.multiplyScalar(1 / len);
+            if (step.dot(cur.dir) < SMOOTH_TURN_COS) continue;
+            const directedKey = `${cur.vertex}>${other}`;
+            if (seenDirected.has(directedKey)) continue;
+            seenDirected.add(directedKey);
+            const visited = new Set(cur.visited);
+            visited.add(other);
+            queue.push({ vertex: other, dir: step, chain: [...cur.chain, [e.a, e.b]], visited });
+          }
+        }
+        if (found && (!best || found.length < best.length)) best = found;
       }
-      chain.reverse();
-      if (chain.length > 12) continue;
-      if (!best || chain.length < best.length) best = chain;
     }
     if (!best) return false;
     let added = false;

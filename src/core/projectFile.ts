@@ -1,4 +1,5 @@
 import type { TextureMapKey } from '../view/textures';
+import { splitLooseEdgesAtVertices } from './ops';
 import { Scene } from './scene';
 
 export const PROJECT_FORMAT = 'modelmax3d-project';
@@ -184,6 +185,11 @@ export function parseProjectFile(text: string): ParsedProjectFile {
   } catch {
     throw new Error('The project file model data is damaged.');
   }
+  // Split old loose lines where an arc or line end already touches them, so
+  // the lines connect and erase or Follow Me can work on single segments.
+  const meshes = new Set([scene.root.mesh]);
+  for (const def of scene.definitions.values()) meshes.add(def.mesh);
+  for (const mesh of meshes) splitLooseEdgesAtVertices(mesh);
   return {
     scene,
     name: cleanName(data.name, 'model'),

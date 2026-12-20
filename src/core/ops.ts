@@ -1,6 +1,7 @@
 import { Vector2, Vector3 } from 'three';
 import {
   Face,
+  LooseEdge,
   Model,
   WELD_EPS,
   collapseDuplicates,
@@ -361,9 +362,9 @@ export function addRectFace(
   for (let i = 0; i < 4; i++) {
     if (addLooseEdge(model, ids[i], ids[(i + 1) % 4])) changed = true;
   }
-  // Split existing face edges where a rectangle corner sits on them (for example
-  // the middle of a box edge), so the new face shares those edges cleanly.
-  splitFaceEdgesAtLooseVertices(model);
+  // Split existing face and loose edges where a rectangle corner sits on them
+  // (for example the middle of a box edge), so the new face shares those edges cleanly.
+  splitEdgesAtLooseVertices(model);
   // A side can already be a loose edge or the boundary of an existing face (a rectangle
   // drawn against an existing face or solid). When all four sides exist, make the face.
   const looseKeys = new Set(model.looseEdges.map(([a, b]) => edgeKey(a, b)));
@@ -485,8 +486,11 @@ export function addLooseEdge(model: Model, a: number, b: number): boolean {
   return model.addLooseEdge(a, b);
 }
 
-/** Split existing face edges where a loose-edge vertex lies on them. */
-function splitFaceEdgesAtLooseVertices(model: Model): void {
+/**
+ * Split face edges and loose edges where a loose-edge vertex lies on them.
+ * This connects a new arc or line to the middle of an existing line.
+ */
+function splitEdgesAtLooseVertices(model: Model): void {
   const looseVerts = new Set<number>();
   for (const [a, b] of model.looseEdges) {
     looseVerts.add(a);
@@ -525,7 +529,46 @@ function splitFaceEdgesAtLooseVertices(model: Model): void {
       for (let i = 0; i < out.length; i++) faceEdges.add(edgeKey(out[i], out[(i + 1) % out.length]));
     }
   }
-  model.looseEdges = model.looseEdges.filter(([x, y]) => !faceEdges.has(edgeKey(x, y)));
+
+  const splitLoose: LooseEdge[] = [];
+  const seen = new Set<string>();
+  const addPiece = (a: number, b: number): void => {
+    if (a === b) return;
+    const key = edgeKey(a, b);
+    if (seen.has(key) || faceEdges.has(key)) return;
+    seen.add(key);
+    splitLoose.push(a < b ? [a, b] : [b, a]);
+  };
+  for (const [a, b] of model.looseEdges) {
+    const pa = model.position(a);
+    const dir = model.position(b).sub(pa);
+    const len2 = dir.lengthSq();
+    const items: Array<{ t: number; id: number }> = [];
+    if (len2 >= 1e-12) {
+      for (const [id, p] of points) {
+        if (id === a || id === b) continue;
+        const rel = p.clone().sub(pa);
+        const t = rel.dot(dir) / len2;
+        if (t <= 1e-5 || t >= 1 - 1e-5) continue;
+        if (rel.addScaledVector(dir, -t).length() > 1e-3) continue;
+        items.push({ t, id });
+      }
+    }
+    items.sort((x, y) => x.t - y.t || x.id - y.id);
+    let prev = a;
+    for (const item of items) {
+      if (item.id === prev) continue;
+      addPiece(prev, item.id);
+      prev = item.id;
+    }
+    addPiece(prev, b);
+  }
+  model.looseEdges = splitLoose;
+}
+
+/** Split loose lines at other loose-edge vertices that lie on them. */
+export function splitLooseEdgesAtVertices(model: Model): void {
+  splitEdgesAtLooseVertices(model);
 }
 
 /**
@@ -535,7 +578,7 @@ function splitFaceEdgesAtLooseVertices(model: Model): void {
  * Returns the new face id, or null.
  */
 export function tryCloseLooseFace(model: Model, a: number, b: number, viewDir: Vector3): number | null {
-  splitFaceEdgesAtLooseVertices(model);
+  splitEdgesAtLooseVertices(model);
   const newKey = edgeKey(a, b);
   const adj = new Map<number, number[]>();
   const link = (x: number, y: number) => {

@@ -1,7 +1,7 @@
 {
   "name": "modelmax3d",
   "private": true,
-  "version": "0.1.2",
+  "version": "0.1.3",
   "type": "module",
   "main": "desktop/main.cjs",
   "description": "Model Max 3-D desktop modeling app",
@@ -14,7 +14,7 @@
     "typecheck": "tsc --noEmit",
     "desktop": "npm run build && electron .",
     "desktop:dev": "electron . --dev",
-    "package:win": "npm run build && electron-builder --win --x64 --config electron-builder.config.cjs",
+    "package:win": "npm run build && electron-builder --win --x64",
     "publish:win": "node scripts/publish-win.mjs",
     "launch:win": "node scripts/launch-windows-test.mjs",
     "launch:win:build": "npm run package:win && npm run launch:win"

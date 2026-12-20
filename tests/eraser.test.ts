@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { PerspectiveCamera, Ray, Vector3 } from 'three';
 import type { App } from '../src/app';
+import { addArcEdges } from '../src/core/arc';
 import { eraseGeometry } from '../src/core/erase';
 import { projectToScreen, rayFromClient, type Viewport } from '../src/core/infer';
 import { ModelIndex } from '../src/core/indexing';
@@ -152,6 +153,59 @@ describe('erase geometry', () => {
 
     expect(m.faces.size).toBe(4);
     expect(m.looseEdges).toHaveLength(0);
+  });
+
+  it('erasing one line of an arc corner keeps the arc and the rest of the lines', () => {
+    const m = new Model();
+    const bottom = m.addVertex(V(0, 0, 0));
+    const corner = m.addVertex(V(0, 0, 48));
+    const right = m.addVertex(V(48, 0, 48));
+    addLooseEdge(m, bottom, corner);
+    addLooseEdge(m, corner, right);
+    m.prune();
+    expect(addArcEdges(m, V(0, 0, 24), V(24, 0, 48), -8, V(0, 1, 0), V(0, 0, -1), 8)).toBe(true);
+    m.prune();
+    expect(m.faces.size).toBe(1);
+    expect(m.looseEdges).toHaveLength(2);
+
+    const face = [...m.faces.values()][0];
+    const loop = face.loops[0];
+    const cornerVertex = [...m.vertices.values()].find(
+      (v) => Math.hypot(v.x, v.y, v.z - 48) < 1e-4,
+    )!;
+    const incident = loop
+      .map((id, i) => [id, loop[(i + 1) % loop.length]] as [number, number])
+      .filter(([a, b]) => a === cornerVertex.id || b === cornerVertex.id);
+    expect(incident).toHaveLength(2);
+
+    eraseGeometry(m, { edges: [incident[0]] });
+    m.prune();
+
+    // The corner face is gone, but the arc and the other corner edge stay as loose edges.
+    expect(m.faces.size).toBe(0);
+    expect(m.looseEdges).toHaveLength(2 + 8 + 1);
+    expect(hasVertex(m, 0, 0, 0)).toBe(true);
+    expect(hasVertex(m, 0, 0, 24)).toBe(true);
+    expect(hasVertex(m, 24, 0, 48)).toBe(true);
+    expect(hasVertex(m, 48, 0, 48)).toBe(true);
+    expect(hasVertex(m, 0, 0, 48)).toBe(true);
+
+    const remaining = m.looseEdges.find(([a, b]) => a === cornerVertex.id || b === cornerVertex.id);
+    expect(remaining).toBeDefined();
+    eraseGeometry(m, { edges: [remaining!] });
+    m.prune();
+
+    expect(m.faces.size).toBe(0);
+    expect(m.looseEdges).toHaveLength(2 + 8);
+    expect(hasVertex(m, 0, 0, 48)).toBe(false);
+    const idx = new ModelIndex(m);
+    const degree = new Map<number, number>();
+    for (const e of idx.edgeList) {
+      degree.set(e.a, (degree.get(e.a) ?? 0) + 1);
+      degree.set(e.b, (degree.get(e.b) ?? 0) + 1);
+    }
+    expect([...degree.values()].filter((d) => d === 1)).toHaveLength(2);
+    expect([...degree.values()].every((d) => d === 1 || d === 2)).toBe(true);
   });
 });
 

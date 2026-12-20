@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { Matrix4, Vector3 } from 'three';
+import { arcPoints } from '../src/core/arc';
 import { addBox } from '../src/core/ops';
 import {
   PROJECT_FORMAT,
@@ -13,6 +14,8 @@ import {
 } from '../src/core/projectFile';
 import { Model } from '../src/core/model';
 import { Scene } from '../src/core/scene';
+
+const V3 = (x: number, y: number, z: number) => new Vector3(x, y, z);
 
 function addCube(mesh: Model, size: number): void {
   addBox(mesh, new Vector3(), new Vector3(1, 0, 0), new Vector3(0, 1, 0), new Vector3(0, 0, 1), size, size, size);
@@ -52,6 +55,29 @@ describe('project files', () => {
     expect(parsed.name).toBe('My Room');
     expect(parsed.scene.serialize()).toBe(before);
     expect(parsed.textures).toEqual([]);
+  });
+
+  it('splits old loose lines where an arc end touches them when opening a project', () => {
+    const scene = new Scene();
+    const m = scene.root.mesh;
+    const bottom = m.addVertex(V3(0, 0, 0));
+    const corner = m.addVertex(V3(0, 0, 48));
+    const right = m.addVertex(V3(48, 0, 48));
+    m.addLooseEdge(bottom, corner);
+    m.addLooseEdge(corner, right);
+    const pts = arcPoints(V3(0, 0, 24), V3(24, 0, 48), -8, V3(0, 1, 0), 4);
+    const arcIds = pts.map((p) => m.addVertex(p));
+    for (let i = 0; i + 1 < arcIds.length; i++) m.addLooseEdge(arcIds[i], arcIds[i + 1]);
+    m.prune();
+    expect(m.looseEdges).toHaveLength(6);
+
+    const parsed = parseProjectFile(buildProjectFile(scene, 'Old Arc'));
+    const mesh = parsed.scene.root.mesh;
+    expect(mesh.looseEdges).toHaveLength(8);
+    const start = [...mesh.vertices.values()].find(
+      (v) => Math.hypot(v.x, v.y, v.z - 24) < 1e-4,
+    )!;
+    expect(mesh.looseEdges.filter(([a, b]) => a === start.id || b === start.id)).toHaveLength(3);
   });
 
   it('stores and restores palette textures as base64 files', () => {

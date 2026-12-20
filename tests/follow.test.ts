@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { PerspectiveCamera, Ray, Vector3 } from 'three';
 import type { App } from '../src/app';
+import { addArcEdges } from '../src/core/arc';
+import { eraseGeometry } from '../src/core/erase';
 import { followMe } from '../src/core/follow';
 import { rayFromClient, type Viewport } from '../src/core/infer';
 import { ModelIndex } from '../src/core/indexing';
@@ -65,6 +67,64 @@ function signedVolume(model: Model): number {
 
 function hasCap(model: Model, normal: Vector3): boolean {
   return [...model.faces.values()].some((f) => model.faceNormal(f).dot(normal) > 0.999);
+}
+
+/** Rounded U path: two vertical lines, one top line, two corner arcs, and a circle profile. */
+function roundedPathModel(arcSegments = 8, circleSegments = 12, removeCorners = true) {
+  const m = new Model();
+  const P = 48;
+  const H = 48;
+  const R = 12;
+  addCircleFace(m, V(P, 0, 0), V(1, 0, 0), V(0, 1, 0), 3, V(0, 0, -1), circleSegments, 0);
+  const profileId = [...m.faces.keys()][0];
+  const bottomRight = m.addVertex(V(P, 0, 0));
+  const topRight = m.addVertex(V(P, 0, H));
+  const topLeft = m.addVertex(V(0, 0, H));
+  const bottomLeft = m.addVertex(V(0, 0, 0));
+  addLooseEdge(m, bottomRight, topRight);
+  addLooseEdge(m, topRight, topLeft);
+  addLooseEdge(m, topLeft, bottomLeft);
+  m.prune();
+
+  expect(addArcEdges(m, V(P, 0, H - R), V(P - R, 0, H), 3.5, V(0, 1, 0), V(0, 0, -1), arcSegments)).toBe(true);
+  expect(addArcEdges(m, V(R, 0, H), V(0, 0, H - R), 3.5, V(0, 1, 0), V(0, 0, -1), arcSegments)).toBe(true);
+  m.prune();
+
+  // Delete the straight corner pieces; the arcs must stay attached to the lines.
+  const cornerIds = [...m.vertices.values()]
+    .filter((v) => Math.abs(v.z - H) < 1e-4 && (Math.abs(v.x - P) < 1e-4 || Math.abs(v.x) < 1e-4))
+    .map((v) => v.id);
+  expect(cornerIds).toHaveLength(2);
+  const targets = new Map<string, [number, number]>();
+  for (const face of m.faces.values()) {
+    if (face.id === profileId) continue;
+    for (const loop of face.loops) {
+      for (let i = 0; i < loop.length; i++) {
+        const a = loop[i];
+        const b = loop[(i + 1) % loop.length];
+        if (cornerIds.includes(a) || cornerIds.includes(b)) targets.set(edgeKey(a, b), [a, b]);
+      }
+    }
+  }
+  expect(targets.size).toBe(4);
+  if (removeCorners) {
+    eraseGeometry(m, { edges: [...targets.values()] });
+    m.prune();
+  }
+  const cleanEdges = removeCorners
+    ? m.looseEdges.map(([a, b]) => [a, b] as [number, number])
+    : new ModelIndex(m)
+        .edgeList.filter(
+          (e) => !cornerIds.includes(e.a) && !cornerIds.includes(e.b) && !e.faces.includes(profileId),
+        )
+        .map((e) => [e.a, e.b] as [number, number]);
+  return {
+    m,
+    profileId,
+    circleSegments,
+    arcSegments,
+    cleanEdges,
+  };
 }
 
 describe('Follow Me geometry', () => {
@@ -287,6 +347,19 @@ describe('Follow Me geometry', () => {
     for (const fi of index.faces.values()) expect(fi.area).toBeGreaterThan(1e-6);
   });
 
+  it('sweeps a rounded line-and-arc path after the corner lines are removed', () => {
+    const { m, profileId, circleSegments, arcSegments, cleanEdges } = roundedPathModel();
+    expect(m.faces.size).toBe(1);
+    expect(m.faces.has(profileId)).toBe(true);
+    expect(cleanEdges).toHaveLength(3 + arcSegments * 2);
+
+    const result = followMe(m, profileId, cleanEdges);
+    expect(result).toEqual({ ok: true });
+    expect(m.faces.has(profileId)).toBe(false);
+    expect(m.faces.size).toBe(cleanEdges.length * circleSegments + 2);
+    expect(faceEdgesAreManifold(m)).toBe(true);
+  });
+
   it('rejects missing paths, branches, and removed profile faces', () => {
     const m = new Model();
     const profileId = addFace(m, [V(0, 0, 0), V(0, 12, 0), V(0, 12, 12), V(0, 0, 12)]);
@@ -318,11 +391,16 @@ describe('Follow Me geometry', () => {
 });
 
 describe('Follow Me tool', () => {
-  function wrapMockApp(model: Model, selection: SelectionView, cameraPos = V(130, -170, 130)) {
+  function wrapMockApp(
+    model: Model,
+    selection: SelectionView,
+    cameraPos = V(130, -170, 130),
+    lookAt = V(0, 0, 0),
+  ) {
     const camera = new PerspectiveCamera(45, 800 / 600, 0.1, 10000);
     camera.up.set(0, 0, 1);
     camera.position.copy(cameraPos);
-    camera.lookAt(0, 0, 0);
+    camera.lookAt(lookAt);
     camera.updateProjectionMatrix();
     camera.updateMatrixWorld();
     const vp: Viewport = { camera, left: 0, top: 0, width: 800, height: 600 };
@@ -710,6 +788,104 @@ describe('Follow Me tool', () => {
     expect(state.model.faces.size).toBe(N + 2);
     expect(faceEdgesAreManifold(state.model)).toBe(true);
     expect(state.ghost).toBeNull();
+  });
+
+  it('traces a rounded line-and-arc path while skipping edges along the arcs', () => {
+    const { m, profileId, circleSegments, arcSegments, cleanEdges } = roundedPathModel();
+    const adj = new Map<number, number[]>();
+    for (const [a, b] of cleanEdges) {
+      adj.set(a, [...(adj.get(a) ?? []), b]);
+      adj.set(b, [...(adj.get(b) ?? []), a]);
+    }
+    const profileEnd = [...adj.entries()].find(
+      ([id, nbrs]) => nbrs.length === 1 && m.position(id).distanceTo(V(48, 0, 0)) < 1e-4,
+    )?.[0];
+    expect(profileEnd).toBeDefined();
+    const walked: [number, number][] = [];
+    let prev = -1;
+    let cur = profileEnd!;
+    for (let guard = 0; guard <= cleanEdges.length; guard++) {
+      const next = (adj.get(cur) ?? []).find((n) => n !== prev);
+      if (next === undefined) break;
+      walked.push([cur, next]);
+      prev = cur;
+      cur = next;
+    }
+    expect(walked).toHaveLength(cleanEdges.length);
+
+    const { app, state, setCursor } = wrapMockApp(
+      m,
+      { faces: [profileId], edges: [] },
+      V(50, -115, 82),
+      V(24, 0, 24),
+    );
+    const tool = new FollowTool();
+    tool.activate(app);
+    const indices = new Set<number>([0, walked.length - 1]);
+    for (let i = 0; i < walked.length; i += 4) indices.add(i);
+    for (const i of [...indices].sort((a, b) => a - b)) {
+      const [a, b] = walked[i];
+      const mid = m.position(a).add(m.position(b)).multiplyScalar(0.5);
+      setCursor(mid);
+      tool.onMove(app);
+      expect(state.ghost, `preview at edge ${i}`).not.toBeNull();
+    }
+    expect(state.ghost!.model.faces.size).toBe(cleanEdges.length * circleSegments + 2);
+    const preview = state.ghost!.model.serialize();
+
+    tool.onPointerDown(app);
+    tool.onPointerUp(app);
+    expect(state.model.faces.has(profileId)).toBe(false);
+    expect(state.model.faces.size).toBe(cleanEdges.length * circleSegments + 2);
+    expect(cleanEdges.length).toBe(3 + arcSegments * 2);
+    expect(state.model.serialize()).toBe(preview);
+    expect(faceEdgesAreManifold(state.model)).toBe(true);
+    expect(state.ghost).toBeNull();
+    expect(state.lastFlash).toBeNull();
+  });
+
+  it('skips arc edges even while the corner line pieces are still present', () => {
+    const { m, profileId, cleanEdges, circleSegments } = roundedPathModel(8, 12, false);
+    expect(m.faces.size).toBe(3);
+    const adj = new Map<number, number[]>();
+    for (const [a, b] of cleanEdges) {
+      adj.set(a, [...(adj.get(a) ?? []), b]);
+      adj.set(b, [...(adj.get(b) ?? []), a]);
+    }
+    const profileEnd = [...adj.entries()].find(
+      ([id, nbrs]) => nbrs.length === 1 && m.position(id).distanceTo(V(48, 0, 0)) < 1e-4,
+    )?.[0]!;
+    const walked: [number, number][] = [];
+    let prev = -1;
+    let cur = profileEnd;
+    for (let guard = 0; guard <= cleanEdges.length; guard++) {
+      const next = (adj.get(cur) ?? []).find((n) => n !== prev);
+      if (next === undefined) break;
+      walked.push([cur, next]);
+      prev = cur;
+      cur = next;
+    }
+    expect(walked).toHaveLength(cleanEdges.length);
+
+    const { app, state, setCursor } = wrapMockApp(
+      m,
+      { faces: [profileId], edges: [] },
+      V(50, -115, 82),
+      V(24, 0, 24),
+    );
+    const tool = new FollowTool();
+    tool.activate(app);
+    const indices = new Set<number>([0, walked.length - 1]);
+    for (let i = 0; i < walked.length; i += 4) indices.add(i);
+    for (const i of [...indices].sort((a, b) => a - b)) {
+      const [a, b] = walked[i];
+      const mid = m.position(a).add(m.position(b)).multiplyScalar(0.5);
+      setCursor(mid);
+      tool.onMove(app);
+      expect(state.ghost, `preview at edge ${i}`).not.toBeNull();
+    }
+    // Two corner faces remain in the preview in addition to the full sweep.
+    expect(state.ghost!.model.faces.size).toBe(cleanEdges.length * circleSegments + 4);
   });
 
   it('flashes when a selected profile has no path edge under the cursor', () => {
