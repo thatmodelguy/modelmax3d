@@ -3,7 +3,7 @@ import { PerspectiveCamera, Vector3 } from 'three';
 import { arrange, pointInPoly, signedArea, type Pt } from '../src/core/arrange2d';
 import { inferSnap, projectToScreen } from '../src/core/infer';
 import { ModelIndex } from '../src/core/indexing';
-import { Model } from '../src/core/model';
+import { Model, newellNormal } from '../src/core/model';
 import {
   addBox,
   addLooseEdge,
@@ -14,8 +14,21 @@ import {
   vertexNearOrAdd,
 } from '../src/core/ops';
 import { clampPushDistance, pushPull } from '../src/core/pushpull';
-import { scaleSelection, selectionBounds } from '../src/core/transform';
+import {
+  rotateSelection,
+  scaleSelection,
+  selectionBounds,
+  translateSelection,
+} from '../src/core/transform';
 import { formatLength, parseLength, parseLengthList } from '../src/core/units';
+import {
+  copyExtrudedCylinder,
+  expectClosedShell,
+  expectFlatFaces,
+  expectWallNormalsOutward,
+  ringArea,
+  uvAtVertex,
+} from './geometry-helpers';
 
 const V = (x: number, y: number, z: number) => new Vector3(x, y, z);
 
@@ -28,10 +41,11 @@ function rect(x0: number, y0: number, x1: number, y1: number): Pt[] {
   ];
 }
 
-function volume(model: Model): number {
+function volume(model: Model, excludeFaceId?: number): number {
   const index = new ModelIndex(model);
   let v = 0;
   for (const t of index.tris) {
+    if (t.faceId === excludeFaceId) continue;
     v += t.a.dot(new Vector3().crossVectors(t.b, t.c)) / 6;
   }
   return v;
@@ -238,6 +252,234 @@ describe('pushPull', () => {
     const a0 = 72 * 72;
     const a1 = 72 * 1.23 * (72 * 1.23);
     expect(volume(m)).toBeCloseTo((60 / 3) * (a0 + a1 + Math.sqrt(a0 * a1)) + a1 * 60, 4);
+  });
+
+  it('keeps copy-extruded cylinder walls flat when the top is scaled outward', () => {
+    const { m, firstTop, top } = copyExtrudedCylinder();
+    expect(m.faces.size).toBe(51);
+    const walls = [...m.faces.values()].filter((f) => Math.abs(m.faceNormal(f).z) < 1e-6);
+    expect(walls).toHaveLength(48);
+    const wall = walls[0];
+    const wallLoop = [...wall.loops[0]];
+    expect(wallLoop).toHaveLength(6);
+    const wallVerts = new Set(wallLoop);
+    const seamVerts = wallLoop.filter((id) => Math.abs(m.position(id).z - 48) < 1e-6);
+    expect(seamVerts).toHaveLength(2);
+    wall.materialId = 'paint';
+    wall.smooth = true;
+    wall.smoothness = 0.4;
+    wall.uvTransform = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+    wall.uvProjected = true;
+    wall.uvAuto = true;
+
+    const sel = { faces: [top], edges: [] };
+    const center = selectionBounds(m, sel)!.center;
+    expect(scaleSelection(m, sel, center, 1.5, { x: true, y: true, z: false })).toBe(true);
+
+    // The 48 merged walls split along the hidden ring into 96 flat quads.
+    expect(m.faces.size).toBe(99);
+    expect(m.vertices.size).toBe(144);
+    expectFlatFaces(m);
+    const wallPieces = [...m.faces.values()].filter(
+      (f) => f.loops[0].length === 4 && f.loops[0].every((id) => wallVerts.has(id)),
+    );
+    expect(wallPieces).toHaveLength(2);
+    for (const piece of wallPieces) {
+      expect(piece.materialId).toBe('paint');
+      expect(piece.smooth).toBe(true);
+      expect(piece.smoothness).toBeCloseTo(0.4, 6);
+      expect(piece.uvTransform).toBeDefined();
+      expect(piece.uvProjected).toBe(true);
+      expect(piece.uvAuto).toBe(true);
+    }
+    const index = new ModelIndex(m);
+    for (const id of seamVerts) {
+      const uvA = uvAtVertex(index, wallPieces[0].id, id)!;
+      const uvB = uvAtVertex(index, wallPieces[1].id, id)!;
+      expect(uvA[0]).toBeCloseTo(uvB[0], 5);
+      expect(uvA[1]).toBeCloseTo(uvB[1], 5);
+    }
+    // Lower walls stay straight; the top ring flares from radius 24 to 36.
+    const lowerWalls = [...m.faces.values()].filter(
+      (f) =>
+        f.loops[0].length === 4 &&
+        f.loops[0].every((id) => m.position(id).z <= 48 + 1e-6),
+    );
+    expect(lowerWalls).toHaveLength(48);
+    for (const f of lowerWalls) {
+      for (const id of f.loops[0]) {
+        const p = m.position(id);
+        expect(Math.hypot(p.x, p.y)).toBeCloseTo(24, 6);
+      }
+    }
+    const topRing = m.faces.get(top)!.loops[0].map((id) => m.position(id));
+    expect(topRing).toHaveLength(48);
+    expect(m.faceNormal(m.faces.get(top)!).z).toBeGreaterThan(0.99);
+    for (const p of topRing) {
+      expect(p.z).toBeCloseTo(72, 6);
+      expect(Math.hypot(p.x, p.y)).toBeCloseTo(36, 6);
+    }
+    expectWallNormalsOutward(m, center);
+    expectClosedShell(m, [firstTop]);
+    const frustum = (r0: number, r1: number, h: number) =>
+      (h / 3) * (ringArea(r0) + ringArea(r1) + Math.sqrt(ringArea(r0) * ringArea(r1)));
+    const expectedVolume = (topRadius: number) =>
+      ringArea(24) * 48 + frustum(24, topRadius, 24);
+    expect(volume(m, firstTop)).toBeCloseTo(expectedVolume(36), 3);
+
+    // Scaling the same top face again keeps both wall bands flat.
+    expect(scaleSelection(m, sel, selectionBounds(m, sel)!.center, 1.2)).toBe(true);
+    expect(m.faces.size).toBe(99);
+    expectFlatFaces(m);
+    for (const id of m.faces.get(top)!.loops[0]) {
+      const p = m.position(id);
+      expect(Math.hypot(p.x, p.y)).toBeCloseTo(36 * 1.2, 6);
+    }
+    expect(volume(m, firstTop)).toBeCloseTo(expectedVolume(36 * 1.2), 3);
+  });
+
+  it('keeps copy-extruded cylinder walls flat when the top scales on one axis', () => {
+    const { m, firstTop, top } = copyExtrudedCylinder();
+    const sel = { faces: [top], edges: [] };
+    const center = selectionBounds(m, sel)!.center;
+    const before = m.faces.get(top)!.loops[0].map((id) => ({ id, p: m.position(id) }));
+
+    // Skew upper quads split into flat triangles.
+    expect(scaleSelection(m, sel, center, 1.5, { x: true, y: false, z: false })).toBe(true);
+    expect(m.faces.size).toBe(147);
+    expect(m.vertices.size).toBe(144);
+    expectFlatFaces(m);
+    expectClosedShell(m, [firstTop]);
+    for (const { id, p } of before) {
+      const q = m.position(id);
+      expect(q.x).toBeCloseTo(p.x * 1.5, 6);
+      expect(q.y).toBeCloseTo(p.y, 6);
+      expect(q.z).toBeCloseTo(p.z, 6);
+    }
+    expect(volume(m, firstTop)).toBeGreaterThan(0);
+  });
+
+  it('keeps copy-extruded cylinder walls flat when the top face moves sideways', () => {
+    const { m, firstTop, top } = copyExtrudedCylinder();
+    const sel = { faces: [top], edges: [] };
+    expect(translateSelection(m, sel, V(12, 0, 0))).toBe(true);
+
+    // The 48 merged walls split along the hidden ring into 96 flat quads.
+    expect(m.faces.size).toBe(99);
+    expect(m.vertices.size).toBe(144);
+    expectFlatFaces(m);
+    expectClosedShell(m, [firstTop]);
+    const topRing = m.faces.get(top)!.loops[0].map((id) => m.position(id));
+    expect(topRing.every((p) => Math.abs(p.z - 72) < 1e-6)).toBe(true);
+    expect(topRing.reduce((sum, p) => sum + p.x, 0) / topRing.length).toBeCloseTo(12, 6);
+    expect(topRing.reduce((sum, p) => sum + p.y, 0) / topRing.length).toBeCloseTo(0, 6);
+    const upperWalls = [...m.faces.values()].filter(
+      (f) =>
+        f.loops[0].length === 4 && f.loops[0].some((id) => m.position(id).z > 60),
+    );
+    expect(upperWalls).toHaveLength(48);
+    expect(volume(m, firstTop)).toBeCloseTo(ringArea(24) * 72, 3);
+
+    // Moving the top straight up keeps the walls flat and adds no faces.
+    expect(translateSelection(m, sel, V(0, 0, 12))).toBe(true);
+    expect(m.faces.size).toBe(99);
+    expectFlatFaces(m);
+  });
+
+  it('keeps copy-extruded cylinder walls flat when the top face rotates', () => {
+    for (const axis of [V(0, 0, 1), V(1, 0, 0)]) {
+      const { m, firstTop, top } = copyExtrudedCylinder();
+      const wall = [...m.faces.values()].find((f) => f.loops[0].length === 6)!;
+      const wallVerts = new Set(wall.loops[0]);
+      wall.materialId = 'glass';
+      wall.smooth = true;
+      wall.smoothness = 0.6;
+      const sel = { faces: [top], edges: [] };
+      const center = selectionBounds(m, sel)!.center;
+      const angle = Math.PI / 12;
+      const topBefore = m.faces.get(top)!.loops[0].map((id) => ({ id, p: m.position(id) }));
+      expect(rotateSelection(m, sel, center, axis, angle)).toBe(true);
+
+      // Lower walls stay flat quads; the 48 twisted upper quads become 96 triangles.
+      expect(m.faces.size).toBe(147);
+      expect(m.vertices.size).toBe(144);
+      expectFlatFaces(m);
+      const lowerWalls = [...m.faces.values()].filter(
+        (f) =>
+          f.loops[0].length === 4 && f.loops[0].every((id) => m.position(id).z <= 48 + 1e-6),
+      );
+      expect(lowerWalls).toHaveLength(48);
+      const triangles = [...m.faces.values()].filter((f) => f.loops[0].length === 3);
+      expect(triangles).toHaveLength(96);
+      const topLoop = m.faces.get(top)!.loops[0];
+      expect(topLoop).toHaveLength(48);
+      for (const { id, p } of topBefore) {
+        const expected = p.clone().sub(center).applyAxisAngle(axis, angle).add(center);
+        const actual = m.position(id);
+        expect(actual.x).toBeCloseTo(expected.x, 5);
+        expect(actual.y).toBeCloseTo(expected.y, 5);
+        expect(actual.z).toBeCloseTo(expected.z, 5);
+      }
+      const expectedNormal = V(0, 0, 1).applyAxisAngle(axis, angle);
+      expect(m.faceNormal(m.faces.get(top)!).dot(expectedNormal)).toBeGreaterThan(1 - 1e-9);
+      const wallPieces = [...m.faces.values()].filter(
+        (f) => f.loops[0].length < 48 && f.loops[0].every((id) => wallVerts.has(id)),
+      );
+      expect(wallPieces).toHaveLength(3);
+      for (const piece of wallPieces) {
+        expect(piece.materialId).toBe('glass');
+        expect(piece.smooth).toBe(true);
+        expect(piece.smoothness).toBeCloseTo(0.6, 6);
+      }
+      expectWallNormalsOutward(m, center);
+      expectClosedShell(m, [firstTop]);
+      expect(volume(m, firstTop)).toBeGreaterThan(0);
+    }
+  });
+
+  it('keeps a bent face with a hole flat without filling the hole', () => {
+    const m = new Model();
+    const outer = rect(0, 0, 48, 48).map((p) => m.addVertex(V(p.x, p.y, 0)));
+    const hole = rect(12, 12, 36, 36)
+      .reverse()
+      .map((p) => m.addVertex(V(p.x, p.y, 0)));
+    m.addFace([outer, hole]);
+
+    expect(translateSelection(m, { faces: [], edges: [[outer[0], outer[1]]] }, V(0, 0, 12))).toBe(
+      true,
+    );
+    expect(m.faces.size).toBeGreaterThan(1);
+    expectFlatFaces(m);
+    const area = [...m.faces.values()].reduce((sum, f) => {
+      const pts = f.loops[0].map((id) => m.position(id));
+      return sum + Math.abs(newellNormal(pts).z / 2);
+    }, 0);
+    expect(area).toBeCloseTo(48 * 48 - 24 * 24, 4);
+  });
+
+  it('keeps copy-extruded cylinder walls flat through move, rotate and scale', () => {
+    const { m, firstTop, top } = copyExtrudedCylinder();
+    const sel = { faces: [top], edges: [] };
+    expect(translateSelection(m, sel, V(12, 0, 0))).toBe(true);
+    expect(m.faces.size).toBe(99);
+    let center = selectionBounds(m, sel)!.center;
+    expect(rotateSelection(m, sel, center, V(0, 0, 1), Math.PI / 12)).toBe(true);
+    expect(m.faces.size).toBe(147);
+    center = selectionBounds(m, sel)!.center;
+    expect(scaleSelection(m, sel, center, 1.5)).toBe(true);
+    expect(m.faces.size).toBe(147);
+    center = selectionBounds(m, sel)!.center;
+    expect(rotateSelection(m, sel, center, V(0, 0, 1), Math.PI / 12)).toBe(true);
+    expect(m.faces.size).toBe(147);
+    expectFlatFaces(m);
+    expectClosedShell(m, [firstTop]);
+    expect(center.x).toBeCloseTo(12, 6);
+    expect(center.y).toBeCloseTo(0, 6);
+    const topRing = m.faces.get(top)!.loops[0].map((id) => m.position(id));
+    for (const p of topRing) {
+      expect(p.z).toBeCloseTo(72, 6);
+      expect(Math.hypot(p.x - center.x, p.y - center.y)).toBeCloseTo(36, 6);
+    }
   });
 
   it('turns a free face on the ground into a closed solid when pulled', () => {

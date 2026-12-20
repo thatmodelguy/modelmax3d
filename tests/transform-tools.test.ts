@@ -11,6 +11,7 @@ import { MoveTool } from '../src/tools/move';
 import { RotateTool } from '../src/tools/rotate';
 import { ScaleTool } from '../src/tools/scale';
 import { emptySelection, type SelectionView } from '../src/view/view';
+import { copyExtrudedCylinder, expectFlatFaces } from './geometry-helpers';
 
 const V = (x: number, y: number, z: number) => new Vector3(x, y, z);
 
@@ -134,6 +135,15 @@ function makeMockApp(gridSnap = false) {
   const hasVertex = (x: number, y: number, z: number): boolean =>
     [...state.model.vertices.values()].some((v) => Math.hypot(v.x - x, v.y - y, v.z - z) < 1e-3);
   return { app: app as unknown as App, state, setCursor, selectFace, hasVertex };
+}
+
+function mockAppWithCopyCylinder() {
+  const mock = makeMockApp();
+  const { m, top } = copyExtrudedCylinder();
+  mock.state.model = m;
+  mock.state.index = new ModelIndex(m);
+  mock.selectFace(top);
+  return { ...mock, top };
 }
 
 function makeGroupMockApp(
@@ -524,7 +534,9 @@ describe('Move, Rotate and Scale tools', () => {
     expect(hasVertex(30, 6, 48)).toBe(true);
     expect(hasVertex(30, 30, 48)).toBe(true);
     expect(hasVertex(0, 0, 0)).toBe(true);
-    expect(state.model.faces.size).toBe(6);
+    // The four twisted side faces split into flat triangles.
+    expect(state.model.faces.size).toBe(10);
+    expectFlatFaces(state.model);
     const topId = state.selection.faces[0];
     expect(state.selection.faces).toHaveLength(1);
 
@@ -558,6 +570,51 @@ describe('Move, Rotate and Scale tools', () => {
     expect(hasVertex(-15, -22.5, -30)).toBe(true);
     expect(hasVertex(39, 58.5, 78)).toBe(true);
     expect(state.selection.faces).toHaveLength(6);
+  });
+
+  it('scales the top of a copy-extruded cylinder without bending its walls', () => {
+    const { app, state, top } = mockAppWithCopyCylinder();
+    const tool = new ScaleTool();
+    tool.activate();
+
+    expect(tool.onSubmit(app, '1.5')).toBe(false);
+    expect(state.model.faces.size).toBe(99);
+    expect(state.selection.faces).toEqual([top]);
+    expectFlatFaces(state.model);
+    const topRing = state.model.faces.get(top)!.loops[0].map((id) => state.model.position(id));
+    for (const p of topRing) expect(Math.hypot(p.x, p.y)).toBeCloseTo(36, 6);
+
+    // Separate axis factors also keep the walls flat.
+    expect(tool.onSubmit(app, '120%, 80%, 100%')).toBe(false);
+    expect(state.model.faces.size).toBe(147);
+    expect(state.selection.faces).toEqual([top]);
+    expectFlatFaces(state.model);
+  });
+
+  it('moves the top of a copy-extruded cylinder without bending its walls', () => {
+    const { app, state, setCursor, top } = mockAppWithCopyCylinder();
+    const tool = new MoveTool();
+    tool.activate();
+    setCursor(V(0, 0, 72));
+    tool.onPointerDown(app);
+    setCursor(V(12, 0, 72));
+    tool.onMove(app);
+    expect(state.lastTip).toBe("1'");
+    tool.onPointerDown(app);
+    expect(state.model.faces.size).toBe(99);
+    expect(state.selection.faces).toEqual([top]);
+    expectFlatFaces(state.model);
+  });
+
+  it('rotates the top of a copy-extruded cylinder without bending its walls', () => {
+    const { app, state, top } = mockAppWithCopyCylinder();
+    const tool = new RotateTool();
+    tool.activate();
+
+    expect(tool.onSubmit(app, '15')).toBe(false);
+    expect(state.model.faces.size).toBe(147);
+    expect(state.selection.faces).toEqual([top]);
+    expectFlatFaces(state.model);
   });
 
   it('rotates and scales around the world origin when chosen', () => {

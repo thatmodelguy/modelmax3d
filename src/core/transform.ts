@@ -1,4 +1,5 @@
 import { Matrix4, Quaternion, Vector3 } from 'three';
+import { repairBentFaces } from './faceRepair';
 import { remapFaceUvTransform } from './meshGeometry';
 import { edgeKey, type Face, type Model } from './model';
 
@@ -92,6 +93,7 @@ export function translateSelection(model: Model, selection: TransformSelection, 
     v.y += offset.y;
     v.z += offset.z;
   }
+  repairBentFaces(model, ids);
   return true;
 }
 
@@ -202,6 +204,7 @@ export function rotateSelection(
     v.y = p.y;
     v.z = p.z;
   }
+  repairBentFaces(model, ids);
   return true;
 }
 
@@ -249,6 +252,7 @@ export function scaleSelectionByFactors(
     if (fz !== 1) v.z = origin.z + (z - origin.z) * fz;
     if (v.x !== x || v.y !== y || v.z !== z) changed = true;
   }
+  if (changed) repairBentFaces(model, ids);
   return changed;
 }
 
