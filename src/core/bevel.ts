@@ -22,6 +22,15 @@ import {
  */
 
 const EPS = 1e-4;
+/** Smallest normal dot product accepted between smooth corner faces. */
+const MIN_SMOOTH_DOT = 0.5;
+const MIN_CAP_DOT = 0.05;
+/** How far past the strip seam the shared lens vertices move. */
+const LENS_SETBACK = 1.5;
+/** Tolerance for the two generator lines to meet at the seam. */
+const LENS_LINE_GAP_TOL = 1e-4;
+/** Keep moved profile points this far from the edge end. */
+const LENS_EDGE_MARGIN = 1e-5;
 
 /** Options for a bevel. Omit angle for a symmetrical chamfer. */
 export interface BevelOptions {
@@ -228,6 +237,172 @@ function isSimpleLoop2D(pts: Vector3[], normal: Vector3): boolean {
 function addWeldedVertex(model: Model, p: Vector3): number {
   const existing = model.findVertexNear(p, WELD_EPS);
   return existing !== null ? existing : model.addVertex(p);
+}
+
+interface EdgeOcc {
+  faceId: number;
+  loopIndex: number;
+  index: number;
+  u: number;
+  v: number;
+}
+
+interface PatchTriangle {
+  ids: number[];
+  nrm: Vector3;
+}
+
+interface ChainEdge {
+  occ: EdgeOcc;
+  face: Face | null;
+  normal: Vector3;
+  farU: Vector3 | null;
+  farV: Vector3 | null;
+}
+
+type ChainEdgeLookup = Map<string, ChainEdge>;
+
+interface LensSlideLine {
+  id: number;
+  from: Vector3;
+  unit: Vector3;
+  len: number;
+}
+
+/** Build the two-strip lens patch for a rounded corner loop. */
+function buildLensPatch(
+  chainA: number[],
+  chainD: number[],
+  segments: number,
+  posOf: (id: number) => Vector3,
+  normal: Vector3,
+): PatchTriangle[] | null {
+  const tris: PatchTriangle[] = [];
+  const total = new Vector3();
+  for (let k = 0; k < segments; k++) {
+    for (const ids of [
+      [chainA[k], chainA[k + 1], chainD[k + 1]],
+      [chainA[k], chainD[k + 1], chainD[k]],
+    ]) {
+      if (new Set(ids).size !== 3) continue;
+      const nrm = newellNormal(ids.map(posOf));
+      if (nrm.length() < 1e-9) return null;
+      total.add(nrm);
+      tris.push({ ids, nrm });
+    }
+  }
+  if (total.dot(normal) < 1e-12) return null;
+  const flip = total.dot(normal) < 0;
+  return tris.map(({ ids, nrm }) =>
+    flip ? { ids: [ids[0], ids[2], ids[1]], nrm: nrm.clone().negate() } : { ids, nrm },
+  );
+}
+
+/** Check that a corner patch faces outward and flows into the strip faces. */
+function validateCornerPatch(
+  tris: PatchTriangle[],
+  capNormal: Vector3,
+  lookup: ChainEdgeLookup,
+): boolean {
+  for (const tri of tris) {
+    const nrm = tri.nrm.clone().normalize();
+    if (nrm.dot(capNormal) <= MIN_CAP_DOT) return false;
+    for (let i = 0; i < 3; i++) {
+      const edge = lookup.get(edgeKey(tri.ids[i], tri.ids[(i + 1) % 3]));
+      if (edge && nrm.dot(edge.normal) < MIN_SMOOTH_DOT) return false;
+    }
+  }
+  return true;
+}
+
+function farEndOnEdge(edge: ChainEdge | undefined, vertex: number): Vector3 | null {
+  if (!edge) return null;
+  if (vertex === edge.occ.u) return edge.farU;
+  if (vertex === edge.occ.v) return edge.farV;
+  return null;
+}
+
+function lensSlideLine(
+  lookup: ChainEdgeLookup,
+  chain: number[],
+  k: number,
+  posOf: (id: number) => Vector3,
+): LensSlideLine | null {
+  const id = chain[k];
+  const edge = lookup.get(edgeKey(id, chain[k + 1]));
+  const far = farEndOnEdge(edge, id);
+  if (!far) return null;
+  const from = posOf(id);
+  const dir = far.clone().sub(from);
+  const len = dir.length();
+  if (len < WELD_EPS) return null;
+  return { id, from, unit: dir.multiplyScalar(1 / len), len };
+}
+
+function lensSlideIntersection(
+  sa: LensSlideLine,
+  sd: LensSlideLine,
+): { ta: number; td: number } | null {
+  const r = sd.from.clone().sub(sa.from);
+  const c = sa.unit.dot(sd.unit);
+  const denom = 1 - c * c;
+  if (denom < 1e-8) return null;
+  const ra = r.dot(sa.unit);
+  const rd = r.dot(sd.unit);
+  return { ta: (ra - c * rd) / denom, td: (c * ra - rd) / denom };
+}
+
+function lensSlidePoints(
+  sa: LensSlideLine,
+  sd: LensSlideLine,
+): { a: Vector3; d: Vector3 } | null {
+  const hit = lensSlideIntersection(sa, sd);
+  if (!hit) return null;
+  const { ta, td } = hit;
+  const qa = sa.from.clone().addScaledVector(sa.unit, ta);
+  const qd = sd.from.clone().addScaledVector(sd.unit, td);
+  const gapTol = LENS_LINE_GAP_TOL * Math.max(1, Math.min(sa.len, sd.len));
+  const newTa = ta * LENS_SETBACK;
+  const newTd = td * LENS_SETBACK;
+  if (
+    qa.distanceTo(qd) > gapTol ||
+    ta <= 1e-6 ||
+    td <= 1e-6 ||
+    newTa >= sa.len - LENS_EDGE_MARGIN ||
+    newTd >= sd.len - LENS_EDGE_MARGIN
+  ) {
+    return null;
+  }
+  const a = sa.from.clone().addScaledVector(sa.unit, newTa);
+  const d = sd.from.clone().addScaledVector(sd.unit, newTd);
+  if (a.distanceTo(d) < WELD_EPS) return null;
+  return { a, d };
+}
+
+/**
+ * At a reflex corner the two rounded strips overlap past their intersection
+ * seam, so the corner loop faces inward. Move the shared profile vertices
+ * along their generator edges to the kept side of the seam. Returns null when
+ * the seam cannot be used.
+ */
+function reflexLensSlides(
+  chainA: number[],
+  chainD: number[],
+  segments: number,
+  lookup: ChainEdgeLookup,
+  posOf: (id: number) => Vector3,
+): Map<number, Vector3> | null {
+  const moves = new Map<number, Vector3>();
+  for (let k = 1; k < segments; k++) {
+    const sa = lensSlideLine(lookup, chainA, k, posOf);
+    const sd = lensSlideLine(lookup, chainD, k, posOf);
+    if (!sa || !sd || sa.id === sd.id || moves.has(sa.id) || moves.has(sd.id)) return null;
+    const slide = lensSlidePoints(sa, sd);
+    if (!slide) return null;
+    moves.set(sa.id, slide.a);
+    moves.set(sd.id, slide.d);
+  }
+  return moves.size > 0 ? moves : null;
 }
 
 /** Replace the target geometry with a finished work model. */
@@ -502,14 +677,6 @@ function bevelGeneralEdges(
     }
   }
 
-  interface EdgeOcc {
-    faceId: number;
-    loopIndex: number;
-    index: number;
-    u: number;
-    v: number;
-  }
-
   /**
    * Centre point for a rounded corner fan. Convex and concave trihedral
    * corners use a sphere centred at the intersection of the three offset face
@@ -573,20 +740,15 @@ function bevelGeneralEdges(
   };
 
   /**
-   * Fill a mixed-corner loop with a fairing patch. The loop has three profile
-   * chains of `segments` points each between three face corners. A triangular
-   * grid spans the loop and its interior points relax to a smooth surface, so
-   * the two convex arcs and the concave arc flow into each other without a
-   * fold at the corner point.
+   * Build a fairing patch for a three-chain corner loop. A triangular grid
+   * spans the loop and its interior points relax to a smooth surface, so the
+   * three arcs flow into each other without a fold at the corner point.
    */
-  const addMixedCornerPatch = (loop: number[]): boolean => {
+  const buildMixedCornerPatch = (loop: number[], corners: number[]): PatchTriangle[] | null => {
     const n = settings.segments;
-    if (loop.length !== 3 * n) return false;
-    const corners: number[] = [];
-    for (let i = 0; i < loop.length; i++) if (!profileEdge.has(loop[i])) corners.push(i);
-    if (corners.length !== 3) return false;
+    if (loop.length !== 3 * n || corners.length !== 3) return null;
     const c0 = corners[0];
-    if (corners[1] !== c0 + n || corners[2] !== c0 + 2 * n) return false;
+    if (corners[1] !== c0 + n || corners[2] !== c0 + 2 * n) return null;
     const L = loop.length;
     const chainA: number[] = [];
     const chainB: number[] = [];
@@ -596,7 +758,7 @@ function bevelGeneralEdges(
       chainB.push(loop[(c0 + n + m) % L]);
       chainC.push(loop[(c0 + 2 * n + m) % L]);
     }
-    if (chainA[n] !== chainB[0] || chainB[n] !== chainC[0] || chainC[n] !== chainA[0]) return false;
+    if (chainA[n] !== chainB[0] || chainB[n] !== chainC[0] || chainC[n] !== chainA[0]) return null;
     const grid = new Map<string, number>();
     const gkey = (i: number, j: number, k: number): string => `${i},${j},${k}`;
     for (let m = 0; m <= n; m++) {
@@ -618,7 +780,7 @@ function bevelGeneralEdges(
           .addScaledVector(cornerB, j / n)
           .addScaledVector(cornerC, k / n);
         const id = addWeldedVertex(work, p);
-        if (used.has(id)) return false;
+        if (used.has(id)) return null;
         used.add(id);
         grid.set(gkey(i, j, k), id);
         interior.push({ i, j, k, id });
@@ -652,7 +814,13 @@ function bevelGeneralEdges(
         }
       }
     }
-    const tris: number[][] = [];
+    const tris: PatchTriangle[] = [];
+    const pushTri = (ids: number[]): boolean => {
+      const nrm = newellNormal(ids.map((id) => work.position(id)));
+      if (nrm.length() < 1e-9) return false;
+      tris.push({ ids, nrm });
+      return true;
+    };
     for (let i = 0; i <= n - 1; i++) {
       for (let j = 0; j <= n - 1 - i; j++) {
         const k = n - 1 - i - j;
@@ -660,8 +828,8 @@ function bevelGeneralEdges(
         const a = grid.get(gkey(i + 1, j, k));
         const b = grid.get(gkey(i, j + 1, k));
         const c = grid.get(gkey(i, j, k + 1));
-        if (a === undefined || b === undefined || c === undefined) return false;
-        tris.push([a, b, c]);
+        if (a === undefined || b === undefined || c === undefined) return null;
+        if (!pushTri([a, b, c])) return null;
       }
     }
     for (let i = 0; i <= n - 2; i++) {
@@ -671,24 +839,52 @@ function bevelGeneralEdges(
         const a = grid.get(gkey(i, j + 1, k + 1));
         const b = grid.get(gkey(i + 1, j, k + 1));
         const c = grid.get(gkey(i + 1, j + 1, k));
-        if (a === undefined || b === undefined || c === undefined) return false;
-        tris.push([a, b, c]);
+        if (a === undefined || b === undefined || c === undefined) return null;
+        if (!pushTri([a, b, c])) return null;
       }
     }
     const capN = newellNormal(loop.map((id) => work.position(id)));
-    if (capN.length() < 1e-9) return false;
+    if (capN.length() < 1e-9) return null;
     const total = new Vector3();
-    for (const tri of tris) {
-      const nrm = newellNormal(tri.map((id) => work.position(id)));
-      if (nrm.length() < 1e-9) return false;
-      total.add(nrm);
-    }
-    if (total.dot(capN) < 1e-12) return false;
+    for (const tri of tris) total.add(tri.nrm);
+    if (total.dot(capN) < 1e-12) return null;
     const flip = total.dot(capN) < 0;
-    for (const tri of tris) {
-      addWorkFace([flip ? [tri[0], tri[2], tri[1]] : tri], 'cap', null, true);
-    }
+    return tris.map(({ ids, nrm }) =>
+      flip ? { ids: [ids[0], ids[2], ids[1]], nrm: nrm.clone().negate() } : { ids, nrm },
+    );
+  };
+
+  const addMixedCornerPatch = (loop: number[]): boolean => {
+    const corners: number[] = [];
+    for (let i = 0; i < loop.length; i++) if (!profileEdge.has(loop[i])) corners.push(i);
+    const tris = buildMixedCornerPatch(loop, corners);
+    if (!tris) return false;
+    for (const tri of tris) addWorkFace([tri.ids], 'cap', null, true);
     return true;
+  };
+
+  /** Cache the face, strip normal, and far end of every chain edge. */
+  const buildChainEdgeLookup = (chain: EdgeOcc[]): ChainEdgeLookup => {
+    const lookup: ChainEdgeLookup = new Map();
+    for (const occ of chain) {
+      const face = work.faces.get(occ.faceId) ?? null;
+      const faceLoop = face?.loops[occ.loopIndex] ?? null;
+      let normal = new Vector3();
+      if (face?.loops[0]) {
+        normal = newellNormal(face.loops[0].map((id) => work.position(id))).normalize();
+      }
+      let farU: Vector3 | null = null;
+      let farV: Vector3 | null = null;
+      if (faceLoop && faceLoop.length >= 3) {
+        const count = faceLoop.length;
+        if (faceLoop[occ.index] === occ.u && faceLoop[(occ.index + 1) % count] === occ.v) {
+          farU = work.position(faceLoop[(occ.index - 1 + count) % count]);
+          farV = work.position(faceLoop[(occ.index + 2) % count]);
+        }
+      }
+      lookup.set(edgeKey(occ.u, occ.v), { occ, face, normal, farU, farV });
+    }
+    return lookup;
   };
 
   /**
@@ -697,7 +893,7 @@ function bevelGeneralEdges(
    * face corner and the point on the untouched edge. A ruled strip between
    * the two chains closes it without a pinched fan.
    */
-  const addRoundedLensPatch = (loop: number[]): boolean => {
+  const addRoundedLensPatch = (loop: number[], chainLookup: ChainEdgeLookup): boolean => {
     const n = settings.segments;
     if (loop.length !== 2 * n) return false;
     const corners: number[] = [];
@@ -713,28 +909,93 @@ function bevelGeneralEdges(
       chainD.push(loop[(c0 + 2 * n - k) % L]);
     }
     if (chainA[0] !== chainD[0] || chainA[n] !== chainD[n]) return false;
-    const capN = newellNormal(loop.map((id) => work.position(id)));
+
+    let capN = newellNormal(loop.map((id) => work.position(id)));
     if (capN.length() < 1e-9) return false;
-    const tris: number[][] = [];
-    const total = new Vector3();
-    const addTri = (tri: number[]): boolean => {
-      if (new Set(tri).size !== 3) return true;
-      const pts = tri.map((id) => work.position(id));
-      const nrm = newellNormal(pts);
-      if (nrm.length() < 1e-9) return false;
-      total.add(nrm);
-      tris.push(tri);
-      return true;
-    };
+    capN = capN.normalize();
+    const stripSum = new Vector3();
     for (let k = 0; k < n; k++) {
-      if (!addTri([chainA[k], chainA[k + 1], chainD[k + 1]])) return false;
-      if (!addTri([chainA[k], chainD[k + 1], chainD[k]])) return false;
+      for (const c of [chainA, chainD]) {
+        const edge = chainLookup.get(edgeKey(c[k], c[k + 1]));
+        if (edge) stripSum.add(edge.normal);
+      }
     }
-    if (total.dot(capN) < 1e-12) return false;
-    const flip = total.dot(capN) < 0;
-    for (const tri of tris) {
-      addWorkFace([flip ? [tri[0], tri[2], tri[1]] : tri], 'cap', null, true);
+
+    const currentPos = (id: number): Vector3 => work.position(id);
+    let patch: PatchTriangle[] | null = null;
+    if (stripSum.lengthSq() > 1e-12 && capN.dot(stripSum) < 0) {
+      const moves = reflexLensSlides(chainA, chainD, n, chainLookup, currentPos);
+      if (moves) {
+        const posOf = (id: number): Vector3 => moves.get(id) ?? work.position(id);
+        const nextN = newellNormal(loop.map(posOf));
+        const nextUnit = nextN.length() > 1e-9 ? nextN.normalize() : null;
+        const candidate =
+          nextUnit && nextUnit.dot(stripSum) > 0
+            ? buildLensPatch(chainA, chainD, n, posOf, nextUnit)
+            : null;
+        if (candidate && nextUnit && validateCornerPatch(candidate, nextUnit, chainLookup)) {
+          for (const [id, to] of moves) {
+            const vert = work.vertices.get(id)!;
+            vert.x = to.x;
+            vert.y = to.y;
+            vert.z = to.z;
+          }
+          capN = nextUnit;
+          patch = candidate;
+        }
+      }
     }
+    if (!patch) patch = buildLensPatch(chainA, chainD, n, currentPos, capN);
+    if (!patch) return false;
+    for (const tri of patch) addWorkFace([tri.ids], 'cap', null, true);
+    return true;
+  };
+
+  /**
+   * Fill a rounded corner loop where two profile chains meet one unselected
+   * face edge. Subdivide that edge to the profile segment count, then use the
+   * fairing grid to join the three equal chains smoothly.
+   */
+  const addSplitEdgeCornerPatch = (chain: EdgeOcc[], chainLookup: ChainEdgeLookup): boolean => {
+    const n = settings.segments;
+    if (n < 2 || chain.length !== 2 * n + 1) return false;
+    const splitIndex = chain.findIndex((o) => faceKind.get(o.faceId) === 'orig');
+    if (splitIndex < 0) return false;
+    const ordered = [...chain.slice(splitIndex), ...chain.slice(0, splitIndex)];
+    for (let i = 1; i < ordered.length; i++) {
+      const o = ordered[i];
+      const edge = chainLookup.get(edgeKey(o.u, o.v));
+      if (faceKind.get(o.faceId) !== 'bevel' || edge?.face?.smooth !== true) return false;
+    }
+    const split = ordered[0];
+    const face = chainLookup.get(edgeKey(split.u, split.v))?.face ?? null;
+    const faceLoop = face?.loops[split.loopIndex];
+    if (
+      !face ||
+      !faceLoop ||
+      faceLoop[split.index] !== split.u ||
+      faceLoop[(split.index + 1) % faceLoop.length] !== split.v
+    ) {
+      return false;
+    }
+    const V = ordered.map((o) => o.u);
+    const p0 = work.position(V[0]);
+    const p1 = work.position(V[1]);
+    const subIds: number[] = [];
+    for (let m = 1; m < n; m++) {
+      subIds.push(addWeldedVertex(work, p0.clone().lerp(p1, m / n)));
+    }
+    if (new Set([V[0], V[1], ...subIds]).size !== n + 1) return false;
+    const loop: number[] = [];
+    for (let k = n + 1; k >= 2; k--) loop.push(V[k]);
+    loop.push(V[1], ...subIds.slice().reverse(), V[0]);
+    for (let k = 2 * n; k >= n + 2; k--) loop.push(V[k]);
+    const tris = buildMixedCornerPatch(loop, [0, n, 2 * n]);
+    if (!tris) return false;
+    const capN = newellNormal(loop.map((id) => work.position(id))).normalize();
+    if (!validateCornerPatch(tris, capN, chainLookup)) return false;
+    faceLoop.splice(split.index + 1, 0, ...subIds);
+    for (const tri of tris) addWorkFace([tri.ids], 'cap', null, true);
     return true;
   };
 
@@ -879,6 +1140,8 @@ function bevelGeneralEdges(
       }
     }
 
+    let chainLookup: ChainEdgeLookup | null = null;
+    const chainEdges = (): ChainEdgeLookup => (chainLookup ??= buildChainEdgeLookup(chain));
     const capLoop = chain.map((o) => o.u).reverse();
     if (capLoop.length < 3) return false;
     const pts = capLoop.map((id) => work.position(id));
@@ -908,7 +1171,7 @@ function bevelGeneralEdges(
       const fan = owner !== null ? roundedCornerCenter(owner, loopPts) : null;
       if (fan && !fan.spherical && owner !== null) {
         if (addMixedCornerPatch(capLoop)) continue;
-        if (addRoundedLensPatch(capLoop)) continue;
+        if (addRoundedLensPatch(capLoop, chainEdges())) continue;
       }
       if (fan) {
         const center = fan.center;
@@ -941,6 +1204,7 @@ function bevelGeneralEdges(
         }
       }
     }
+    if (addSplitEdgeCornerPatch(chain, chainEdges())) continue;
     if (capLoop.length === 3) {
       addWorkFace([capLoop], 'cap', null, capSmooth);
     } else {

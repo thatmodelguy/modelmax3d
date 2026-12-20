@@ -99,6 +99,39 @@ function makeChannel(): Model {
   return m;
 }
 
+function channelFaceEdges(
+  model: Model,
+  match: (normal: Vector3, points: Vector3[]) => boolean,
+): [number, number][] {
+  const face = [...model.faces.values()].find((f) => {
+    const loop = f.loops[0];
+    return match(
+      model.faceNormal(f),
+      loop.map((id) => model.position(id)),
+    );
+  })!;
+  const loop = face.loops[0];
+  return loop.map((id, i) => [id, loop[(i + 1) % loop.length]]);
+}
+
+function channelFrontEdges(model: Model): [number, number][] {
+  return channelFaceEdges(model, (normal, points) => points.length === 8 && normal.y < -0.99);
+}
+
+function channelNotchFloorEdges(model: Model): [number, number][] {
+  return channelFaceEdges(
+    model,
+    (normal, points) => normal.z > 0.99 && points.every((p) => Math.abs(p.z - 10) < 1e-6),
+  );
+}
+
+function channelNotchWallEdges(model: Model, x: number): [number, number][] {
+  return channelFaceEdges(
+    model,
+    (normal, points) => Math.abs(normal.x) > 0.99 && points.every((p) => Math.abs(p.x - x) < 1e-6),
+  );
+}
+
 describe('bevelEdge', () => {
   it('bevels a horizontal top edge of a box into a chamfer face', () => {
     const m = makeBox(24, 36, 48);
@@ -407,21 +440,16 @@ describe('bevel on non-convex solids', () => {
   });
 
   it('bevels all edges of a concave face at once', () => {
-    for (const options of [{}, { angle: 30 }, { round: true, segments: 4 }]) {
+    for (const options of [{}, { angle: 30 }]) {
       const m = makeChannel();
-      const front = [...m.faces.values()].find((f) => f.loops[0].length === 8 && m.faceNormal(f).y < -0.99)!;
-      const loop = front.loops[0];
-      const edges: [number, number][] = loop.map((id, i) => [id, loop[(i + 1) % loop.length]]);
-      expect(bevelEdges(m, edges, 0.5, options)).toBe(true);
+      expect(bevelEdges(m, channelFrontEdges(m), 0.5, options)).toBe(true);
       expect(manifoldOK(m)).toBe(true);
     }
   });
 
   it('accepts small bevel distances on long edges', () => {
     const m = makeChannel();
-    const loop = [...m.faces.values()].find((f) => f.loops[0].length === 8)!.loops[0];
-    const edges: [number, number][] = loop.map((id, i) => [id, loop[(i + 1) % loop.length]]);
-    expect(bevelEdges(m, edges, 0.01)).toBe(true);
+    expect(bevelEdges(m, channelFrontEdges(m), 0.01)).toBe(true);
     expect(manifoldOK(m)).toBe(true);
   });
 
@@ -796,6 +824,37 @@ describe('bevel sample cases', () => {
     expect(windingConsistent(m)).toBe(true);
     expect(smoothFoldEdges(m)).toBe(0);
     expect(volume(m)).toBeLessThan(before);
+  });
+
+  it('rounds all edges of the channel front face with smooth lens corners', () => {
+    for (const radius of [0.5, 2, 4]) {
+      const m = makeChannel();
+      expect(bevelEdges(m, channelFrontEdges(m), radius, { round: true, segments: 4 })).toBe(true);
+      expect(manifoldOK(m)).toBe(true);
+      expect(allFacesPlanar(m)).toBe(true);
+      expect(windingConsistent(m)).toBe(true);
+      expect(smoothFoldEdges(m, 0.6)).toBe(0);
+    }
+  });
+
+  it('rounds all edges of the channel notch floor and walls smoothly', () => {
+    const faces: Array<(model: Model) => [number, number][]> = [
+      channelNotchFloorEdges,
+      (model) => channelNotchWallEdges(model, 40),
+      (model) => channelNotchWallEdges(model, 20),
+    ];
+    for (const edges of faces) {
+      for (const segments of [2, 4, 8]) {
+        for (const radius of [0.5, 2]) {
+          const m = makeChannel();
+          expect(bevelEdges(m, edges(m), radius, { round: true, segments })).toBe(true);
+          expect(manifoldOK(m)).toBe(true);
+          expect(allFacesPlanar(m)).toBe(true);
+          expect(windingConsistent(m)).toBe(true);
+          expect(smoothFoldEdges(m, 0.6)).toBe(0);
+        }
+      }
+    }
   });
 
   it('rounds all edges of a thin-ridge wedge with a smooth top ridge', () => {
