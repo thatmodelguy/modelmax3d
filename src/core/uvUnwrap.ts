@@ -4,7 +4,7 @@ import { skpUvBasis, tryInvert3, type Vec2 } from './meshGeometry';
 import { edgeKey, frameFromNormal, type Face, type Model } from './model';
 
 /** Faces up to this angle apart belong to the same painted unwrap patch. */
-export const AUTO_UV_MIN_DOT = 0.5;
+const AUTO_UV_MIN_DOT = 0.5;
 
 export interface AutoUvOptions {
   /** Resolved material id for a face (including a group default). */
@@ -46,7 +46,8 @@ function connect(map: Map<number, number[]>, a: number, b: number): void {
  * Generate continuous UV transforms for painted texture patches. Flat patches
  * keep the default projection. Curved patches with open borders are flattened
  * with a boundary-pinned harmonic map; tubes are first cut between their border
- * loops. Returns the face ids that changed.
+ * loops. Closed rounded boxes use one perspective projection. Returns the face
+ * ids that changed.
  */
 export function assignAutoPaintedUvs(
   model: Model,
@@ -147,8 +148,6 @@ export function assignAutoPaintedUvs(
       ? transformsFromPatch(model, index, comp, patch)
       : null;
     if (!transforms) {
-      // Closed or complex patches use one world projection per dominant axis.
-      // Rounded bevel box corners project as one patch so they stay continuous.
       transforms = boxProjectionTransforms(model, index, comp);
     }
     for (const item of transforms) {
@@ -285,52 +284,125 @@ function projectedUvTransform(
   return transform;
 }
 
-/** Closed patch transforms with continuous rounded bevel box corners. */
+/** Closed patch transforms: one perspective view for a rounded box, else box projection. */
 function boxProjectionTransforms(
   model: Model,
   index: ModelIndex,
   comp: number[],
 ): FaceTransform[] {
-  const cornerGroups = new Map<string, number[]>();
+  const cornerCounts = new Map<string, number>();
   for (const id of comp) {
     const info = index.faces.get(id);
     if (!info) continue;
     const n = info.normal;
     if (Math.abs(n.x) > 1e-4 && Math.abs(n.y) > 1e-4 && Math.abs(n.z) > 1e-4) {
       const key = `${n.x > 0 ? '+' : '-'}${n.y > 0 ? '+' : '-'}${n.z > 0 ? '+' : '-'}`;
-      let list = cornerGroups.get(key);
-      if (!list) {
-        list = [];
-        cornerGroups.set(key, list);
-      }
-      list.push(id);
+      cornerCounts.set(key, (cornerCounts.get(key) ?? 0) + 1);
     }
   }
-  const useCorners =
-    cornerGroups.size === 8 && [...cornerGroups.values()].every((group) => group.length >= 3);
-  const transformFor = new Map<number, number[]>();
-  if (useCorners) {
-    for (const group of cornerGroups.values()) {
-      const sum = new Vector3();
-      for (const id of group) sum.add(index.faces.get(id)!.normal);
-      if (sum.lengthSq() < 1e-12) continue;
-      const basis = skpUvBasis(sum.normalize());
-      for (const id of group) {
-        const info = index.faces.get(id)!;
-        const transform = projectedUvTransform(model, info.face, info.normal, basis.xr, basis.yr);
-        if (transform) transformFor.set(id, transform);
-      }
-    }
+  const roundedBox =
+    cornerCounts.size === 8 && [...cornerCounts.values()].every((count) => count >= 3);
+  if (roundedBox) {
+    const perspective = roundedBoxPerspectiveTransforms(model, index, comp);
+    if (perspective) return perspective;
   }
   const transforms: FaceTransform[] = [];
   for (const id of comp) {
     const info = index.faces.get(id);
     if (!info) continue;
-    const cornerTransform = useCorners ? transformFor.get(id) : undefined;
-    const transform = cornerTransform ?? boxUvTransform(model, info.face, info.normal);
+    const transform = boxUvTransform(model, info.face, info.normal);
     if (transform) transforms.push({ id, transform });
   }
   return transforms;
+}
+
+/**
+ * One perspective projection for a closed rounded box. A single center keeps
+ * every shared edge continuous, so corner patches meet edge strips with no
+ * seam. All faces share it, so flat faces use the same oblique view.
+ */
+function roundedBoxPerspectiveTransforms(
+  model: Model,
+  index: ModelIndex,
+  comp: number[],
+): FaceTransform[] | null {
+  const min = new Vector3(Infinity, Infinity, Infinity);
+  const max = new Vector3(-Infinity, -Infinity, -Infinity);
+  for (const id of comp) {
+    const face = model.faces.get(id);
+    if (!face) return null;
+    for (const loop of face.loops) {
+      for (const vid of loop) {
+        const p = model.position(vid);
+        min.min(p);
+        max.max(p);
+      }
+    }
+  }
+  const center = min.clone().add(max).multiplyScalar(0.5);
+  const half = max.clone().sub(min).multiplyScalar(0.5);
+  if (half.x < 1e-6 || half.y < 1e-6 || half.z < 1e-6) return null;
+
+  const direction = new Vector3(1, -1, 1).normalize();
+  const planeBasis = skpUvBasis(direction);
+  const u = planeBasis.xr;
+  const v = planeBasis.yr;
+  const visibleCorner = new Vector3(center.x + half.x, center.y - half.y, center.z + half.z);
+  // Keep the eye outside the box so every face denominator stays nonzero.
+  const margin = 3 * Math.max(half.x, half.y, half.z);
+  const eye = visibleCorner.clone().addScaledVector(direction, margin);
+  const planeDistance = direction.dot(center);
+  const rayScale = planeDistance - direction.dot(eye);
+  const uEye = u.dot(eye);
+  const vEye = v.dot(eye);
+  const transforms: FaceTransform[] = [];
+  for (const id of comp) {
+    const face = model.faces.get(id);
+    const info = index.faces.get(id);
+    if (!face || !info) return null;
+    const outer = face.loops[0] ?? [];
+    if (outer.length < 3) return null;
+    const normal = info.normal.clone().normalize();
+    const plane = skpUvBasis(normal);
+    const xr = plane.xr;
+    const yr = plane.yr;
+    for (const vid of outer) {
+      if (Math.abs(direction.dot(model.position(vid).sub(eye))) < 1e-6) return null;
+    }
+    const d0 = normal.dot(model.position(outer[0]));
+    const w0 = normal.clone().multiplyScalar(d0).sub(eye);
+    const den0 = direction.dot(w0);
+    const ax = direction.dot(xr);
+    const ay = direction.dot(yr);
+    const ux = u.dot(xr);
+    const uy = u.dot(yr);
+    const vx = v.dot(xr);
+    const vy = v.dot(yr);
+    const toTexture = [
+      rayScale * ux + uEye * ax,
+      rayScale * uy + uEye * ay,
+      rayScale * u.dot(w0) + uEye * den0,
+      rayScale * vx + vEye * ax,
+      rayScale * vy + vEye * ay,
+      rayScale * v.dot(w0) + vEye * den0,
+      ax,
+      ay,
+      den0,
+    ];
+    if (toTexture.some((value) => !Number.isFinite(value))) return null;
+    const inverse = tryInvert3(toTexture);
+    if (!inverse || inverse.some((value) => !Number.isFinite(value))) return null;
+    // Face transforms map texture space to face-plane coordinates.
+    transforms.push({
+      id,
+      transform: [
+        inverse[0], inverse[3], inverse[6],
+        inverse[1], inverse[4], inverse[7],
+        inverse[2], inverse[5], inverse[8],
+      ],
+    });
+  }
+  return transforms.length === comp.length ? transforms : null;
 }
 
 interface PatchResult {

@@ -116,6 +116,42 @@ export function remapFaceUvTransform(
   return next.every((value) => Number.isFinite(value)) ? next : null;
 }
 
+/**
+ * Remap a face UV transform when a face splits into a piece on another plane.
+ * The pattern keeps the parent's projection along the parent normal, so points
+ * on a shared seam get the same texture coordinates on both pieces.
+ */
+export function remapFaceUvTransformToPlane(
+  uvTransform: readonly number[] | null | undefined,
+  parentNormal: Vector3,
+  pieceNormal: Vector3,
+  piecePoint: Vector3,
+): number[] | null {
+  const values = validUvTransform(uvTransform);
+  if (!values || parentNormal.lengthSq() < 1e-12 || pieceNormal.lengthSq() < 1e-12) return null;
+  const parent = skpUvBasis(parentNormal.clone().normalize());
+  const n1 = pieceNormal.clone().normalize();
+  const piece = skpUvBasis(n1);
+  const distance = piecePoint.dot(n1);
+  // Row-vector map from piece face-plane coordinates to parent face-plane coordinates.
+  const toParent = [
+    piece.xr.dot(parent.xr),
+    piece.xr.dot(parent.yr),
+    0,
+    piece.yr.dot(parent.xr),
+    piece.yr.dot(parent.yr),
+    0,
+    distance * n1.dot(parent.xr),
+    distance * n1.dot(parent.yr),
+    1,
+  ];
+  const inv = tryInvert3(toParent);
+  if (!inv) return null;
+  const next = multiply3(values, inv);
+  if (Math.abs(determinant3(next)) < 1e-12) return null;
+  return next.every((value) => Number.isFinite(value)) ? next : null;
+}
+
 export interface Vec2 {
   x: number;
   y: number;
@@ -163,12 +199,12 @@ function applyUvMapping(values: readonly number[], x: number, y: number): Vec2 {
   return { x: ux / q, y: uy / q };
 }
 
-/** Map a texture-space point in tile units to face-plane coordinates. */
+/** Map a texture-space point in model units to face-plane coordinates (one tile is tileWidth by tileHeight). */
 export function mapTexturePoint(transform: readonly number[], tx: number, ty: number): Vec2 {
   return applyUvMapping(transform, tx, ty);
 }
 
-/** Map a face-plane point to texture-space coordinates in tile units. */
+/** Map a face-plane point to texture-space coordinates in model units. */
 export function unmapPlanePoint(transform: readonly number[], px: number, py: number): Vec2 {
   return applyUvMapping(invert3(transform.slice(0, 9)), px, py);
 }
@@ -205,23 +241,20 @@ export function rotateUvTransform(
   return composeAround(transform, [c, s, 0, -s, c, 0, 0, 0, 1], pivotX, pivotY);
 }
 
-/**
- * Scale the texture pattern around a face-plane point along its current
- * texture axes (face-plane vectors per texture inch).
- */
-export function scaleUvTransformAlongAxes(
+/** Scale the texture pattern around a texture-space point. */
+export function scaleUvTransform(
   transform: readonly number[],
   scaleU: number,
   scaleV: number,
-  pivotX: number,
-  pivotY: number,
-  axisU: Vec2,
-  axisV: Vec2,
+  pivotTextureX: number,
+  pivotTextureY: number,
 ): number[] {
-  const axes = [axisU.x, axisU.y, 0, axisV.x, axisV.y, 0, 0, 0, 1];
-  const scale = [scaleU, 0, 0, 0, scaleV, 0, 0, 0, 1];
-  const linear = multiply3(multiply3(invert3(axes), scale), axes);
-  return composeAround(transform, linear, pivotX, pivotY);
+  const scale = affineAround(
+    [scaleU, 0, 0, 0, scaleV, 0],
+    pivotTextureX,
+    pivotTextureY,
+  );
+  return multiply3(scale, transform.slice(0, 9));
 }
 
 /** Center of a face's outer loop in SketchUp face-plane coordinates. */

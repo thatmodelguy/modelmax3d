@@ -1,12 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { Vector3 } from 'three';
+import { Matrix4, Vector3 } from 'three';
 import {
   faceUvCenter,
   initialUvTransform,
   mapTexturePoint,
   moveUvTransform,
+  remapFaceUvTransform,
   rotateUvTransform,
-  scaleUvTransformAlongAxes,
+  scaleUvTransform,
   skpUvBasis,
   triCornerUVs,
 } from '../src/core/meshGeometry';
@@ -72,27 +73,50 @@ describe('Texture UV transforms', () => {
     expect(mapTexturePoint(back, 48, 30).y).toBeCloseTo(30, 6);
   });
 
-  it('scales along the current texture axes, including a rotated texture', () => {
+  it('scales the texture around a texture-space point, including after rotation', () => {
     const identity = [1, 0, 0, 0, 1, 0, 0, 0, 1];
-    const scaled = scaleUvTransformAlongAxes(identity, 2, 3, 0, 0, { x: 1, y: 0 }, { x: 0, y: 1 });
+    const scaled = scaleUvTransform(identity, 2, 3, 0, 0);
     expect(mapTexturePoint(scaled, 24, 12)).toEqual({ x: 48, y: 36 });
 
     const turned = rotateUvTransform(identity, Math.PI / 2, 0, 0);
-    const stretched = scaleUvTransformAlongAxes(
-      turned,
-      2,
-      3,
-      0,
-      0,
-      { x: 0, y: 1 },
-      { x: -1, y: 0 },
-    );
+    const stretched = scaleUvTransform(turned, 2, 3, 0, 0);
     const u = mapTexturePoint(stretched, 12, 0);
     const v = mapTexturePoint(stretched, 0, 6);
     expect(u.x).toBeCloseTo(0, 6);
     expect(u.y).toBeCloseTo(24, 6);
     expect(v.x).toBeCloseTo(-18, 6);
     expect(v.y).toBeCloseTo(0, 6);
+  });
+
+  it('remaps a projective texture transform when the face moves rigidly', () => {
+    const { model, face } = tiltedQuad();
+    const projective = [1, 0, 0.002, 0, 1, 0, 0, 0, 1];
+    face.uvTransform = projective.slice();
+    const beforeIndex = new ModelIndex(model);
+    const before = triCornerUVs(beforeIndex, beforeIndex.tris[0], 24, 12);
+    const oldNormal = model.faceNormal(face).clone();
+    const move = new Matrix4().makeRotationZ(0.6);
+    move.setPosition(50, -20, 10);
+    for (const v of model.vertices.values()) {
+      const p = new Vector3(v.x, v.y, v.z).applyMatrix4(move);
+      v.x = p.x;
+      v.y = p.y;
+      v.z = p.z;
+    }
+    const remapped = remapFaceUvTransform(
+      projective,
+      oldNormal,
+      move,
+      model.faceNormal(face),
+    );
+    expect(remapped).not.toBeNull();
+    face.uvTransform = remapped!;
+    const afterIndex = new ModelIndex(model);
+    const after = triCornerUVs(afterIndex, afterIndex.tris[0], 24, 12);
+    expect(after).toHaveLength(before.length);
+    for (let i = 0; i < before.length; i++) {
+      expect(after[i]).toBeCloseTo(before[i], 5);
+    }
   });
 
   it('uses a transform override for previews without changing the face', () => {

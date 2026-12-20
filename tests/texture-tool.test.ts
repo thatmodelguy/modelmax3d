@@ -3,7 +3,7 @@ import { PerspectiveCamera, Ray, Vector3 } from 'three';
 import type { App } from '../src/app';
 import { projectToScreen, rayFromClient, type Viewport } from '../src/core/infer';
 import { ModelIndex } from '../src/core/indexing';
-import { mapTexturePoint } from '../src/core/meshGeometry';
+import { mapTexturePoint, unmapPlanePoint } from '../src/core/meshGeometry';
 import { Model } from '../src/core/model';
 import { TextureTool } from '../src/tools/texture';
 
@@ -225,6 +225,30 @@ describe('TextureTool', () => {
     expect(mapTexturePoint(transform, 36, 30).x).toBeCloseTo(42, 5);
     expect(mapTexturePoint(transform, 36, 30).y).toBeCloseTo(30, 5);
     expect(h.state.tips[h.state.tips.length - 1]).toBe('Width 125%');
+  });
+
+  it('keeps a corner handle under the pointer on a projective face', () => {
+    const h = makeToolApp();
+    const face = [...h.state.model.faces.values()][0];
+    const projective = [1, 0, 0.002, 0, 1, 0, 0, 0, 1];
+    face.uvTransform = projective.slice();
+    expect(h.tool.begin(h.app, h.faceId, 'select')).toBe(true);
+    const tex = unmapPlanePoint(projective, 24, 24);
+    const u0 = tex.x - 12;
+    const u1 = tex.x + 12;
+    const v0 = tex.y - 6;
+    const v1 = tex.y + 6;
+    // A projective map sends this texture diagonal to a plane line. The tile
+    // center is half scale around the opposite corner (u0, v0).
+    const target = mapTexturePoint(projective, (u0 + u1) / 2, (v0 + v1) / 2);
+    const transform = dragHandle(h, 2, new Vector3(target.x, target.y, 0));
+    const moved = mapTexturePoint(transform, u1, v1);
+    expect(moved.x).toBeCloseTo(target.x, 5);
+    expect(moved.y).toBeCloseTo(target.y, 5);
+    const pivot = mapTexturePoint(transform, u0, v0);
+    const startPivot = mapTexturePoint(projective, u0, v0);
+    expect(pivot.x).toBeCloseTo(startPivot.x, 5);
+    expect(pivot.y).toBeCloseTo(startPivot.y, 5);
   });
 
   it('moves the texture by dragging inside the tile', () => {

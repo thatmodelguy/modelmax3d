@@ -9,7 +9,7 @@ import {
   mapTexturePoint,
   moveUvTransform,
   rotateUvTransform,
-  scaleUvTransformAlongAxes,
+  scaleUvTransform,
   skpUvBasis,
   unmapPlanePoint,
   type Vec2,
@@ -43,13 +43,22 @@ type DragState =
   | {
       kind: 'scale';
       startTransform: number[];
-      pivotPlane: Vec2;
-      dU: number;
-      dV: number;
-      axisU: Vec2;
-      axisV: Vec2;
+      pivotTexture: Vec2;
+      deltaTexture: Vec2;
       pointerOffset: Vec2;
     };
+
+interface TileFrame {
+  p00: Vec2;
+  p10: Vec2;
+  p11: Vec2;
+  p01: Vec2;
+  leftMid: Vec2;
+  rightMid: Vec2;
+  bottomMid: Vec2;
+  topMid: Vec2;
+  center: Vec2;
+}
 
 const CORNER_COLOR = '#f59e0b';
 const EDGE_COLOR = '#38bdf8';
@@ -158,17 +167,24 @@ export class TextureTool implements Tool {
       .addScaledVector(this.basis.yr, p.y - oy);
   }
 
-  private tileCorners(transform: number[]): { p00: Vec2; p10: Vec2; p11: Vec2; p01: Vec2 } {
+  private tileFrame(transform: number[]): TileFrame {
     const { tileMinU: u0, tileMaxU: u1, tileMinV: v0, tileMaxV: v1 } = this;
+    const midU = (u0 + u1) / 2;
+    const midV = (v0 + v1) / 2;
     return {
       p00: mapTexturePoint(transform, u0, v0),
       p10: mapTexturePoint(transform, u1, v0),
       p11: mapTexturePoint(transform, u1, v1),
       p01: mapTexturePoint(transform, u0, v1),
+      leftMid: mapTexturePoint(transform, u0, midV),
+      rightMid: mapTexturePoint(transform, u1, midV),
+      bottomMid: mapTexturePoint(transform, midU, v0),
+      topMid: mapTexturePoint(transform, midU, v1),
+      center: mapTexturePoint(transform, midU, midV),
     };
   }
 
-  private buildHandles(transform: number[]): DragHandle[] {
+  private buildHandles(frame: TileFrame): DragHandle[] {
     const { tileMinU: u0, tileMaxU: u1, tileMinV: v0, tileMaxV: v1 } = this;
     const w = u1 - u0;
     const h = v1 - v0;
@@ -176,8 +192,7 @@ export class TextureTool implements Tool {
     const midV = (v0 + v1) / 2;
     const handle = (
       kind: HandleKind,
-      tu: number,
-      tv: number,
+      point2: Vec2,
       pivotU: number,
       pivotV: number,
       dU: number,
@@ -185,7 +200,7 @@ export class TextureTool implements Tool {
       color: string,
     ): DragHandle => ({
       kind,
-      point2: mapTexturePoint(transform, tu, tv),
+      point2,
       color,
       pivotU,
       pivotV,
@@ -193,20 +208,16 @@ export class TextureTool implements Tool {
       dV,
     });
     const handles: DragHandle[] = [
-      handle('corner', u0, v0, u1, v1, -w, -h, CORNER_COLOR),
-      handle('corner', u1, v0, u0, v1, w, -h, CORNER_COLOR),
-      handle('corner', u1, v1, u0, v0, w, h, CORNER_COLOR),
-      handle('corner', u0, v1, u1, v0, -w, h, CORNER_COLOR),
-      handle('edge', u1, midV, u0, midV, w, 0, EDGE_COLOR),
-      handle('edge', u0, midV, u1, midV, -w, 0, EDGE_COLOR),
-      handle('edge', midU, v1, midU, v0, 0, h, EDGE_COLOR),
-      handle('edge', midU, v0, midU, v1, 0, -h, EDGE_COLOR),
+      handle('corner', frame.p00, u1, v1, -w, -h, CORNER_COLOR),
+      handle('corner', frame.p10, u0, v1, w, -h, CORNER_COLOR),
+      handle('corner', frame.p11, u0, v0, w, h, CORNER_COLOR),
+      handle('corner', frame.p01, u1, v0, -w, h, CORNER_COLOR),
+      handle('edge', frame.rightMid, u0, midV, w, 0, EDGE_COLOR),
+      handle('edge', frame.leftMid, u1, midV, -w, 0, EDGE_COLOR),
+      handle('edge', frame.topMid, midU, v0, 0, h, EDGE_COLOR),
+      handle('edge', frame.bottomMid, midU, v1, 0, -h, EDGE_COLOR),
     ];
-    const center = mapTexturePoint(transform, midU, midV);
-    const topMid = mapTexturePoint(transform, midU, v1);
-    const bottomMid = mapTexturePoint(transform, midU, v0);
-    const leftMid = mapTexturePoint(transform, u0, midV);
-    const rightMid = mapTexturePoint(transform, u1, midV);
+    const { center, topMid, bottomMid, leftMid, rightMid } = frame;
     const heightPlane = Math.hypot(topMid.x - bottomMid.x, topMid.y - bottomMid.y);
     const widthPlane = Math.hypot(rightMid.x - leftMid.x, rightMid.y - leftMid.y);
     let dirX = topMid.x - center.x;
@@ -246,25 +257,20 @@ export class TextureTool implements Tool {
       this.tileHeight,
       this.materialId,
     );
-    const handles = this.buildHandles(transform);
-    const corners = this.tileCorners(transform);
+    const frame = this.tileFrame(transform);
+    const handles = this.buildHandles(frame);
     const line: number[] = [];
     const pushLine = (a: Vec2, b: Vec2) => {
       const pa = this.planeToLocal(a);
       const pb = this.planeToLocal(b);
       line.push(pa.x, pa.y, pa.z, pb.x, pb.y, pb.z);
     };
-    pushLine(corners.p00, corners.p10);
-    pushLine(corners.p10, corners.p11);
-    pushLine(corners.p11, corners.p01);
-    pushLine(corners.p01, corners.p00);
+    pushLine(frame.p00, frame.p10);
+    pushLine(frame.p10, frame.p11);
+    pushLine(frame.p11, frame.p01);
+    pushLine(frame.p01, frame.p00);
     const rotateHandle = handles[handles.length - 1];
-    const topMid = mapTexturePoint(
-      transform,
-      (this.tileMinU + this.tileMaxU) / 2,
-      this.tileMaxV,
-    );
-    pushLine(topMid, rotateHandle.point2);
+    pushLine(frame.topMid, rotateHandle.point2);
     app.view.setPreviewLines(line);
     app.view.setTextureHandles(
       handles.map((h) => ({ point: this.planeToLocal(h.point2), color: h.color })),
@@ -273,7 +279,7 @@ export class TextureTool implements Tool {
 
   private hitHandle(app: App): DragHandle | null {
     if (!this.current) return null;
-    const handles = this.buildHandles(this.current);
+    const handles = this.buildHandles(this.tileFrame(this.current));
     let best: DragHandle | null = null;
     let bestDistance = HANDLE_HIT_RADIUS;
     for (const handle of handles) {
@@ -331,24 +337,11 @@ export class TextureTool implements Tool {
       };
       this.label = '';
     } else {
-      const corners = this.tileCorners(startTransform);
-      const axisU = {
-        x: (corners.p10.x - corners.p00.x) / this.tileWidth,
-        y: (corners.p10.y - corners.p00.y) / this.tileWidth,
-      };
-      const axisV = {
-        x: (corners.p01.x - corners.p00.x) / this.tileHeight,
-        y: (corners.p01.y - corners.p00.y) / this.tileHeight,
-      };
-      const pivotPlane = mapTexturePoint(startTransform, handle.pivotU, handle.pivotV);
       this.drag = {
         kind: 'scale',
         startTransform,
-        pivotPlane,
-        dU: handle.dU,
-        dV: handle.dV,
-        axisU,
-        axisV,
+        pivotTexture: { x: handle.pivotU, y: handle.pivotV },
+        deltaTexture: { x: handle.dU, y: handle.dV },
         pointerOffset: { x: plane.x - handle.point2.x, y: plane.y - handle.point2.y },
       };
       this.label = '';
@@ -376,22 +369,19 @@ export class TextureTool implements Tool {
     } else {
       const qx = plane.x - drag.pointerOffset.x;
       const qy = plane.y - drag.pointerOffset.y;
-      const dx = qx - drag.pivotPlane.x;
-      const dy = qy - drag.pivotPlane.y;
-      const { axisU: u, axisV: v } = drag;
-      const det = u.x * v.y - v.x * u.y;
-      if (Math.abs(det) < 1e-12) return;
-      const a = (dx * v.y - dy * v.x) / det;
-      const b = (u.x * dy - u.y * dx) / det;
+      const target = unmapPlanePoint(drag.startTransform, qx, qy);
+      const dx = target.x - drag.pivotTexture.x;
+      const dy = target.y - drag.pivotTexture.y;
+      const { x: dU, y: dV } = drag.deltaTexture;
       let scaleU = 1;
       let scaleV = 1;
-      if (drag.dV === 0 && drag.dU !== 0) {
-        scaleU = a / drag.dU;
-      } else if (drag.dU === 0 && drag.dV !== 0) {
-        scaleV = b / drag.dV;
+      if (dV === 0 && dU !== 0) {
+        scaleU = dx / dU;
+      } else if (dU === 0 && dV !== 0) {
+        scaleV = dy / dV;
       } else {
-        const denom = drag.dU * drag.dU + drag.dV * drag.dV;
-        const uniform = denom > 1e-12 ? (a * drag.dU + b * drag.dV) / denom : 1;
+        const denom = dU * dU + dV * dV;
+        const uniform = denom > 1e-12 ? (dx * dU + dy * dV) / denom : 1;
         scaleU = uniform;
         scaleV = uniform;
       }
@@ -399,17 +389,15 @@ export class TextureTool implements Tool {
         Math.max(0.05, Math.min(50, Number.isFinite(value) ? value : 1));
       scaleU = clampScale(scaleU);
       scaleV = clampScale(scaleV);
-      this.current = scaleUvTransformAlongAxes(
+      this.current = scaleUvTransform(
         drag.startTransform,
         scaleU,
         scaleV,
-        drag.pivotPlane.x,
-        drag.pivotPlane.y,
-        u,
-        v,
+        drag.pivotTexture.x,
+        drag.pivotTexture.y,
       );
-      if (drag.dV === 0) this.label = `Width ${Math.round(scaleU * 100)}%`;
-      else if (drag.dU === 0) this.label = `Height ${Math.round(scaleV * 100)}%`;
+      if (dV === 0) this.label = `Width ${Math.round(scaleU * 100)}%`;
+      else if (dU === 0) this.label = `Height ${Math.round(scaleV * 100)}%`;
       else this.label = `Scale ${Math.round(scaleU * 100)}%`;
     }
     this.applyPreview(app);

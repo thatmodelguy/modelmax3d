@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { Vector3 } from 'three';
 import { bevelEdges } from '../src/core/bevel';
-import { Model, type Face } from '../src/core/model';
+import { Model } from '../src/core/model';
 import { ModelIndex } from '../src/core/indexing';
 import { skpUvBasis, unmapPlanePoint } from '../src/core/meshGeometry';
 import { addBox } from '../src/core/ops';
@@ -12,40 +12,6 @@ function autoOptions(): AutoUvOptions {
     materialOf: (face) => face.materialId,
     textureMaterialIds: new Set(['tex']),
   };
-}
-
-function boxProjectionAxes(normal: Vector3): { u: Vector3; v: Vector3 } {
-  const ax = Math.abs(normal.x);
-  const ay = Math.abs(normal.y);
-  const az = Math.abs(normal.z);
-  if (ax >= ay && ax >= az) {
-    return { u: new Vector3(0, normal.x >= 0 ? 1 : -1, 0), v: new Vector3(0, 0, 1) };
-  }
-  if (ay >= ax && ay >= az) {
-    return { u: new Vector3(0, 0, normal.y >= 0 ? 1 : -1), v: new Vector3(1, 0, 0) };
-  }
-  return { u: new Vector3(normal.z >= 0 ? 1 : -1, 0, 0), v: new Vector3(0, 1, 0) };
-}
-
-function expectPlaneProjection(
-  model: Model,
-  face: Face,
-  info: { normal: Vector3 },
-  u: Vector3,
-  v: Vector3,
-): void {
-  const basis = skpUvBasis(info.normal);
-  for (const id of face.loops[0]) {
-    const p = model.position(id);
-    const uv = unmapPlanePoint(face.uvTransform!, p.dot(basis.xr), p.dot(basis.yr));
-    expect(uv.x).toBeCloseTo(p.dot(u), 5);
-    expect(uv.y).toBeCloseTo(p.dot(v), 5);
-  }
-}
-
-function expectBoxProjection(model: Model, face: Face, info: { normal: Vector3 }): void {
-  const axes = boxProjectionAxes(info.normal);
-  expectPlaneProjection(model, face, info, axes.u, axes.v);
 }
 
 function texturePointAt(
@@ -107,15 +73,26 @@ describe('automatic painted UVs', () => {
       const det = m[0] * m[4] - m[3] * m[1];
       expect(det).toBeGreaterThan(0);
     }
-    // Across a normal vertical seam (not the cut seam), texture coordinates agree.
-    const sharedBottom = model.faces.get(1)!.loops[0][1];
-    const sharedTop = model.faces.get(1)!.loops[0][2];
-    for (const vertexId of [sharedBottom, sharedTop]) {
-      const a = texturePointAt(model, index, 1, vertexId);
-      const b = texturePointAt(model, index, 2, vertexId);
-      expect(a.x).toBeCloseTo(b.x, 4);
-      expect(a.y).toBeCloseTo(b.y, 4);
+    // Texture coordinates agree across every shared edge except the cut seam.
+    const segments = 8;
+    const column = (faceId: number) => (faceId - 1) % segments;
+    const row = (faceId: number) => Math.floor((faceId - 1) / segments);
+    let checked = 0;
+    for (const edge of index.edgeList) {
+      if (edge.faces.length !== 2) continue;
+      const [fa, fb] = edge.faces;
+      const cutSeam =
+        row(fa) === row(fb) && Math.abs(column(fa) - column(fb)) === segments - 1;
+      if (cutSeam) continue;
+      for (const vid of [edge.a, edge.b]) {
+        const a = texturePointAt(model, index, fa, vid);
+        const b = texturePointAt(model, index, fb, vid);
+        expect(a.x).toBeCloseTo(b.x, 5);
+        expect(a.y).toBeCloseTo(b.y, 5);
+        checked++;
+      }
     }
+    expect(checked).toBeGreaterThan(20);
   });
 
   it('keeps the default projection on planar patches', () => {
@@ -138,7 +115,7 @@ describe('automatic painted UVs', () => {
     }
   });
 
-  it('uses a continuous world projection as fallback for closed patches', () => {
+  it('falls back to a box-style world projection on closed patches', () => {
     const model = buildCylinderPatch(8, 4);
     // Close both ends of the tube by merging the first and last rings.
     const map = new Map<number, number>();
@@ -171,7 +148,7 @@ describe('automatic painted UVs', () => {
     }
   });
 
-  it('uses a consistent box projection fallback on a closed rounded bevel box', () => {
+  it('uses one continuous projection with seamless corners on a closed rounded bevel box', () => {
     const model = new Model();
     addBox(
       model,
@@ -195,22 +172,37 @@ describe('automatic painted UVs', () => {
     for (const face of model.faces.values()) {
       expect(face.uvAuto).toBe(true);
       expect(face.uvTransform).toHaveLength(9);
-      const m = face.uvTransform!;
-      expect(m.every(Number.isFinite)).toBe(true);
-      expect(m[0] * m[4] - m[3] * m[1]).toBeGreaterThan(0);
-      const info = index.faces.get(face.id)!;
-      const n = info.normal;
-      if (Math.abs(n.x) > 1e-4 && Math.abs(n.y) > 1e-4 && Math.abs(n.z) > 1e-4) {
-        // Rounded corner patch: one continuous projection along the corner diagonal.
-        const key = `${n.x > 0 ? '+' : '-'}${n.y > 0 ? '+' : '-'}${n.z > 0 ? '+' : '-'}`;
-        const sign = new Vector3(n.x > 0 ? 1 : -1, n.y > 0 ? 1 : -1, n.z > 0 ? 1 : -1);
-        const basis = skpUvBasis(sign.normalize());
-        expectPlaneProjection(model, face, info, basis.xr, basis.yr);
-        expect(key).toHaveLength(3);
-      } else {
-        expectBoxProjection(model, face, info);
+      expect(face.uvTransform!.every(Number.isFinite)).toBe(true);
+      const loop = face.loops[0];
+      const uv = loop.map((vid) => texturePointAt(model, index, face.id, vid));
+      expect(uv.every((point) => Number.isFinite(point.x) && Number.isFinite(point.y))).toBe(true);
+      let area2 = 0;
+      for (let i = 0; i < loop.length; i++) {
+        const a = uv[i];
+        const b = uv[(i + 1) % loop.length];
+        area2 += a.x * b.y - b.x * a.y;
+      }
+      expect(Math.abs(area2)).toBeGreaterThan(1e-6);
+    }
+    // Every shared edge uses the same texture point on both faces, including
+    // where rounded corner patches meet edge strips.
+    const isCornerFace = (id: number): boolean => {
+      const n = index.faces.get(id)!.normal;
+      return Math.abs(n.x) > 1e-4 && Math.abs(n.y) > 1e-4 && Math.abs(n.z) > 1e-4;
+    };
+    let cornerSeamEdges = 0;
+    for (const edge of index.edgeList) {
+      if (edge.faces.length !== 2) continue;
+      const [fa, fb] = edge.faces;
+      if (isCornerFace(fa) !== isCornerFace(fb)) cornerSeamEdges++;
+      for (const vid of [edge.a, edge.b]) {
+        const a = texturePointAt(model, index, fa, vid);
+        const b = texturePointAt(model, index, fb, vid);
+        expect(a.x).toBeCloseTo(b.x, 4);
+        expect(a.y).toBeCloseTo(b.y, 4);
       }
     }
+    expect(cornerSeamEdges).toBeGreaterThan(0);
   });
 
   it('stores the auto UV flag through model save and load', () => {
