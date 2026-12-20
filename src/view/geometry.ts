@@ -7,6 +7,7 @@ export { remapFaceUvTransform, triCornerUVs, triNormals } from '../core/meshGeom
 
 /** Edge colors in the renderer's linear working color space. */
 const EDGE_COLOR = new Color(0x1f2937);
+const DARK_LOOSE_EDGE_COLOR = new Color(0xe2e8f0);
 const SELECT_EDGE_COLOR = new Color(0x2563eb);
 
 /**
@@ -83,13 +84,14 @@ export function triUVs(
   faceIds: Set<number>,
   tileWidth: number,
   tileHeight: number,
+  transformOverride?: readonly number[],
 ): Float32Array {
   const arr: number[] = [];
   for (const t of index.tris) {
     if (!faceIds.has(t.faceId)) continue;
     const fi = index.faces.get(t.faceId);
     if (!fi) continue;
-    arr.push(...triCornerUVs(index, t, tileWidth, tileHeight));
+    arr.push(...triCornerUVs(index, t, tileWidth, tileHeight, transformOverride));
   }
   return new Float32Array(arr);
 }
@@ -97,6 +99,12 @@ export function triUVs(
 interface EdgeLineData {
   positions: Float32Array;
   colors: Float32Array;
+}
+
+export interface ThemeEdgeLineData {
+  positions: Float32Array;
+  lightColors: Float32Array;
+  darkColors: Float32Array;
 }
 
 interface EdgeLineOptions {
@@ -135,6 +143,21 @@ function edgeKeySet(edges: [number, number][]): Set<string> {
 /** Model edges with colors; edges between smooth faces fade out with smoothness. */
 export function edgeRenderData(index: ModelIndex): EdgeLineData {
   return buildEdgeLines(index, { color: EDGE_COLOR, fade: true });
+}
+
+/** Model edge positions and colors for both themes; only loose edges change in dark mode. */
+export function themeEdgeRenderData(index: ModelIndex): ThemeEdgeLineData {
+  const light = buildEdgeLines(index, { color: EDGE_COLOR, fade: true });
+  const darkColors = new Float32Array(light.colors);
+  for (let i = 0; i < index.edgeList.length; i++) {
+    if (index.edgeList[i].faces.length !== 0) continue;
+    for (const offset of [i * 8, i * 8 + 4]) {
+      darkColors[offset] = DARK_LOOSE_EDGE_COLOR.r;
+      darkColors[offset + 1] = DARK_LOOSE_EDGE_COLOR.g;
+      darkColors[offset + 2] = DARK_LOOSE_EDGE_COLOR.b;
+    }
+  }
+  return { positions: light.positions, lightColors: light.colors, darkColors };
 }
 
 /** Plain segment endpoints for all edges (face boundaries and loose edges). */

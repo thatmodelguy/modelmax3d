@@ -6,9 +6,9 @@ import { ModelIndex } from '../core/indexing';
 import { edgeKey } from '../core/model';
 import {
   edgePositions,
-  edgeRenderData,
   selectedEdgePositions,
   selectedEdgeRenderData,
+  themeEdgeRenderData,
   transformTrianglesForRender,
   triNormals,
   triPositions,
@@ -127,11 +127,18 @@ export class View {
   private readonly previewLines: THREE.LineSegments;
   private readonly previewMesh: THREE.Mesh;
   private readonly previewOutline: THREE.LineSegments;
+  private readonly texturePreviewMesh: THREE.Mesh;
+  private readonly texturePreviewMaterial: THREE.MeshBasicMaterial;
+  private readonly textureHandleDots: THREE.Points;
   private readonly pivotMarker: THREE.Group;
   private readonly scaleFigure: THREE.Group;
   private readonly gridFeet = new THREE.Group();
   private readonly gridInches = new THREE.Group();
   private readonly themeLines: Array<{ material: THREE.LineBasicMaterial; light: number; dark: number }> = [];
+  private theme: ViewTheme = 'light';
+  private solidEdgePositions: Float32Array | null = null;
+  private solidEdgeLightColors: Float32Array | null = null;
+  private solidEdgeDarkColors: Float32Array | null = null;
   private hoverFaceId: number | null = null;
   private hoverEdgeKey: string | null = null;
   private activeTransform = new THREE.Matrix4();
@@ -364,6 +371,43 @@ export class View {
     this.previewLines = lineSegments(new THREE.LineBasicMaterial({ color: 0x1d4ed8 }));
     this.scene.add(this.previewMesh, this.previewOutline, this.previewLines);
 
+    this.texturePreviewMaterial = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.58,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    this.texturePreviewMesh = meshWith(this.texturePreviewMaterial, 3);
+    this.texturePreviewMesh.visible = false;
+    this.textureHandleDots = new THREE.Points(
+      emptyGeometry(),
+      new THREE.PointsMaterial({
+        map: markerTexture,
+        size: 14,
+        sizeAttenuation: false,
+        vertexColors: true,
+        depthTest: false,
+        transparent: true,
+        alphaTest: 0.05,
+      }),
+    );
+    this.textureHandleDots.renderOrder = 11;
+    this.textureHandleDots.frustumCulled = false;
+    this.textureHandleDots.visible = false;
+    this.scene.add(this.texturePreviewMesh, this.textureHandleDots);
+
+    const basicMaterial = (obj: THREE.LineSegments) => obj.material as THREE.LineBasicMaterial;
+    this.themeLines.push(
+      { material: basicMaterial(this.dimmedLines), light: 0x64748b, dark: 0x94a3b8 },
+      { material: basicMaterial(this.ghostLines), light: 0x2563eb, dark: 0x93c5fd },
+      { material: basicMaterial(this.previewOutline), light: 0x1d4ed8, dark: 0x93c5fd },
+      { material: basicMaterial(this.previewLines), light: 0x1d4ed8, dark: 0x93c5fd },
+    );
+
     this.pivotMarker = new THREE.Group();
     const pivotMaterial = new THREE.MeshBasicMaterial({
       color: 0xf97316,
@@ -474,12 +518,20 @@ export class View {
     this.gridInches.visible = unit === 'inches';
   }
 
-  /** Switch the scene background and guide colors between light and dark. */
+  /** Switch the scene background and line colors between light and dark. */
   setTheme(theme: ViewTheme): void {
+    this.theme = theme;
     this.scene.background = new THREE.Color(theme === 'dark' ? 0x111827 : 0xeef1f5);
     for (const item of this.themeLines) {
       item.material.color.setHex(theme === 'dark' ? item.dark : item.light);
     }
+    this.applySolidEdgeLines();
+  }
+
+  /** Rebuild model edge lines with the colors for the current theme. */
+  private applySolidEdgeLines(): void {
+    const colors = this.theme === 'dark' ? this.solidEdgeDarkColors : this.solidEdgeLightColors;
+    this.setLinePositions(this.solidLines, this.solidEdgePositions, colors);
   }
 
   /** Point the camera at the target from one of the six axis directions. */
@@ -598,7 +650,8 @@ export class View {
     const solidPositions: Float32Array[] = [];
     const solidNormals: Float32Array[] = [];
     const edgePositionsList: Float32Array[] = [];
-    const edgeColorsList: Float32Array[] = [];
+    const edgeLightColorsList: Float32Array[] = [];
+    const edgeDarkColorsList: Float32Array[] = [];
     const dimPositions: Float32Array[] = [];
     const dimNormals: Float32Array[] = [];
     const dimEdges: Float32Array[] = [];
@@ -616,7 +669,7 @@ export class View {
           dimPositions.push(tri.positions);
           if (tri.normals) dimNormals.push(tri.normals);
         }
-        const edges = edgeRenderData(index);
+        const edges = themeEdgeRenderData(index);
         if (edges.positions.length > 0) {
           dimEdges.push(this.transformPositions(edges.positions, transform));
         }
@@ -675,17 +728,21 @@ export class View {
           this.texturedMeshes.push({ front, back, geometry });
         }
       }
-      const edges = edgeRenderData(index);
+      const edges = themeEdgeRenderData(index);
       if (edges.positions.length > 0) {
         edgePositionsList.push(this.transformPositions(edges.positions, transform));
-        edgeColorsList.push(edges.colors);
+        edgeLightColorsList.push(edges.lightColors);
+        edgeDarkColorsList.push(edges.darkColors);
       }
     }
 
     const solidPos = this.concatFloat(solidPositions);
     const solidNorm = this.concatFloat(solidNormals);
     this.setSolidGeometry(solidPos, solidNorm);
-    this.setLinePositions(this.solidLines, this.concatFloat(edgePositionsList), this.concatFloat(edgeColorsList));
+    this.solidEdgePositions = this.concatFloat(edgePositionsList);
+    this.solidEdgeLightColors = this.concatFloat(edgeLightColorsList);
+    this.solidEdgeDarkColors = this.concatFloat(edgeDarkColorsList);
+    this.applySolidEdgeLines();
     this.setTriPositions(this.dimmedMesh, this.concatFloat(dimPositions), this.concatFloat(dimNormals));
     this.setLinePositions(this.dimmedLines, this.concatFloat(dimEdges));
     this.hoverFaceId = null;
@@ -861,6 +918,96 @@ export class View {
     }
     const local = new Float32Array(positions);
     this.setLinePositions(this.previewLines, this.transformPositions(local, this.activeTransform));
+  }
+
+  /** Hide the ghosted texture overlay and release its texture binding. */
+  private hideTexturePreview(): void {
+    this.texturePreviewMesh.visible = false;
+    if (this.texturePreviewMaterial.map !== null) {
+      this.texturePreviewMaterial.map = null;
+      this.texturePreviewMaterial.needsUpdate = true;
+    }
+  }
+
+  /** Ghosted texture on one face with an explicit UV transform (active-local space). */
+  setTexturePreview(
+    index: ModelIndex,
+    faceId: number | null,
+    transform: readonly number[] | null,
+    tileWidth: number,
+    tileHeight: number,
+    materialId: string | null,
+  ): void {
+    const entry = materialId ? this.palette.entries.get(materialId) : undefined;
+    if (faceId === null || !transform || !entry || entry.kind !== 'texture') {
+      this.hideTexturePreview();
+      return;
+    }
+    const faceIds = new Set([faceId]);
+    const positions = transformTrianglesForRender(
+      triPositions(index, faceIds),
+      null,
+      this.activeTransform,
+    ).positions;
+    if (positions.length === 0) {
+      this.hideTexturePreview();
+      return;
+    }
+    const uvs = triUVs(index, faceIds, tileWidth, tileHeight, transform);
+    const old = this.texturePreviewMesh.geometry;
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    this.texturePreviewMesh.geometry = geometry;
+    this.texturePreviewMesh.visible = true;
+    if (old !== geometry) old.dispose();
+    const map = entry.textures.baseColor;
+    if (this.texturePreviewMaterial.map !== map) {
+      this.texturePreviewMaterial.map = map;
+      this.texturePreviewMaterial.needsUpdate = true;
+    }
+    this.texturePreviewMaterial.color.set(entry.tint ?? '#ffffff');
+    const opacity = Math.max(0.25, 0.62 * (entry.opacity ?? 1));
+    this.texturePreviewMaterial.opacity = Math.min(1, opacity);
+  }
+
+  /** Draggable texture handles in active-local space, with a color for each point. */
+  setTextureHandles(handles: Array<{ point: THREE.Vector3; color: string }> | null): void {
+    const old = this.textureHandleDots.geometry;
+    const geometry = new THREE.BufferGeometry();
+    if (!handles || handles.length === 0) {
+      geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3));
+      this.textureHandleDots.geometry = geometry;
+      this.textureHandleDots.visible = false;
+      if (old !== geometry) old.dispose();
+      return;
+    }
+    const positions = new Float32Array(handles.length * 3);
+    const colors = new Float32Array(handles.length * 3);
+    const p = new THREE.Vector3();
+    const color = new THREE.Color();
+    for (let i = 0; i < handles.length; i++) {
+      p.copy(handles[i].point).applyMatrix4(this.activeTransform);
+      positions[i * 3] = p.x;
+      positions[i * 3 + 1] = p.y;
+      positions[i * 3 + 2] = p.z;
+      color.set(handles[i].color);
+      colors[i * 3] = color.r;
+      colors[i * 3 + 1] = color.g;
+      colors[i * 3 + 2] = color.b;
+    }
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    this.textureHandleDots.geometry = geometry;
+    this.textureHandleDots.visible = true;
+    if (old !== geometry) old.dispose();
+  }
+
+  /** Remove the ghosted texture overlay, tile outline and handles. */
+  clearTexturePreview(): void {
+    this.hideTexturePreview();
+    this.setTextureHandles(null);
+    this.setPreviewLines(null);
   }
 
   /** Translucent flat polygon with an outline (used for the Box base rectangle). */

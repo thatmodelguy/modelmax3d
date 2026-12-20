@@ -9,6 +9,7 @@ import { pickEdge } from '../src/core/selection';
 import {
   edgeRenderData,
   selectedEdgePositions,
+  themeEdgeRenderData,
   selectedEdgeRenderData,
   transformTrianglesForRender,
   triNormals,
@@ -212,6 +213,34 @@ describe('face shading', () => {
     for (const f of m.faces.values()) if (f.smooth) f.smoothness = 0;
     const flatLook = new ModelIndex(m);
     expect(alphaOf(flatLook, softEdge!.key)).toBeCloseTo(1, 5);
+  });
+
+  it('uses bright loose edges in dark mode and keeps face edges dark', () => {
+    const m = makeBox();
+    const a = m.addVertex(V(100, 0, 0));
+    const b = m.addVertex(V(124, 0, 0));
+    addLooseEdge(m, a, b);
+    m.prune();
+    const index = new ModelIndex(m);
+    const looseAt = index.edgeList.findIndex((e) => e.faces.length === 0);
+    const faceAt = index.edgeList.findIndex((e) => e.faces.length === 2);
+    expect(looseAt).toBeGreaterThanOrEqual(0);
+    expect(faceAt).toBeGreaterThanOrEqual(0);
+
+    const face = new Color(0x1f2937);
+    const looseDark = new Color(0xe2e8f0);
+    const faceRgb = [face.r, face.g, face.b];
+    const looseRgb = [looseDark.r, looseDark.g, looseDark.b];
+    const lightData = edgeRenderData(index);
+    const darkData = themeEdgeRenderData(index);
+    for (let i = 0; i < 3; i++) {
+      expect(lightData.colors[looseAt * 8 + i]).toBeCloseTo(faceRgb[i], 6);
+      expect(darkData.lightColors[looseAt * 8 + i]).toBeCloseTo(faceRgb[i], 6);
+      expect(darkData.darkColors[looseAt * 8 + i]).toBeCloseTo(looseRgb[i], 6);
+      expect(darkData.darkColors[faceAt * 8 + i]).toBeCloseTo(faceRgb[i], 6);
+    }
+    expect(darkData.darkColors[looseAt * 8 + 3]).toBeCloseTo(1, 6);
+    expect(darkData.darkColors[faceAt * 8 + 3]).toBeCloseTo(1, 6);
   });
 
   it('keeps visible lines that soft-edge hiding must not hide', () => {
