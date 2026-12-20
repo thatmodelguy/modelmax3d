@@ -22,11 +22,9 @@ import type {
   SkpImportWorkerRequest,
 } from './core/skpImportTypes';
 import {
-  gridStep,
   inferSnap,
   projectToScreen,
   rayFromClient,
-  type GridUnit,
   type SnapKind,
   type SnapResult,
   type Viewport,
@@ -75,7 +73,35 @@ import {
   unhideAllScene,
   visibleMeshForNode,
 } from './core/visibility';
-import { formatInches } from './core/units';
+import {
+  clampGridSpacing,
+  defaultGridUnit,
+  formatDisplayLength,
+  formatInches,
+  formatLength,
+  fromDisplayLength,
+  gridUnitsForSystem,
+  isUnitSystem,
+  lengthUnitFactor,
+  lengthUnitLabel,
+  lengthUnitSuffix,
+  MAX_GRID_SPACING,
+  MIN_GRID_SPACING,
+  type LengthUnit,
+  type UnitSystem,
+} from './core/units';
+import {
+  DEFAULT_IMAGE_WIDTH,
+  IMAGE_PLANE_CATEGORY,
+  IMAGE_PLANE_PREFIX,
+  buildImagePlaneModel,
+  clampImageWidth,
+  imagePlaneCorners,
+  imagePlaneNormal,
+  imagePlaneSize,
+  isImagePlaneOrientation,
+  type ImagePlaneOrientation,
+} from './core/imagePlane';
 import {
   WINDOW_MATERIALS,
   WINDOW_NUMERIC_KEYS,
@@ -95,6 +121,7 @@ import { EraserTool } from './tools/eraser';
 import { FlipTool } from './tools/flip';
 import { FollowTool } from './tools/follow';
 import { HideTool } from './tools/hide';
+import { ImageTool } from './tools/image';
 import { LineTool } from './tools/line';
 import { MoveTool } from './tools/move';
 import { OffsetTool } from './tools/offset';
@@ -162,15 +189,33 @@ import {
 import {
   applyTileUnitInput,
   clampTileSize,
+  defaultTileUnitForSystem,
   formatTileSize,
   fromDisplayTileSize,
+  tileUnitLabel,
   tileUnitSuffix,
+  tileUnitsForSystem,
   type TileUnit,
 } from './app/textureUnits';
 
 const THEME_KEY = 'modelmax3d.theme';
 const GRID_SNAP_KEY = 'modelmax3d.gridSnap';
 const GRID_UNIT_KEY = 'modelmax3d.gridUnit';
+const UNIT_SYSTEM_KEY = 'modelmax3d.unitSystem';
+const GRID_SPACING_KEY = 'modelmax3d.gridSpacing';
+const DEFAULT_TILE_WIDTH_KEY = 'modelmax3d.defaultTileWidth';
+const DEFAULT_TILE_HEIGHT_KEY = 'modelmax3d.defaultTileHeight';
+const WINDOW_LENGTH_KEYS = new Set<WindowNumericKey>([
+  'frame_width',
+  'frame_depth',
+  'frame_offset',
+  'sash_width',
+  'sash_depth',
+  'muntin_width',
+  'muntin_depth',
+  'glass_thickness',
+  'glass_inset_z',
+]);
 const LINE_CHAIN_KEY = 'modelmax3d.lineChain';
 const BEVEL_ANGLE_KEY = 'modelmax3d.bevelAngle';
 const BEVEL_ROUND_KEY = 'modelmax3d.bevelRound';
@@ -282,6 +327,58 @@ function loadScaleAxes(): ScaleAxes {
   }
 }
 
+function loadUnitSystem(): UnitSystem {
+  const raw = readStored(UNIT_SYSTEM_KEY);
+  return isUnitSystem(raw) ? raw : 'imperial';
+}
+
+function loadGridSpacing(): number {
+  const raw = readStored(GRID_SPACING_KEY);
+  if (raw !== null) {
+    const value = Number(raw);
+    if (Number.isFinite(value) && value > 0) return clampGridSpacing(value);
+  }
+  // Older versions stored only a feet/inches grid choice.
+  return readStored(GRID_UNIT_KEY) === 'inches' ? 1 : 12;
+}
+
+function loadDefaultTileSize(key: string): number {
+  return clampTileSize(loadNumber(key, 24, 0.1, 10000), 24);
+}
+
+function formatGridSpacingShort(inches: number, system: UnitSystem): string {
+  if (system === 'metric') {
+    const cm = inches * 2.54;
+    if (cm >= 100) return `${formatDisplayLength(inches, 'm', 4)} m`;
+    return `${formatDisplayLength(inches, 'cm', 2)} cm`;
+  }
+  return formatLength(inches, 2, 'imperial');
+}
+
+function populateUnitSelect(
+  select: HTMLSelectElement,
+  units: readonly LengthUnit[],
+  labelFor: (unit: LengthUnit) => string,
+  value: LengthUnit,
+): void {
+  const previous = select.value;
+  select.replaceChildren();
+  for (const unit of units) {
+    const option = document.createElement('option');
+    option.value = unit;
+    option.textContent = labelFor(unit);
+    select.appendChild(option);
+  }
+  select.value = units.includes(value) ? value : units.includes(previous as LengthUnit) ? previous : units[0];
+}
+
+function applyGridUnitInput(input: HTMLInputElement, unit: LengthUnit): void {
+  const factor = lengthUnitFactor(unit);
+  input.min = String(Number((MIN_GRID_SPACING / factor).toFixed(4)));
+  input.max = String(Number((MAX_GRID_SPACING / factor).toFixed(4)));
+  input.step = 'any';
+}
+
 function loadCustomCategories(): string[] {
   const raw = readStored(TEXTURE_CATEGORIES_KEY);
   if (!raw) return [];
@@ -346,6 +443,39 @@ interface GroupClipboard {
 
 type ClipboardData = MeshClipboard | GroupClipboard;
 
+interface PendingImage {
+  name: string;
+  file: File | Blob;
+  url: string;
+  naturalWidth: number;
+  naturalHeight: number;
+}
+
+interface ImagePlaneOptions {
+  orientation: ImagePlaneOrientation;
+  width: number;
+  opacity: number;
+  cutout: boolean;
+}
+
+function readImageDimensions(url: string): Promise<{ width: number; height: number }> {
+  return new Promise((resolve, reject) => {
+    if (typeof Image === 'undefined') {
+      reject(new Error('Image loading is not available.'));
+      return;
+    }
+    const image = new Image();
+    image.onload = () => {
+      const width = image.naturalWidth || image.width;
+      const height = image.naturalHeight || image.height;
+      if (width > 0 && height > 0) resolve({ width, height });
+      else reject(new Error('The image has no size.'));
+    };
+    image.onerror = () => reject(new Error('The image could not be loaded.'));
+    image.src = url;
+  });
+}
+
 export class App {
   scene = new Scene();
   index: ModelIndex;
@@ -375,7 +505,10 @@ export class App {
   private inferenceTimer: number | null = null;
   mouse = { x: 0, y: 0 };
   gridSnap = loadBoolean(GRID_SNAP_KEY, false);
-  gridUnit: GridUnit = readStored(GRID_UNIT_KEY) === 'inches' ? 'inches' : 'feet';
+  unitSystem: UnitSystem = loadUnitSystem();
+  gridSpacing: number = loadGridSpacing();
+  defaultTileWidth: number = loadDefaultTileSize(DEFAULT_TILE_WIDTH_KEY);
+  defaultTileHeight: number = loadDefaultTileSize(DEFAULT_TILE_HEIGHT_KEY);
   theme: ViewTheme = loadTheme();
   lineChain = loadLineChain();
   bevelAngle = loadBevelAngle();
@@ -390,6 +523,7 @@ export class App {
   readonly scaleFigurePosition = new Vector3();
   private scaleFigureStart: Vector3 | null = null;
   private scaleFigureReturnTool: string | null = null;
+  private pendingImage: PendingImage | null = null;
 
   private readonly snapDot: HTMLElement;
   private readonly snapLabel: HTMLElement;
@@ -403,8 +537,20 @@ export class App {
   private readonly undoBtn: HTMLButtonElement;
   private readonly redoBtn: HTMLButtonElement;
   private readonly gridSnapBtn: HTMLButtonElement;
-  private readonly gridUnitInput: HTMLSelectElement;
+  private readonly gridSpacingBtn: HTMLButtonElement;
   private readonly themeBtn: HTMLButtonElement;
+  private readonly settingsBtn: HTMLButtonElement;
+  private readonly settingsDialog: HTMLElement;
+  private readonly settingsUnitsInput: HTMLSelectElement;
+  private readonly settingsGridValueInput: HTMLInputElement;
+  private readonly settingsGridUnitInput: HTMLSelectElement;
+  private readonly settingsTileWidthInput: HTMLInputElement;
+  private readonly settingsTileHeightInput: HTMLInputElement;
+  private readonly settingsTileUnitInput: HTMLSelectElement;
+  private readonly settingsErrorEl: HTMLElement;
+  private settingsGridUnit: LengthUnit = 'ft';
+  private settingsTileUnit: TileUnit = 'in';
+  private readonly windowUnitLabels: HTMLElement[];
   private readonly scaleFigureBtn: HTMLButtonElement;
   private readonly placeFigureBtn: HTMLButtonElement;
   private readonly toolbarEl: HTMLElement | null;
@@ -478,6 +624,17 @@ export class App {
   private replaceTargetIds: number[] = [];
   private readonly paintOptionsEl: HTMLElement;
   private readonly paintTextureLabel: HTMLElement;
+  private readonly importImageBtn: HTMLButtonElement;
+  private readonly imageFileInput: HTMLInputElement;
+  private readonly imageOptionsEl: HTMLElement;
+  private readonly imageOrientationInput: HTMLSelectElement;
+  private readonly imageWidthField: HTMLElement;
+  private readonly imageWidthInput: HTMLInputElement;
+  private readonly imageWidthUnitEl: HTMLElement;
+  private imagePlaneWidth = DEFAULT_IMAGE_WIDTH;
+  private readonly imageOpacityInput: HTMLInputElement;
+  private readonly imageOpacityValueEl: HTMLElement;
+  private readonly imageCutoutInput: HTMLInputElement;
   private readonly newProjectBtn: HTMLButtonElement;
   private readonly openProjectBtn: HTMLButtonElement;
   private readonly openRecentBtn: HTMLButtonElement;
@@ -576,8 +733,20 @@ export class App {
     this.undoBtn = document.getElementById('undoBtn') as HTMLButtonElement;
     this.redoBtn = document.getElementById('redoBtn') as HTMLButtonElement;
     this.gridSnapBtn = document.getElementById('gridSnapBtn') as HTMLButtonElement;
-    this.gridUnitInput = document.getElementById('gridUnit') as HTMLSelectElement;
+    this.gridSpacingBtn = document.getElementById('gridSpacingBtn') as HTMLButtonElement;
     this.themeBtn = document.getElementById('themeBtn') as HTMLButtonElement;
+    this.settingsBtn = document.getElementById('settingsBtn') as HTMLButtonElement;
+    this.settingsDialog = document.getElementById('settingsDialog')!;
+    this.settingsUnitsInput = document.getElementById('settingsUnits') as HTMLSelectElement;
+    this.settingsGridValueInput = document.getElementById('settingsGridValue') as HTMLInputElement;
+    this.settingsGridUnitInput = document.getElementById('settingsGridUnit') as HTMLSelectElement;
+    this.settingsTileWidthInput = document.getElementById('settingsTileWidth') as HTMLInputElement;
+    this.settingsTileHeightInput = document.getElementById('settingsTileHeight') as HTMLInputElement;
+    this.settingsTileUnitInput = document.getElementById('settingsTileUnit') as HTMLSelectElement;
+    this.settingsErrorEl = document.getElementById('settingsError')!;
+    this.windowUnitLabels = [
+      ...document.querySelectorAll<HTMLElement>('#windowPanel .window-unit'),
+    ];
     this.scaleFigureBtn = document.getElementById('scaleFigureBtn') as HTMLButtonElement;
     this.placeFigureBtn = document.getElementById('placeFigureBtn') as HTMLButtonElement;
     this.toolbarEl = document.getElementById('toolbar');
@@ -718,6 +887,17 @@ export class App {
     this.replaceErrorEl = document.getElementById('replaceError')!;
     this.paintOptionsEl = document.getElementById('paintOptions')!;
     this.paintTextureLabel = document.getElementById('paintTextureLabel')!;
+    this.importImageBtn = document.getElementById('importImageBtn') as HTMLButtonElement;
+    this.imageFileInput = document.getElementById('imageFileInput') as HTMLInputElement;
+    this.imageOptionsEl = document.getElementById('imageOptions')!;
+    this.imageOrientationInput = document.getElementById('imageOrientation') as HTMLSelectElement;
+    this.imageWidthField = document.getElementById('imageWidthField')!;
+    this.imageWidthInput = document.getElementById('imageWidth') as HTMLInputElement;
+    this.imageWidthUnitEl = document.getElementById('imageWidthUnit')!;
+    this.imagePlaneWidth = DEFAULT_IMAGE_WIDTH;
+    this.imageOpacityInput = document.getElementById('imageOpacity') as HTMLInputElement;
+    this.imageOpacityValueEl = document.getElementById('imageOpacityValue')!;
+    this.imageCutoutInput = document.getElementById('imageCutout') as HTMLInputElement;
     this.newProjectBtn = document.getElementById('newProjectBtn') as HTMLButtonElement;
     this.openProjectBtn = document.getElementById('openProjectBtn') as HTMLButtonElement;
     this.openRecentBtn = document.getElementById('openRecentBtn') as HTMLButtonElement;
@@ -791,6 +971,7 @@ export class App {
       rotate: new RotateTool(),
       scale: new ScaleTool(),
       paint: new PaintTool(),
+      image: new ImageTool(),
       texture: new TextureTool(),
       paste: new PasteTool(),
       scaleFigure: new ScaleFigureTool(),
@@ -885,6 +1066,7 @@ export class App {
       this.cancelInferenceTimer();
       this.hideSnap();
       this.hideTip();
+      this.view.setPreviewPolygon(null);
     });
     canvas.addEventListener('dblclick', (e) => this.onDoubleClick(e));
     canvas.addEventListener('contextmenu', (e) => this.onContextMenu(e));
@@ -906,7 +1088,8 @@ export class App {
     // Toolbar.
     for (const btn of this.toolButtons) {
       btn.addEventListener('click', () => {
-        this.setTool(btn.dataset.tool!);
+        if (btn.dataset.tool === 'image') this.selectImageTool();
+        else this.setTool(btn.dataset.tool!);
         btn.blur();
       });
     }
@@ -1026,6 +1209,25 @@ export class App {
       this.skpFileInput.value = '';
       if (file) void this.importSkpFile(file);
     });
+    this.importImageBtn.addEventListener('click', () => {
+      this.openImagePicker();
+      this.importImageBtn.blur();
+    });
+    this.imageFileInput.addEventListener('change', () => {
+      const file = this.imageFileInput.files?.[0];
+      this.imageFileInput.value = '';
+      if (file) void this.startImageImport(file);
+    });
+    this.imageOrientationInput.addEventListener('change', () => this.updateImagePreview());
+    this.imageWidthInput.addEventListener('input', () => {
+      const value = this.imageWidthInput.valueAsNumber;
+      if (Number.isFinite(value)) {
+        const unit: LengthUnit = this.unitSystem === 'metric' ? 'cm' : 'in';
+        this.imagePlaneWidth = clampImageWidth(fromDisplayLength(value, unit), this.imagePlaneWidth);
+      }
+      this.updateImagePreview();
+    });
+    this.imageOpacityInput.addEventListener('input', () => this.updateImageOpacityLabel());
     document.getElementById('textureEditClose')!.addEventListener('click', () => this.closeTextureEdit());
     document.getElementById('textureEditCancel')!.addEventListener('click', () => this.closeTextureEdit());
     document.getElementById('textureEditSave')!.addEventListener('click', () => this.saveTextureEdit());
@@ -1039,7 +1241,8 @@ export class App {
       if (this.editLockInput.checked) this.editHeightInput.value = this.editWidthInput.value;
     });
     this.editUnitInput.addEventListener('change', () => {
-      this.changeEditTileUnit(this.editUnitInput.value === 'ft' ? 'ft' : 'in');
+      const unit = tileUnitsForSystem(this.unitSystem).find((item) => item === this.editUnitInput.value);
+      if (unit) this.changeEditTileUnit(unit);
     });
     this.undoBtn.addEventListener('click', () => {
       this.undo();
@@ -1053,10 +1256,20 @@ export class App {
       this.setGridSnap(!this.gridSnap);
       this.gridSnapBtn.blur();
     });
-    this.gridUnitInput.addEventListener('change', () => {
-      this.setGridUnit(this.gridUnitInput.value === 'inches' ? 'inches' : 'feet');
-      this.gridUnitInput.blur();
+    this.gridSpacingBtn.addEventListener('click', () => {
+      this.openSettingsDialog();
+      this.gridSpacingBtn.blur();
     });
+    this.settingsBtn.addEventListener('click', () => {
+      this.openSettingsDialog();
+      this.settingsBtn.blur();
+    });
+    document.getElementById('settingsClose')!.addEventListener('click', () => this.closeSettingsDialog());
+    document.getElementById('settingsCancel')!.addEventListener('click', () => this.closeSettingsDialog());
+    document.getElementById('settingsApply')!.addEventListener('click', () => this.applySettingsDialog());
+    this.settingsUnitsInput.addEventListener('change', () => this.onSettingsSystemChange());
+    this.settingsGridUnitInput.addEventListener('change', () => this.onSettingsGridUnitChange());
+    this.settingsTileUnitInput.addEventListener('change', () => this.onSettingsTileUnitChange());
     const syncZoomSpeed = () => {
       const percent = this.zoomSpeedInput.valueAsNumber;
       if (!Number.isFinite(percent)) return;
@@ -1251,8 +1464,9 @@ export class App {
     this.rebuild();
     this.setTool('select');
     this.setGridSnap(this.gridSnap);
-    this.setGridUnit(this.gridUnit);
+    this.setGridSpacing(this.gridSpacing);
     this.setTheme(this.theme);
+    this.refreshUnitDependentUI();
     this.setScaleFigureVisible(false);
     this.addBuiltinColors();
     this.markProjectClean();
@@ -1295,17 +1509,223 @@ export class App {
     writeStored(GRID_SNAP_KEY, String(on));
   }
 
-  /** Grid spacing in inches for the current grid unit. */
+  /** Grid spacing in model inches. */
   get gridStep(): number {
-    return gridStep(this.gridUnit);
+    return this.gridSpacing;
   }
 
-  /** Switch the grid and grid snapping between feet and inches. */
-  setGridUnit(unit: GridUnit): void {
-    this.gridUnit = unit;
-    this.gridUnitInput.value = unit;
-    this.view.setGridUnit(unit);
-    writeStored(GRID_UNIT_KEY, unit);
+  /** Set the distance between grid lines and Snap Grid steps. */
+  setGridSpacing(inches: number): void {
+    const value = clampGridSpacing(inches);
+    this.gridSpacing = value;
+    this.view.setGridSpacing?.(value);
+    this.updateGridSpacingLabel();
+    writeStored(GRID_SPACING_KEY, String(value));
+  }
+
+  /** Switch display and input units without changing the model geometry. */
+  setUnitSystem(system: UnitSystem): void {
+    this.unitSystem = system;
+    writeStored(UNIT_SYSTEM_KEY, system);
+    this.refreshUnitDependentUI();
+  }
+
+  /** Set the starting tile width and height in inches for new textures. */
+  setDefaultTileSize(width: number, height: number): void {
+    this.defaultTileWidth = clampTileSize(width, this.defaultTileWidth);
+    this.defaultTileHeight = clampTileSize(height, this.defaultTileHeight);
+    writeStored(DEFAULT_TILE_WIDTH_KEY, String(this.defaultTileWidth));
+    writeStored(DEFAULT_TILE_HEIGHT_KEY, String(this.defaultTileHeight));
+  }
+
+  private updateGridSpacingLabel(): void {
+    if (!this.gridSpacingBtn) return;
+    this.gridSpacingBtn.textContent = formatGridSpacingShort(this.gridSpacing, this.unitSystem);
+    this.gridSpacingBtn.title = `Grid spacing: ${formatGridSpacingShort(this.gridSpacing, this.unitSystem)}. Click to change in Settings.`;
+  }
+
+  private refreshUnitDependentUI(): void {
+    this.updateGridSpacingLabel();
+    this.updateImageWidthUI();
+    this.updateWindowUnits();
+    this.updateMeasurePlaceholder();
+    this.updateTexturePaletteUI();
+  }
+
+  private updateMeasurePlaceholder(): void {
+    const tool = this.activeTool;
+    if (!tool?.measurementLabel || !this.measureInput) return;
+    this.measureInput.placeholder =
+      this.unitSystem === 'metric' && tool.metricPlaceholder
+        ? tool.metricPlaceholder
+        : tool.placeholder ?? '';
+  }
+
+  private updateImageWidthUI(): void {
+    if (!this.imageWidthInput) return;
+    const unit: LengthUnit = this.unitSystem === 'metric' ? 'cm' : 'in';
+    if (this.imageWidthUnitEl) this.imageWidthUnitEl.textContent = lengthUnitSuffix(unit);
+    this.imageWidthInput.value = formatDisplayLength(this.imagePlaneWidth, unit, 4);
+    this.imageWidthInput.min = formatDisplayLength(1, unit, 4);
+    this.imageWidthInput.max = String(Math.round(fromDisplayLength(10000, unit)));
+    this.imageWidthInput.step = 'any';
+    const unitName = unit === 'cm' ? 'centimeters' : 'inches';
+    if (this.imageWidthField) {
+      this.imageWidthField.title = `Image plane width in ${unitName}; height follows the image aspect ratio`;
+    }
+    this.imageWidthInput.setAttribute('aria-label', `Image plane width in ${unitName}`);
+  }
+
+  private updateWindowUnits(): void {
+    const unit: LengthUnit = this.unitSystem === 'metric' ? 'cm' : 'in';
+    for (const label of this.windowUnitLabels) label.textContent = lengthUnitSuffix(unit);
+    if (this.activeTool?.id === 'window') {
+      const tool = this.tools.window as WindowTool;
+      if (tool?.currentParams) this.syncWindowPanelValues(tool.currentParams);
+    }
+  }
+
+  private windowLengthUnit(): LengthUnit {
+    return this.unitSystem === 'metric' ? 'cm' : 'in';
+  }
+
+  private openSettingsDialog(): void {
+    if (!this.settingsDialog) return;
+    this.settingsErrorEl.textContent = '';
+    const system = this.unitSystem;
+    this.settingsUnitsInput.value = system;
+    this.settingsGridUnit = defaultGridUnit(this.gridSpacing, system);
+    this.settingsTileUnit = defaultTileUnitForSystem(system);
+    populateUnitSelect(
+      this.settingsGridUnitInput,
+      gridUnitsForSystem(system),
+      lengthUnitLabel,
+      this.settingsGridUnit,
+    );
+    this.settingsGridUnit = this.settingsGridUnitInput.value as LengthUnit;
+    populateUnitSelect(
+      this.settingsTileUnitInput,
+      tileUnitsForSystem(system),
+      tileUnitLabel,
+      this.settingsTileUnit,
+    );
+    this.settingsTileUnit = this.settingsTileUnitInput.value as TileUnit;
+    this.syncSettingsInputs(this.gridSpacing, this.defaultTileWidth, this.defaultTileHeight);
+    this.settingsDialog.classList.remove('hidden');
+    this.settingsGridValueInput.focus?.();
+    this.settingsGridValueInput.select?.();
+  }
+
+  private closeSettingsDialog(): void {
+    this.settingsDialog?.classList.add('hidden');
+    if (this.settingsErrorEl) this.settingsErrorEl.textContent = '';
+  }
+
+  private currentSettingsSystem(): UnitSystem {
+    return this.settingsUnitsInput.value === 'metric' ? 'metric' : 'imperial';
+  }
+
+  private syncSettingsInputs(gridInches: number, tileWidth: number, tileHeight: number): void {
+    applyGridUnitInput(this.settingsGridValueInput, this.settingsGridUnit);
+    this.settingsGridValueInput.value = formatDisplayLength(gridInches, this.settingsGridUnit, 4);
+    applyTileUnitInput(this.settingsTileWidthInput, this.settingsTileUnit);
+    applyTileUnitInput(this.settingsTileHeightInput, this.settingsTileUnit);
+    this.settingsTileWidthInput.value = formatTileSize(tileWidth, this.settingsTileUnit);
+    this.settingsTileHeightInput.value = formatTileSize(tileHeight, this.settingsTileUnit);
+  }
+
+  private readSettingsGridInches(): number {
+    const value = this.settingsGridValueInput.valueAsNumber;
+    return Number.isFinite(value) ? fromDisplayLength(value, this.settingsGridUnit) : Number.NaN;
+  }
+
+  private readSettingsTileInches(input: HTMLInputElement): number {
+    const value = input.valueAsNumber;
+    return Number.isFinite(value) ? fromDisplayLength(value, this.settingsTileUnit) : Number.NaN;
+  }
+
+  private onSettingsSystemChange(): void {
+    const next = this.currentSettingsSystem();
+    const gridInches = this.readSettingsGridInches();
+    const tileWidth = this.readSettingsTileInches(this.settingsTileWidthInput);
+    const tileHeight = this.readSettingsTileInches(this.settingsTileHeightInput);
+    const safeGrid = Number.isFinite(gridInches) && gridInches > 0 ? gridInches : this.gridSpacing;
+    const safeWidth = Number.isFinite(tileWidth) && tileWidth > 0 ? tileWidth : this.defaultTileWidth;
+    const safeHeight = Number.isFinite(tileHeight) && tileHeight > 0 ? tileHeight : this.defaultTileHeight;
+    this.settingsGridUnit = defaultGridUnit(safeGrid, next);
+    this.settingsTileUnit = defaultTileUnitForSystem(next);
+    populateUnitSelect(
+      this.settingsGridUnitInput,
+      gridUnitsForSystem(next),
+      lengthUnitLabel,
+      this.settingsGridUnit,
+    );
+    this.settingsGridUnit = this.settingsGridUnitInput.value as LengthUnit;
+    populateUnitSelect(
+      this.settingsTileUnitInput,
+      tileUnitsForSystem(next),
+      tileUnitLabel,
+      this.settingsTileUnit,
+    );
+    this.settingsTileUnit = this.settingsTileUnitInput.value as TileUnit;
+    this.syncSettingsInputs(safeGrid, safeWidth, safeHeight);
+    this.settingsErrorEl.textContent = '';
+  }
+
+  private onSettingsGridUnitChange(): void {
+    const unit = gridUnitsForSystem(this.currentSettingsSystem()).find(
+      (item) => item === this.settingsGridUnitInput.value,
+    );
+    if (!unit) return;
+    const gridInches = this.readSettingsGridInches();
+    this.settingsGridUnit = unit;
+    applyGridUnitInput(this.settingsGridValueInput, unit);
+    if (Number.isFinite(gridInches) && gridInches > 0) {
+      this.settingsGridValueInput.value = formatDisplayLength(gridInches, unit, 4);
+    }
+  }
+
+  private onSettingsTileUnitChange(): void {
+    const unit = tileUnitsForSystem(this.currentSettingsSystem()).find(
+      (item) => item === this.settingsTileUnitInput.value,
+    );
+    if (!unit) return;
+    const width = this.readSettingsTileInches(this.settingsTileWidthInput);
+    const height = this.readSettingsTileInches(this.settingsTileHeightInput);
+    this.settingsTileUnit = unit;
+    applyTileUnitInput(this.settingsTileWidthInput, unit);
+    applyTileUnitInput(this.settingsTileHeightInput, unit);
+    if (Number.isFinite(width) && width > 0) {
+      this.settingsTileWidthInput.value = formatTileSize(width, unit);
+    }
+    if (Number.isFinite(height) && height > 0) {
+      this.settingsTileHeightInput.value = formatTileSize(height, unit);
+    }
+  }
+
+  private applySettingsDialog(): void {
+    const system = this.currentSettingsSystem();
+    const gridInches = this.readSettingsGridInches();
+    if (!Number.isFinite(gridInches) || gridInches <= 0) {
+      this.settingsErrorEl.textContent = 'Enter a grid spacing greater than zero.';
+      return;
+    }
+    const widthInches = this.readSettingsTileInches(this.settingsTileWidthInput);
+    const heightInches = this.readSettingsTileInches(this.settingsTileHeightInput);
+    if (
+      !Number.isFinite(widthInches) ||
+      widthInches <= 0 ||
+      !Number.isFinite(heightInches) ||
+      heightInches <= 0
+    ) {
+      this.settingsErrorEl.textContent = 'Enter a texture width and height greater than zero.';
+      return;
+    }
+    this.setUnitSystem(system);
+    this.setGridSpacing(gridInches);
+    this.setDefaultTileSize(widthInches, heightInches);
+    this.closeSettingsDialog();
+    this.flash('Settings saved.');
   }
 
   /** Show or hide the view-only 6 ft scale figure. */
@@ -1585,10 +2005,14 @@ export class App {
     }
   }
 
-  /** Clear project colors and imported SketchUp materials; keep the saved texture library. */
+  /** Clear project colors, SketchUp materials and reference images; keep the saved texture library. */
   private resetProjectPalette(): void {
     for (const entry of [...this.palette.entries.values()]) {
-      if (entry.kind === 'color' || entry.id.startsWith('skp-material-')) {
+      if (
+        entry.kind === 'color' ||
+        entry.id.startsWith('skp-material-') ||
+        entry.id.startsWith(IMAGE_PLANE_PREFIX)
+      ) {
         this.removePaletteEntry(entry.id);
       }
     }
@@ -1845,7 +2269,10 @@ export class App {
       ...textures.map((item) => item.texture.id),
     ]);
     for (const entry of [...this.palette.entries.values()]) {
-      if (entry.id.startsWith('skp-material-') && !incomingIds.has(entry.id)) {
+      if (
+        (entry.id.startsWith('skp-material-') || entry.id.startsWith(IMAGE_PLANE_PREFIX)) &&
+        !incomingIds.has(entry.id)
+      ) {
         this.removePaletteEntry(entry.id);
         changed = true;
       }
@@ -1887,8 +2314,15 @@ export class App {
         files: item.files,
         opacity: texture.opacity,
         tint: texture.tint,
+        doubleSided: texture.doubleSided,
+        cutout: texture.cutout,
       });
-      if (!entry.id.startsWith('skp-material-')) this.persistTextureEntry(entry);
+      if (
+        !entry.id.startsWith('skp-material-') &&
+        !entry.id.startsWith(IMAGE_PLANE_PREFIX)
+      ) {
+        this.persistTextureEntry(entry);
+      }
       changed = true;
     }
     if (changed) this.updateTexturePaletteUI();
@@ -2183,7 +2617,7 @@ export class App {
   private inferBaseSnap(clientX: number, clientY: number): SnapResult | null {
     return inferSnap(this.snapIndex.model, this.snapIndex, this.localCamera, this.vp, clientX, clientY, {
       gridSnap: this.gridSnap,
-      gridUnit: this.gridUnit,
+      gridStep: this.gridSpacing,
     });
   }
 
@@ -2415,8 +2849,8 @@ export class App {
   showWindowPanel(params: WindowParams, width: number, height: number, editing = false): void {
     this.syncWindowPanelValues(params);
     this.windowTargetEl.textContent = editing
-      ? `Editing window: ${formatInches(width, 2)} × ${formatInches(height, 2)}`
-      : `Rectangular face: ${formatInches(width, 2)} × ${formatInches(height, 2)}`;
+      ? `Editing window: ${formatInches(width, 2, this.unitSystem)} × ${formatInches(height, 2, this.unitSystem)}`
+      : `Rectangular face: ${formatInches(width, 2, this.unitSystem)} × ${formatInches(height, 2, this.unitSystem)}`;
     this.windowPanel.classList.remove('hidden');
     this.syncOverlayLayout();
   }
@@ -2427,8 +2861,11 @@ export class App {
   }
 
   syncWindowPanelValues(params: WindowParams): void {
+    const unit = this.windowLengthUnit();
     for (const key of WINDOW_NUMERIC_KEYS) {
-      this.windowNumericInputs[key].value = formatWindowValue(params[key]);
+      this.windowNumericInputs[key].value = WINDOW_LENGTH_KEYS.has(key)
+        ? formatDisplayLength(params[key], unit, 4)
+        : formatWindowValue(params[key]);
     }
     for (const key of WINDOW_TOGGLE_KEYS) {
       this.windowToggleInputs[key].checked = params[key];
@@ -2437,12 +2874,14 @@ export class App {
 
   private readWindowParamsFromPanel(): WindowParams {
     const current = (this.tools.window as WindowTool).currentParams;
+    const unit = this.windowLengthUnit();
     const numberValue = (key: WindowNumericKey): number => {
       const input = this.windowNumericInputs[key];
       const raw = input.value.trim();
       if (!raw) return current[key];
       const value = Number(raw);
-      return Number.isFinite(value) ? value : current[key];
+      if (!Number.isFinite(value)) return current[key];
+      return WINDOW_LENGTH_KEYS.has(key) ? fromDisplayLength(value, unit) : value;
     };
     return {
       frame_width: numberValue('frame_width'),
@@ -2891,12 +3330,12 @@ export class App {
     this.rebuild();
   }
 
-  /** Painting a group from outside sets its default material. */
+  /** Paint every face in a group and its child groups as one undo step. */
   paintGroup(groupId: number, materialId: string | null): void {
     this.paintGroups([groupId], materialId);
   }
 
-  /** Paint all selected groups in one undo step. */
+  /** Paint all selected groups, including their child groups, in one undo step. */
   paintGroups(groupIds: readonly number[], materialId: string | null): void {
     const paintable: number[] = [];
     let locked = false;
@@ -2909,15 +3348,47 @@ export class App {
       }
       paintable.push(groupId);
     }
-    if (locked) this.flash('This group is locked.');
-    if (paintable.length === 0) return;
-    this.commitScene(materialId === null ? 'Clear Group Material' : 'Paint Group', (scene) => {
-      for (const groupId of paintable) {
-        const target = scene.findGroup(groupId);
-        if (target) target.defaultMaterial = materialId;
+    if (paintable.length === 0) {
+      if (locked) this.flash('This group is locked.');
+      return;
+    }
+    const keepSelection = {
+      faces: [...this.selection.faces],
+      edges: this.selection.edges.map(([a, b]) => [a, b] as [number, number]),
+    };
+    const keepGroupId = this.selectedGroupId;
+    const keepGroupIds = [...this.selectedGroupIds];
+    // Plain groups own their mesh, so paint their faces directly. Component
+    // instances share one mesh with sibling instances, so only set the
+    // per-instance default material and keep the shared faces unchanged.
+    const paintTree = (node: GroupNode, sharedMesh: boolean): void => {
+      if (node.isLocked) {
+        locked = true;
+        return;
       }
-      this.ensureSceneAutoUvs(scene);
-    });
+      node.defaultMaterial = materialId;
+      const shared = sharedMesh || node.definition.isComponent;
+      if (!shared) {
+        for (const face of node.mesh.faces.values()) face.materialId = materialId;
+      }
+      for (const child of node.children) paintTree(child, shared);
+    };
+    const changed = this.commitScene(
+      materialId === null ? 'Clear Group Material' : 'Paint Group',
+      (scene) => {
+        for (const groupId of paintable) {
+          const target = scene.findGroup(groupId);
+          if (target) paintTree(target, false);
+        }
+        this.ensureSceneAutoUvs(scene);
+      },
+    );
+    if (locked) this.flash('This group is locked.');
+    if (!changed) return;
+    this.selection = keepSelection;
+    this.selectedGroupId = keepGroupId;
+    this.selectedGroupIds = keepGroupIds;
+    this.rebuild();
   }
 
   private openComponentDialog(): void {
@@ -3244,6 +3715,7 @@ export class App {
   private updateTexturePaletteUI(): void {
     renderTexturePalette({
       palette: this.palette,
+      unitSystem: this.unitSystem,
       customCategories: this.customCategories,
       activeCategory: this.activeCategory,
       activeMaterialId: this.activeMaterialId,
@@ -3268,7 +3740,13 @@ export class App {
     const saved = await loadStoredTextures();
     let changed = false;
     for (const item of saved) {
-      if (this.palette.entries.has(item.id) || !item.files?.baseColor) continue;
+      if (
+        this.palette.entries.has(item.id) ||
+        !item.files?.baseColor ||
+        item.id.startsWith(IMAGE_PLANE_PREFIX)
+      ) {
+        continue;
+      }
       const urls = {} as TextureUrls;
       for (const key of TEXTURE_MAP_KEYS) {
         const file = item.files[key];
@@ -3323,6 +3801,9 @@ export class App {
       importSetsEl: this.importSetsEl,
       importErrorEl: this.importErrorEl,
       palette: this.palette,
+      unitSystem: this.unitSystem,
+      defaultTileWidth: this.defaultTileWidth,
+      defaultTileHeight: this.defaultTileHeight,
       state: this.importDialogState,
       activeCategory: this.activeCategory,
       setActiveCategory: (category) => {
@@ -3405,11 +3886,22 @@ export class App {
   }
 
   private updateEditTileUnitUI(): void {
+    this.editUnitInput.value = this.editTileUnit;
     const suffix = tileUnitSuffix(this.editTileUnit);
     this.editWidthLabel.textContent = `Width (${suffix})`;
     this.editHeightLabel.textContent = `Height (${suffix})`;
     applyTileUnitInput(this.editWidthInput, this.editTileUnit);
     applyTileUnitInput(this.editHeightInput, this.editTileUnit);
+  }
+
+  private populateEditUnitOptions(): void {
+    populateUnitSelect(
+      this.editUnitInput,
+      tileUnitsForSystem(this.unitSystem),
+      tileUnitLabel,
+      this.editTileUnit,
+    );
+    this.editTileUnit = this.editUnitInput.value as TileUnit;
   }
 
   private changeEditTileUnit(unit: TileUnit): void {
@@ -3435,10 +3927,10 @@ export class App {
     this.pendingRemovedMaps.clear();
     this.editTitleEl.textContent = `Edit Texture: ${entry.name}`;
     this.editNameInput.value = entry.name;
-    this.editTileUnit = 'in';
-    this.editUnitInput.value = 'in';
-    this.editWidthInput.value = formatTileSize(entry.tileWidth, 'in');
-    this.editHeightInput.value = formatTileSize(entry.tileHeight, 'in');
+    this.editTileUnit = defaultTileUnitForSystem(this.unitSystem);
+    this.populateEditUnitOptions();
+    this.editWidthInput.value = formatTileSize(entry.tileWidth, this.editTileUnit);
+    this.editHeightInput.value = formatTileSize(entry.tileHeight, this.editTileUnit);
     this.updateEditTileUnitUI();
     this.editLockInput.checked = entry.lockTile;
     this.editCategoryInput.value = entry.category;
@@ -3492,7 +3984,7 @@ export class App {
         URL.revokeObjectURL(newUrl);
       }
     }
-    this.persistTextureEntry(entry);
+    if (!entry.id.startsWith(IMAGE_PLANE_PREFIX)) this.persistTextureEntry(entry);
     this.closeTextureEdit();
     this.updateTexturePaletteUI();
     this.rebuild();
@@ -3596,9 +4088,6 @@ export class App {
     }
     if (!changed) return;
     this.setUnsavedChanges(true);
-    this.selection = emptySelection();
-    this.selectedGroupId = null;
-    this.selectedGroupIds = [];
     this.rebuild();
   }
 
@@ -4622,6 +5111,222 @@ export class App {
     this.hideTip();
   }
 
+  /* -------------------------- Reference images -------------------------- */
+
+  /** Open the image file picker for a new reference plane. */
+  openImagePicker(): void {
+    if (this.scene.activeGroup.isLocked) {
+      this.flash('This group is locked. Unlock it in the Groups panel.');
+      return;
+    }
+    if (!this.imageFileInput) return;
+    this.imageFileInput.value = '';
+    this.imageFileInput.click();
+  }
+
+  /** Start placing the pending image, or pick a new image when none is pending. */
+  selectImageTool(): void {
+    if (this.activeTool.id === 'image' && this.pendingImage) {
+      this.showHint(
+        'Move over the model or ground to position the image plane. Click to place it. Use the options bar to change the plane. Esc cancels.',
+      );
+      this.updateImagePreview();
+      return;
+    }
+    this.openImagePicker();
+  }
+
+  /** Read an image file and start the placement preview. */
+  async startImageImport(file: File | Blob): Promise<boolean> {
+    if (!file || !file.type || !file.type.startsWith('image/')) {
+      this.flash('Choose an image file (PNG, JPG, GIF or WebP).');
+      return false;
+    }
+    if (this.scene.activeGroup.isLocked) {
+      this.flash('This group is locked. Unlock it in the Groups panel.');
+      return false;
+    }
+    let url = '';
+    try {
+      url = URL.createObjectURL(file);
+      const size = await readImageDimensions(url);
+      if (this.pendingImage) URL.revokeObjectURL(this.pendingImage.url);
+      const fileName =
+        'name' in file && typeof file.name === 'string' && file.name.trim()
+          ? file.name.trim()
+          : 'Image';
+      this.pendingImage = {
+        name: fileName,
+        file,
+        url,
+        naturalWidth: size.width,
+        naturalHeight: size.height,
+      };
+      if (this.activeTool.id !== 'image') this.setTool('image');
+      this.updateImageOpacityLabel();
+      this.updateImagePreview();
+      this.showHint(
+        `Place "${fileName}": move over the model or ground and click. Use the options bar to change the plane. Esc cancels.`,
+      );
+      return true;
+    } catch {
+      if (url) URL.revokeObjectURL(url);
+      this.flash('Could not load that image.');
+      return false;
+    }
+  }
+
+  /** Discard a pending image that has not been placed. */
+  private clearPendingImage(): void {
+    if (!this.pendingImage) return;
+    URL.revokeObjectURL(this.pendingImage.url);
+    this.pendingImage = null;
+  }
+
+  /** Remove the image plane outline from the view. */
+  clearImagePreview(): void {
+    this.view.setPreviewPolygon(null);
+    this.hideTip();
+  }
+
+  private imagePlaneOptions(): ImagePlaneOptions {
+    const rawOrientation = this.imageOrientationInput?.value ?? '';
+    const orientation: ImagePlaneOrientation = isImagePlaneOrientation(rawOrientation)
+      ? rawOrientation
+      : 'vertical-xz';
+    const width = clampImageWidth(this.imagePlaneWidth, DEFAULT_IMAGE_WIDTH);
+    const percent = this.imageOpacityInput?.valueAsNumber;
+    const opacity = Number.isFinite(percent)
+      ? Math.max(0.1, Math.min(1, (percent as number) / 100))
+      : 1;
+    return {
+      orientation,
+      width,
+      opacity,
+      cutout: this.imageCutoutInput?.checked === true,
+    };
+  }
+
+  updateImageOpacityLabel(): void {
+    if (!this.imageOpacityValueEl) return;
+    const percent = this.imageOpacityInput?.valueAsNumber;
+    this.imageOpacityValueEl.textContent = `${Number.isFinite(percent) ? Math.round(percent as number) : 100}%`;
+  }
+
+  /** Show the image plane outline and snap marker under the cursor. */
+  updateImagePreview(): void {
+    if (this.activeTool.id !== 'image') return;
+    const pending = this.pendingImage;
+    if (!pending || this.scene.activeGroup.isLocked) {
+      this.hideSnap();
+      this.clearImagePreview();
+      return;
+    }
+    const snap = this.snap();
+    if (!snap) {
+      this.hideSnap();
+      this.clearImagePreview();
+      return;
+    }
+    this.showSnap(snap);
+    const options = this.imagePlaneOptions();
+    const normal = imagePlaneNormal(options.orientation, snap.normal);
+    const { width, height } = imagePlaneSize(
+      pending.naturalWidth,
+      pending.naturalHeight,
+      options.width,
+    );
+    this.view.setPreviewPolygon(imagePlaneCorners(snap.point, width, height, normal));
+    this.showTip(
+      `${formatInches(width, 2, this.unitSystem)} × ${formatInches(height, 2, this.unitSystem)}`,
+    );
+  }
+
+  /** Place the pending image plane at the current snap point. */
+  commitImageAtCursor(): void {
+    if (this.activeTool.id !== 'image') return;
+    const pending = this.pendingImage;
+    if (!pending) {
+      this.flash('Choose an image to import.');
+      return;
+    }
+    if (this.scene.activeGroup.isLocked) {
+      this.flash('This group is locked. Unlock it in the Groups panel.');
+      return;
+    }
+    const snap = this.snap();
+    if (!snap) {
+      this.flash('Click the model or ground to place the image.');
+      return;
+    }
+    const options = this.imagePlaneOptions();
+    const normal = imagePlaneNormal(options.orientation, snap.normal);
+    const { width, height } = imagePlaneSize(
+      pending.naturalWidth,
+      pending.naturalHeight,
+      options.width,
+    );
+    const baseName = pending.name.replace(/\.[^.]+$/, '').trim() || 'Image';
+    const groupName = `Image: ${baseName}`;
+    const materialId = `${IMAGE_PLANE_PREFIX}${Date.now().toString(36)}-${Math.random()
+      .toString(36)
+      .slice(2, 8)}`;
+    const category = this.ensureCustomCategory(IMAGE_PLANE_CATEGORY);
+    this.palette.addTexture({
+      kind: 'texture',
+      id: materialId,
+      name: baseName,
+      category,
+      tileWidth: width,
+      tileHeight: height,
+      lockTile: false,
+      urls: { baseColor: pending.url },
+      files: { baseColor: pending.file },
+      opacity: options.opacity,
+      doubleSided: true,
+      cutout: options.cutout,
+    });
+    const center = snap.point.clone();
+    let placedId: number | null = null;
+    const changed = this.commitScene('Import Image', (scene) => {
+      const node = scene.addGroup(scene.activeGroup, groupName);
+      node.definition.mesh = buildImagePlaneModel({
+        materialId,
+        width,
+        height,
+        normal,
+      });
+      node.localTransform = new Matrix4().makeTranslation(center.x, center.y, center.z);
+      placedId = node.id;
+    });
+    if (!changed || placedId === null) {
+      this.removePaletteEntry(materialId);
+      this.pendingImage = null;
+      this.clearImagePreview();
+      this.hideSnap();
+      if (this.activeTool.id === 'image') this.setTool('select');
+      this.flash('Could not place the image.');
+      return;
+    }
+    // The palette entry now owns the image URL.
+    this.pendingImage = null;
+    this.updateTexturePaletteUI();
+    const nodeId = placedId as number;
+    this.setTool('select');
+    this.selectGroupNode(nodeId);
+    this.showHint(
+      `Imported "${baseName}" as a reference image plane. Move, rotate or scale the group, or Explode it in Groups to cut it.`,
+    );
+  }
+
+  /** Cancel image placement, release its preview URL and return to Select. */
+  cancelImagePlacement(): void {
+    this.clearImagePreview();
+    this.hideSnap();
+    this.clearPendingImage();
+    if (this.activeTool.id === 'image') this.setTool('select');
+  }
+
   updatePastePreview(): void {
     const clip = this.clipboard;
     if (!clip || this.activeTool.id !== 'paste') return;
@@ -4882,6 +5587,7 @@ export class App {
         this.pasteReturnTool = null;
         this.pastePreviewKey = '';
       }
+      if (this.activeTool.id === 'image' && tool.id !== 'image') this.clearPendingImage();
       this.activeTool.deactivate?.(this);
       this.activeTool = tool;
       tool.activate?.(this);
@@ -4910,7 +5616,7 @@ export class App {
     if (tool.measurementLabel) {
       this.measureBox.classList.remove('disabled');
       this.measureLabel.textContent = tool.measurementLabel;
-      this.measureInput.placeholder = tool.placeholder ?? '';
+      this.updateMeasurePlaceholder();
     } else {
       this.measureBox.classList.add('disabled');
     }
@@ -4929,6 +5635,7 @@ export class App {
     const arrayActive = this.activeTool.id === 'array';
     const scaleActive = this.activeTool.id === 'scale';
     const paintActive = this.activeTool.id === 'paint';
+    const imageActive = this.activeTool.id === 'image';
     this.bevelOptionsEl.classList.toggle('hidden', !bevelActive);
     this.lineOptionsEl.classList.toggle('hidden', !lineActive);
     this.selectOptionsEl.classList.toggle('hidden', !selectActive);
@@ -4938,10 +5645,12 @@ export class App {
     this.arrayOptionsEl.classList.toggle('hidden', !arrayActive);
     this.scaleOptionsEl.classList.toggle('hidden', !scaleActive);
     this.paintOptionsEl.classList.toggle('hidden', !paintActive);
+    this.imageOptionsEl.classList.toggle('hidden', !imageActive);
     document.body.classList.toggle(
       'tool-options-open',
-      bevelActive || lineActive || selectActive || hideActive || flipActive || rotateActive || arrayActive || scaleActive || paintActive,
+      bevelActive || lineActive || selectActive || hideActive || flipActive || rotateActive || arrayActive || scaleActive || paintActive || imageActive,
     );
+    if (imageActive) this.updateImageOpacityLabel();
     if (hideActive) {
       const hidden = hiddenSceneItemCount(this.scene);
       this.hideCountEl.textContent = `Hidden: ${hidden}`;
@@ -5087,6 +5796,13 @@ export class App {
         this.hideTip();
         return;
       }
+      if (this.activeTool.id === 'image') {
+        e.preventDefault();
+        this.activeTool.onCancel?.(this);
+        this.hideSnap();
+        this.hideTip();
+        return;
+      }
       this.clearInference();
       if (this.groupPickMode) this.cancelGroupByMaterialPick();
       else if (this.pickingPivot) this.cancelPivotPick();
@@ -5105,7 +5821,8 @@ export class App {
     const shortcutTool = toolShortcutFor(key, e.shiftKey);
     if (shortcutTool) {
       if (key === ' ') e.preventDefault();
-      this.setTool(shortcutTool);
+      if (shortcutTool === 'image') this.selectImageTool();
+      else this.setTool(shortcutTool);
       return;
     }
     if (e.shiftKey) return;

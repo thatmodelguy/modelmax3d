@@ -20,6 +20,7 @@ describe('tool shortcuts', () => {
       v: 'bevel',
       b: 'paint',
       t: 'tape',
+      i: 'image',
     });
     for (const [key, tool] of Object.entries(TOOL_SHORTCUTS)) {
       expect(toolShortcutFor(key)).toBe(tool);

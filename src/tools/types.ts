@@ -6,6 +6,8 @@ export interface Tool {
   /** Label of the measurement box, or null when the tool takes no typed value. */
   readonly measurementLabel: string | null;
   readonly placeholder?: string;
+  /** Example text for the measurement box when the unit system is metric. */
+  readonly metricPlaceholder?: string;
   readonly hint: string;
   activate?(app: App): void;
   deactivate?(app: App): void;

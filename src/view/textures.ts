@@ -33,6 +33,10 @@ export interface TextureSpec {
   opacity?: number;
   /** Optional SketchUp colorized tint color (#rrggbb) multiplied with the image. */
   tint?: string;
+  /** True to draw the same texture on both sides (reference image planes). */
+  doubleSided?: boolean;
+  /** True to discard transparent image pixels (alpha cutout). */
+  cutout?: boolean;
 }
 
 export interface ColorSpec {
@@ -58,6 +62,8 @@ export interface TextureEntry {
   files: TextureFiles;
   opacity: number;
   tint?: string;
+  doubleSided: boolean;
+  cutout: boolean;
   textures: Partial<Record<TextureMapKey, THREE.Texture>> & { baseColor: THREE.Texture };
   material: THREE.MeshStandardMaterial;
 }
@@ -130,6 +136,8 @@ export class TexturePalette {
   addTexture(spec: TextureSpec): TextureEntry {
     const opacity = clampOpacity(spec.opacity);
     const transparent = opacity < 1;
+    const cutout = spec.cutout === true;
+    const doubleSided = spec.doubleSided === true || transparent;
     const tint =
       typeof spec.tint === 'string' && /^#[0-9a-fA-F]{6}$/.test(spec.tint)
         ? spec.tint.toLowerCase()
@@ -147,7 +155,7 @@ export class TexturePalette {
       map: textures.baseColor,
       roughness: textures.roughness ? 1 : 0.72,
       metalness: textures.metalness ? 1 : 0,
-      side: transparent ? THREE.DoubleSide : THREE.FrontSide,
+      side: doubleSided ? THREE.DoubleSide : THREE.FrontSide,
       transparent,
       opacity,
       depthWrite: !transparent,
@@ -155,6 +163,7 @@ export class TexturePalette {
       polygonOffsetFactor: 1,
       polygonOffsetUnits: 1,
     };
+    if (cutout) params.alphaTest = 0.5;
     if (textures.normal) params.normalMap = textures.normal;
     if (textures.roughness) params.roughnessMap = textures.roughness;
     if (textures.metalness) params.metalnessMap = textures.metalness;
@@ -174,6 +183,8 @@ export class TexturePalette {
       opacity,
       urls: spec.urls,
       files: spec.files,
+      doubleSided,
+      cutout,
       ...(tint ? { tint } : {}),
       textures,
       material: new THREE.MeshStandardMaterial(params),

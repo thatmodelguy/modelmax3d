@@ -144,6 +144,20 @@ describe('inferSnap with grid snapping', () => {
     expect(snapped?.point.z).toBeCloseTo(0, 6);
   });
 
+  it('snaps to a custom grid step in inches', () => {
+    const model = new Model();
+    const { index, camera, vp } = setup(model);
+    const cursor = clickAt(V(14.2, 8.8, 0), camera, vp);
+
+    const snapped = inferSnap(model, index, camera, vp, cursor.x, cursor.y, {
+      gridSnap: true,
+      gridStep: 6,
+    });
+    expect(snapped?.kind).toBe('grid');
+    expect(snapped?.point.x).toBeCloseTo(12, 6);
+    expect(snapped?.point.y).toBeCloseTo(6, 6);
+  });
+
   it('snaps to the grid on the face under the cursor', () => {
     const model = new Model();
     addBox(model, V(0, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 24, 36, 48);

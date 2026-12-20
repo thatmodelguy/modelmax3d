@@ -21,6 +21,10 @@ export interface ProjectTextureData {
   opacity?: number;
   /** Colorized tint color (#rrggbb) multiplied with the image when not baked. */
   tint?: string;
+  /** True to draw the texture on both sides (reference image planes). */
+  doubleSided?: boolean;
+  /** True to discard transparent image pixels (alpha cutout). */
+  cutout?: boolean;
   files: Partial<Record<TextureMapKey, ProjectTextureFile>>;
 }
 
@@ -103,6 +107,8 @@ function parseTextures(raw: unknown): ProjectTextureData[] {
     };
     if (opacity !== undefined) texture.opacity = opacity;
     if (tint) texture.tint = tint;
+    if (record.doubleSided === true) texture.doubleSided = true;
+    if (record.cutout === true) texture.cutout = true;
     out.push(texture);
   }
   return out;

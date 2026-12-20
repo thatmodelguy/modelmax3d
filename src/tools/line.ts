@@ -32,6 +32,7 @@ export class LineTool implements Tool {
   readonly name = 'Line';
   readonly measurementLabel = 'Length';
   readonly placeholder = '24" or 2\'';
+  readonly metricPlaceholder = '60 cm or 1 m';
   readonly hint =
     'Click a start point, then an end point. Continue Lines keeps drawing from the last end point; turn it off for one line at a time. Arrow keys lock an axis (Right X, Left Y, Up/Down Z). Esc ends the line.';
 
@@ -75,7 +76,7 @@ export class LineTool implements Tool {
     const s = this.start.point;
     const e = res.point;
     app.view.setPreviewLines([s.x, s.y, s.z, e.x, e.y, e.z]);
-    app.showTip(formatLength(s.distanceTo(e), 2));
+    app.showTip(formatLength(s.distanceTo(e), 2, app.unitSystem));
     app.showSnap(res.snap);
   }
 
@@ -266,9 +267,13 @@ export class LineTool implements Tool {
   }
 
   onSubmit(app: App, text: string): boolean {
-    const len = parseLength(text);
+    const len = parseLength(text, app.unitSystem);
     if (len === null) {
-      app.flash('Enter a length like 24" or 2\'.');
+      app.flash(
+        app.unitSystem === 'metric'
+          ? 'Enter a length like 60 cm or 1 m.'
+          : 'Enter a length like 24" or 2\'.',
+      );
       return false;
     }
     if (!this.start || Math.abs(len) < 1e-6) return false;

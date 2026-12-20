@@ -1,9 +1,11 @@
+import type { UnitSystem } from '../core/units';
 import {
   TEXTURE_MAP_KEYS,
   type ColorEntry,
   type TextureEntry,
   type TexturePalette,
 } from '../view/textures';
+import { formatTileMeta } from './textureUnits';
 
 export const ALL_CATEGORY = 'All';
 export const COLORS_CATEGORY = 'Colors';
@@ -12,6 +14,7 @@ export const DEFAULT_TEXTURE_CATEGORY = 'Textures';
 /** Data and actions the texture palette renderer needs from the app. */
 export interface TexturePanelHost {
   palette: TexturePalette;
+  unitSystem: UnitSystem;
   customCategories: readonly string[];
   activeCategory: string;
   activeMaterialId: string | null;
@@ -143,10 +146,7 @@ export function renderTexturePalette(host: TexturePanelHost): void {
   });
   for (const entry of visibleTextures) {
     const extra = TEXTURE_MAP_KEYS.filter((key) => key !== 'baseColor' && entry.textures[key]).length;
-    const size =
-      entry.tileWidth === entry.tileHeight
-        ? `${entry.tileWidth}"`
-        : `${entry.tileWidth}" × ${entry.tileHeight}"`;
+    const size = formatTileMeta(entry.tileWidth, entry.tileHeight, host.unitSystem);
     addCard({
       id: entry.id,
       name: entry.name,

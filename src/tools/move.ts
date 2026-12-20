@@ -14,6 +14,7 @@ export class MoveTool extends TransformTool {
   readonly name = 'Move';
   readonly measurementLabel = 'Distance';
   readonly placeholder = '12" or 2\'';
+  readonly metricPlaceholder = '30 cm or 1 m';
   readonly hint =
     'Select faces, edges or a group first. Click a start point, move the mouse, then click again to move. Hold or tap Ctrl (or Alt) to move a copy instead. Or type a distance and press Enter. Esc cancels.';
 
@@ -52,7 +53,7 @@ export class MoveTool extends TransformTool {
       return;
     }
     const copy = this.copy.active;
-    const lengthText = formatLength(offset.length(), 2);
+    const lengthText = formatLength(offset.length(), 2, app.unitSystem);
     const text = copy ? `${lengthText} \u00b7 copy` : lengthText;
     if (app.selectedGroupId !== null) {
       const key = `g${app.selectedGroupId}|${offset.x.toFixed(4)}|${offset.y.toFixed(4)}|${offset.z.toFixed(4)}`;
@@ -122,9 +123,13 @@ export class MoveTool extends TransformTool {
   }
 
   onSubmit(app: App, text: string): boolean {
-    const len = parseLength(text);
+    const len = parseLength(text, app.unitSystem);
     if (len === null) {
-      app.flash('Enter a distance like 12" or -6".');
+      app.flash(
+        app.unitSystem === 'metric'
+          ? 'Enter a distance like 30 cm or -15 cm.'
+          : 'Enter a distance like 12" or -6".',
+      );
       return false;
     }
     if (!this.requireSelection(app)) return false;

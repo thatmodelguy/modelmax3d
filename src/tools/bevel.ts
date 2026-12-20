@@ -25,6 +25,7 @@ export class BevelTool extends TransformTool {
   readonly name = 'Bevel';
   readonly measurementLabel = 'Distance';
   readonly placeholder = '6" or 3';
+  readonly metricPlaceholder = '15 cm or 1 m';
   readonly hint =
     'Select one or more faces or edges with Select (hold Shift to add more), or hover over a face or edge with nothing selected. Selected faces bevel all their edges. Choose an angle or Round, then drag in the view or type a size and press Enter. Esc cancels.';
 
@@ -141,7 +142,7 @@ export class BevelTool extends TransformTool {
     const options = this.options(app);
     const mode = options.round ? `r${options.segments}` : `a${options.angle}`;
     const key = `${dist.toFixed(4)}|${mode}`;
-    this.preview.show(app, key, formatLength(dist, 2), (clone) =>
+    this.preview.show(app, key, formatLength(dist, 2, app.unitSystem), (clone) =>
       bevelEdges(clone, edges, dist, options),
     );
   }
@@ -205,9 +206,13 @@ export class BevelTool extends TransformTool {
   }
 
   onSubmit(app: App, text: string): boolean {
-    const len = parseLength(text);
+    const len = parseLength(text, app.unitSystem);
     if (len === null || len <= 1e-6) {
-      app.flash('Enter a bevel distance like 6" or 3.');
+      app.flash(
+        app.unitSystem === 'metric'
+          ? 'Enter a bevel distance like 15 cm or 1 m.'
+          : 'Enter a bevel distance like 6" or 3.',
+      );
       return false;
     }
     const edges = this.drag?.edges ?? this.targetEdges(app);

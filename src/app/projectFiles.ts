@@ -67,6 +67,8 @@ export async function collectProjectPaletteData(
     };
     if (entry.opacity < 1) texture.opacity = entry.opacity;
     if (entry.tint) texture.tint = entry.tint;
+    if (entry.doubleSided) texture.doubleSided = true;
+    if (entry.cutout) texture.cutout = true;
     textures.push(texture);
   }
   const colors: ProjectColorData[] = [];

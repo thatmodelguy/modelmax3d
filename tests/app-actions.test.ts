@@ -3074,20 +3074,100 @@ describe('App open, save and export', () => {
     expect(h.hintEl.textContent).toContain('Files saved in C:\\Exports\\New Folder\\Models.');
   });
 
-  it('paints every selected face as one undo step', () => {
+  it('paints every selected face as one undo step and keeps the selection', () => {
     const scene = new Scene();
     addCubeMesh(scene.root.mesh, 10);
     const h = makeAppHarness(scene);
     h.app.palette.addColor({ kind: 'color', id: 'color-red', name: 'Red', color: '#dc2626' });
+    h.app.palette.addColor({ kind: 'color', id: 'color-blue', name: 'Blue', color: '#2563eb' });
     const ids = [...h.app.model.faces.keys()].slice(0, 3);
+    h.app.setSelection({ faces: ids, edges: [] });
     h.app.activeMaterialId = 'color-red';
     h.app.paintFaces(ids, 'color-red');
     for (const id of ids) expect(h.app.model.faces.get(id)?.materialId).toBe('color-red');
     expect([...h.app.model.faces.values()].filter((face) => face.materialId === 'color-red')).toHaveLength(3);
+    expect(h.app.selection.faces).toEqual(ids);
     h.app.endPaintStroke();
+    expect(h.app.selection.faces).toEqual(ids);
+    h.app.paintFaces(ids, 'color-blue');
+    h.app.endPaintStroke();
+    for (const id of ids) expect(h.app.model.faces.get(id)?.materialId).toBe('color-blue');
+    expect(h.app.selection.faces).toEqual(ids);
     expect(h.undoBtn.disabled).toBe(false);
     h.app.undo();
+    h.app.undo();
     for (const id of ids) expect(h.app.model.faces.get(id)?.materialId).toBeNull();
+  });
+
+  it('paints every face in a group and its child groups, keeps the group selected, and undoes in one step', () => {
+    const scene = new Scene();
+    const outer = scene.addGroup(scene.root, 'Outer');
+    addCubeMesh(outer.mesh, 10);
+    const inner = scene.addGroup(outer, 'Inner');
+    addCubeMesh(inner.mesh, 4);
+    const outerFaces = [...outer.mesh.faces.values()];
+    const innerFaces = [...inner.mesh.faces.values()];
+    outerFaces[0].materialId = 'color-blue';
+    outer.defaultMaterial = 'color-blue';
+    innerFaces[0].materialId = 'color-blue';
+    const h = makeAppHarness(scene);
+    const outerId = outer.id;
+    const innerId = inner.id;
+    const faceIds = outerFaces.map((face) => face.id);
+    const innerIds = innerFaces.map((face) => face.id);
+    h.app.palette.addColor({ kind: 'color', id: 'color-red', name: 'Red', color: '#dc2626' });
+    h.app.palette.addColor({ kind: 'color', id: 'color-blue', name: 'Blue', color: '#2563eb' });
+    h.app.selectGroupNode(outerId);
+    h.app.activeMaterialId = 'color-red';
+    h.app.paintGroup(outerId, 'color-red');
+    for (const face of h.app.scene.findGroup(outerId)!.mesh.faces.values()) {
+      expect(face.materialId).toBe('color-red');
+    }
+    for (const face of h.app.scene.findGroup(innerId)!.mesh.faces.values()) {
+      expect(face.materialId).toBe('color-red');
+    }
+    expect(h.app.scene.findGroup(outerId)!.defaultMaterial).toBe('color-red');
+    expect(h.app.scene.findGroup(innerId)!.defaultMaterial).toBe('color-red');
+    expect(h.app.selectedGroupId).toBe(outerId);
+    expect(h.app.selectedGroupIds).toEqual([outerId]);
+    expect(h.undoBtn.disabled).toBe(false);
+    h.app.undo();
+    const undoOuter = h.app.scene.findGroup(outerId)!;
+    const undoInner = h.app.scene.findGroup(innerId)!;
+    expect(undoOuter.defaultMaterial).toBe('color-blue');
+    expect(undoOuter.mesh.faces.get(faceIds[0])?.materialId).toBe('color-blue');
+    expect(undoOuter.mesh.faces.get(faceIds[1])?.materialId).toBeNull();
+    expect(undoInner.defaultMaterial).toBeNull();
+    expect(undoInner.mesh.faces.get(innerIds[0])?.materialId).toBe('color-blue');
+    expect(undoInner.mesh.faces.get(innerIds[1])?.materialId).toBeNull();
+  });
+
+  it('keeps linked component instances separate when painting one instance', () => {
+    const scene = new Scene();
+    const first = scene.addGroup(scene.root, 'Panel');
+    addCubeMesh(first.mesh, 8);
+    const def = scene.convertGroupToComponent(first.id)!;
+    const second = scene.addComponentInstance(scene.root, def.defId)!;
+    const faces = [...first.mesh.faces.values()];
+    const explicit = faces[0];
+    const blank = faces[1];
+    explicit.materialId = 'color-blue';
+    const h = makeAppHarness(scene);
+    const firstId = first.id;
+    const secondId = second.id;
+    h.app.palette.addColor({ kind: 'color', id: 'color-red', name: 'Red', color: '#dc2626' });
+    h.app.palette.addColor({ kind: 'color', id: 'color-blue', name: 'Blue', color: '#2563eb' });
+    h.app.paintGroup(firstId, 'color-red');
+    const painted = h.app.scene.findGroup(firstId)!;
+    const sibling = h.app.scene.findGroup(secondId)!;
+    expect(painted.defaultMaterial).toBe('color-red');
+    expect(sibling.defaultMaterial).toBeNull();
+    for (const face of painted.mesh.faces.values()) {
+      expect(face.materialId).not.toBe('color-red');
+    }
+    expect(faceMaterial(painted.mesh.faces.get(explicit.id)!, painted)).toBe('color-blue');
+    expect(faceMaterial(painted.mesh.faces.get(blank.id)!, painted)).toBe('color-red');
+    expect(faceMaterial(sibling.mesh.faces.get(blank.id)!, sibling)).toBeNull();
   });
 
   it('writes desktop settings through the bridge instead of localStorage', () => {

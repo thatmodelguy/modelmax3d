@@ -276,12 +276,18 @@ body.tool-options-open #cameraHelp {
   color: #ffffff;
 }
 
-#toolbar .shade-btn {
+#toolbar .shade-btn,
+#toolbar .grid-spacing-btn {
   padding: 4px 9px;
   border: 1px solid #cbd5e1;
   border-radius: 5px;
   background: #f8fafc;
   font-size: 12px;
+}
+
+#toolbar .grid-spacing-btn {
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
 }
 
 #toolbar .shade-btn:hover {
@@ -1519,6 +1525,93 @@ body.texture-panel-open #statusbar {
   margin-top: 10px;
 }
 
+/* ---------- Settings dialog ---------- */
+
+.settings-card select,
+.settings-row input[type='number'] {
+  padding: 5px 7px;
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  background: #ffffff;
+  color: #0f172a;
+  font: inherit;
+  user-select: text;
+}
+
+.settings-card select {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.settings-section {
+  padding: 10px 0 2px;
+  border-top: 1px solid #e2e8f0;
+}
+
+.settings-section:first-of-type {
+  border-top: none;
+  padding-top: 0;
+}
+
+.settings-section-title {
+  margin-bottom: 6px;
+  color: #475569;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.settings-section .edit-field {
+  margin-top: 0;
+}
+
+.settings-section .import-help {
+  margin: 6px 0 8px;
+}
+
+.settings-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.settings-row label {
+  display: flex;
+  flex: 1 1 120px;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  color: #475569;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.settings-row input[type='number'] {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.settings-row label:last-child {
+  flex: 0 1 120px;
+}
+
+body.dark .settings-card select,
+body.dark .settings-row input[type='number'] {
+  background: #0f172a;
+  border-color: #475569;
+  color: #e2e8f0;
+}
+
+body.dark .settings-section {
+  border-color: #334155;
+}
+
+body.dark .settings-section-title,
+body.dark .settings-row label {
+  color: #cbd5e1;
+}
+
 .import-remove,
 .modal-actions button,
 .edit-tile-row button {
@@ -2510,12 +2603,14 @@ body.dark #toolbar .tool-check {
 body.dark #toolButtons button:hover,
 body.dark #toolbar button:hover,
 body.dark #toolbar .pivot-pick-btn:hover,
-body.dark #toolbar .shade-btn:hover {
+body.dark #toolbar .shade-btn:hover,
+body.dark #toolbar .grid-spacing-btn:hover {
   background: #334155;
 }
 
 body.dark #toolbar .pivot-pick-btn,
-body.dark #toolbar .shade-btn {
+body.dark #toolbar .shade-btn,
+body.dark #toolbar .grid-spacing-btn {
   background: #0f172a;
   border-color: #475569;
   color: #e2e8f0;

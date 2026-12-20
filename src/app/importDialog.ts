@@ -1,4 +1,5 @@
 import { detectTextureSets } from '../core/textureImport';
+import type { UnitSystem } from '../core/units';
 import {
   TEXTURE_MAP_KEYS,
   TEXTURE_MAP_LABELS,
@@ -12,9 +13,12 @@ import { ALL_CATEGORY, COLORS_CATEGORY, DEFAULT_TEXTURE_CATEGORY } from './textu
 import {
   applyTileUnitInput,
   clampTileSize,
+  defaultTileUnitForSystem,
   formatTileSize,
   fromDisplayTileSize,
+  tileUnitLabel,
   tileUnitSuffix,
+  tileUnitsForSystem,
   type TileUnit,
 } from './textureUnits';
 
@@ -42,6 +46,11 @@ export interface ImportDialogHost {
   importSetsEl: HTMLElement;
   importErrorEl: HTMLElement;
   palette: TexturePalette;
+  unitSystem: UnitSystem;
+  /** Starting tile width in model inches for new textures. */
+  defaultTileWidth: number;
+  /** Starting tile height in model inches for new textures. */
+  defaultTileHeight: number;
   state: ImportDialogState;
   activeCategory: string;
   setActiveCategory(category: string): void;
@@ -91,10 +100,10 @@ export function previewImportFiles(host: ImportDialogHost): void {
     name: set.name,
     category: defaultCategory,
     maps: { ...set.maps },
-    tileWidth: 24,
-    tileHeight: 24,
-    lockTile: true,
-    unit: 'in',
+    tileWidth: host.defaultTileWidth,
+    tileHeight: host.defaultTileHeight,
+    lockTile: Math.abs(host.defaultTileWidth - host.defaultTileHeight) < 1e-6,
+    unit: defaultTileUnitForSystem(host.unitSystem),
   }));
   host.importErrorEl.textContent = '';
   renderImportSets(host);
@@ -163,8 +172,17 @@ export function renderImportSets(host: ImportDialogHost): void {
     const unitLabel = document.createElement('label');
     unitLabel.textContent = 'Units';
     const unitSelect = document.createElement('select');
-    unitSelect.appendChild(option('in', 'Inches'));
-    unitSelect.appendChild(option('ft', 'Feet'));
+    const unitChoices = tileUnitsForSystem(host.unitSystem);
+    if (!unitChoices.includes(state.unit)) {
+      state.unit = defaultTileUnitForSystem(host.unitSystem);
+      widthInput.value = formatTileSize(state.tileWidth, state.unit);
+      heightInput.value = formatTileSize(state.tileHeight, state.unit);
+      widthCaption.textContent = `Width (${tileUnitSuffix(state.unit)})`;
+      heightCaption.textContent = `Height (${tileUnitSuffix(state.unit)})`;
+      applyTileUnitInput(widthInput, state.unit);
+      applyTileUnitInput(heightInput, state.unit);
+    }
+    for (const unit of unitChoices) unitSelect.appendChild(option(unit, tileUnitLabel(unit)));
     unitSelect.value = state.unit;
     unitLabel.appendChild(unitSelect);
     const lockLabel = document.createElement('label');
@@ -203,7 +221,9 @@ export function renderImportSets(host: ImportDialogHost): void {
       }
     });
     unitSelect.addEventListener('change', () => {
-      state.unit = unitSelect.value === 'ft' ? 'ft' : 'in';
+      const next = unitChoices.find((unit) => unit === unitSelect.value);
+      if (!next) return;
+      state.unit = next;
       widthInput.value = formatTileSize(state.tileWidth, state.unit);
       heightInput.value = formatTileSize(state.tileHeight, state.unit);
       widthCaption.textContent = `Width (${tileUnitSuffix(state.unit)})`;
@@ -285,8 +305,10 @@ export function confirmImportDialog(host: ImportDialogHost): void {
     const id = newTextureId();
     const name = state.name.trim() || 'Texture';
     const category = host.ensureCustomCategory(state.category);
-    const tileWidth = clampTileSize(state.tileWidth, 24);
-    const tileHeight = state.lockTile ? tileWidth : clampTileSize(state.tileHeight, 24);
+    const tileWidth = clampTileSize(state.tileWidth, host.defaultTileWidth);
+    const tileHeight = state.lockTile
+      ? tileWidth
+      : clampTileSize(state.tileHeight, host.defaultTileHeight);
     const entry = host.palette.addTexture({
       kind: 'texture',
       id,

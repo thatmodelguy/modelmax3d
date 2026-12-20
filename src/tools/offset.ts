@@ -16,6 +16,7 @@ export class OffsetTool extends TransformTool {
   readonly name = 'Offset';
   readonly measurementLabel = 'Distance';
   readonly placeholder = '6" or -6"';
+  readonly metricPlaceholder = '15 cm or -15 cm';
   readonly hint =
     'Hover over a face and click it to start an offset. Move the cursor inside or outside, then click again to finish, or type a distance and press Enter. With selected edges, click once or type a distance. A negative value goes the other way. Esc cancels.';
 
@@ -108,7 +109,7 @@ export class OffsetTool extends TransformTool {
       return;
     }
     const key = `${distance.toFixed(4)}|${this.previewSignature(app)}`;
-    this.preview.show(app, key, formatLength(Math.abs(distance), 2), (m) =>
+    this.preview.show(app, key, formatLength(Math.abs(distance), 2, app.unitSystem), (m) =>
       target.apply(m, distance),
     );
   }
@@ -180,7 +181,7 @@ export class OffsetTool extends TransformTool {
   }
 
   onInput(app: App, text: string): void {
-    const len = parseLength(text);
+    const len = parseLength(text, app.unitSystem);
     if (len === null || Math.abs(len) < 1e-6) {
       this.preview.clear(app);
       return;
@@ -194,9 +195,13 @@ export class OffsetTool extends TransformTool {
   }
 
   onSubmit(app: App, text: string): boolean {
-    const len = parseLength(text);
+    const len = parseLength(text, app.unitSystem);
     if (len === null || Math.abs(len) < 1e-6) {
-      app.flash('Enter a distance like 6" or -6".');
+      app.flash(
+        app.unitSystem === 'metric'
+          ? 'Enter a distance like 15 cm or -15 cm.'
+          : 'Enter a distance like 6" or -6".',
+      );
       return false;
     }
     const target = this.typedTarget(app);

@@ -18,6 +18,7 @@ export class CircleTool implements Tool {
   readonly name = 'Circle';
   readonly measurementLabel = 'Radius';
   readonly placeholder = "12\" or 1'";
+  readonly metricPlaceholder = '30 cm or 1 m';
   readonly hint =
     'Click the center, then click a point on the circle. Or type a radius and press Enter.';
 
@@ -86,7 +87,7 @@ export class CircleTool implements Tool {
       circle.angle,
     );
     app.view.setPreviewPolygon(points);
-    app.showTip(formatLength(circle.radius, 2));
+    app.showTip(formatLength(circle.radius, 2, app.unitSystem));
   }
 
   onPointerDown(app: App): void {
@@ -121,9 +122,13 @@ export class CircleTool implements Tool {
 
   onSubmit(app: App, text: string): boolean {
     if (this.stage === 'idle' || !this.anchor) return false;
-    const radius = parseLength(text);
+    const radius = parseLength(text, app.unitSystem);
     if (radius === null || radius <= 1e-6) {
-      app.flash('Enter a radius like 12" or 1\'.');
+      app.flash(
+        app.unitSystem === 'metric'
+          ? 'Enter a radius like 30 cm or 1 m.'
+          : 'Enter a radius like 12" or 1\'.',
+      );
       return false;
     }
     const circle = this.circleAt(app, this.anchor);

@@ -41,11 +41,9 @@ function makePaintApp() {
     },
     paintFaces(faces: readonly number[], materialId: string | null) {
       state.paintedFaces.push({ faces: [...faces], materialId });
-      state.selectionFaces = [];
     },
     paintFace(faceId: number, materialId: string | null) {
       state.paintedSingle.push({ faceId, materialId });
-      state.selectionFaces = [];
     },
     paintGroup(groupId: number, materialId: string | null) {
       state.paintedGroups.push({ ids: [groupId], materialId });

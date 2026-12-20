@@ -38,6 +38,7 @@ export class ArcTool implements Tool {
   readonly name = '2 Point Arc';
   readonly measurementLabel = 'Bulge';
   readonly placeholder = '12" or 1\'';
+  readonly metricPlaceholder = '30 cm or 1 m';
   readonly hint =
     'Click the start point, then the end point. Move the cursor away from the chord to set the bulge, then click. Arrow keys lock the drawing plane (Right: Y-Z, Left: X-Z, Up/Down: X-Y). Or type a bulge distance and press Enter. Press Esc to cancel.';
 
@@ -165,7 +166,7 @@ export class ArcTool implements Tool {
       const s = anchor.point;
       const e = hit.point;
       app.view.setPreviewLines([s.x, s.y, s.z, e.x, e.y, e.z]);
-      app.showTip(formatLength(s.distanceTo(e), 2));
+      app.showTip(formatLength(s.distanceTo(e), 2, app.unitSystem));
       return;
     }
 
@@ -189,7 +190,7 @@ export class ArcTool implements Tool {
       return;
     }
     app.view.setPreviewLines(linePositions(pts));
-    app.showTip(formatLength(mag, 2));
+    app.showTip(formatLength(mag, 2, app.unitSystem));
   }
 
   onPointerDown(app: App): void {
@@ -238,9 +239,13 @@ export class ArcTool implements Tool {
   onSubmit(app: App, text: string): boolean {
     const anchor = this.currentAnchor();
     if (this.stage !== 'arc' || !anchor || !this.chord) return false;
-    const parsed = parseLength(text);
+    const parsed = parseLength(text, app.unitSystem);
     if (parsed === null || Math.abs(parsed) < 1e-6) {
-      app.flash('Enter a bulge distance like 12" or 1\'.');
+      app.flash(
+        app.unitSystem === 'metric'
+          ? 'Enter a bulge distance like 30 cm or 1 m.'
+          : 'Enter a bulge distance like 12" or 1\'.',
+      );
       return false;
     }
     const info = this.bulgeAt(app, anchor, this.chord);

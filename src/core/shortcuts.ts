@@ -19,6 +19,7 @@ export const TOOL_SHORTCUTS: Record<string, string> = {
   v: 'bevel',
   b: 'paint',
   t: 'tape',
+  i: 'image',
 };
 
 /** Shortcuts kept free for planned tools, as [key, shiftKey]. */

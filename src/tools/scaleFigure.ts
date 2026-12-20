@@ -6,7 +6,7 @@ export class ScaleFigureTool implements Tool {
   readonly name = 'Place Scale Figure';
   readonly measurementLabel = null;
   readonly hint =
-    'Move over the model or ground, then click to place the 6 ft scale figure. Esc cancels.';
+    'Move over the model or ground, then click to place the scale figure (6 ft or 1.83 m). Esc cancels.';
 
   onMove(app: App): void {
     const snap = app.snap();

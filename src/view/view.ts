@@ -132,8 +132,9 @@ export class View {
   private readonly textureHandleDots: THREE.Points;
   private readonly pivotMarker: THREE.Group;
   private readonly scaleFigure: THREE.Group;
-  private readonly gridFeet = new THREE.Group();
-  private readonly gridInches = new THREE.Group();
+  private readonly gridGroup = new THREE.Group();
+  private gridThemeLines: Array<{ material: THREE.LineBasicMaterial; light: number; dark: number }> = [];
+  private gridSpacing = GRID_STEP;
   private readonly themeLines: Array<{ material: THREE.LineBasicMaterial; light: number; dark: number }> = [];
   private theme: ViewTheme = 'light';
   private solidEdgePositions: Float32Array | null = null;
@@ -452,46 +453,9 @@ export class View {
   }
 
   private buildGuides(): void {
-    const ext = 30 * GRID_STEP; // 30 feet each way
-    const makeLines = (arr: number[], light: number, dark: number) => {
-      const g = new THREE.BufferGeometry();
-      g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(arr), 3));
-      const material = new THREE.LineBasicMaterial({ color: light });
-      this.themeLines.push({ material, light, dark });
-      const obj = new THREE.LineSegments(g, material);
-      obj.frustumCulled = false;
-      return obj;
-    };
-    const makeGrid = (unit: GridUnit): THREE.Group => {
-      const step = gridStep(unit);
-      const count = Math.round(ext / step);
-      const fine: number[] = [];
-      const minor: number[] = [];
-      const major: number[] = [];
-      for (let i = -count; i <= count; i++) {
-        if (i === 0) continue;
-        const c = i * step;
-        let target: number[];
-        if (unit === 'inches') {
-          if (i % 120 === 0) target = major;
-          else if (i % 12 === 0) target = minor;
-          else target = fine;
-        } else {
-          target = i % 10 === 0 ? major : minor;
-        }
-        target.push(-ext, c, 0, ext, c, 0);
-        target.push(c, -ext, 0, c, ext, 0);
-      }
-      const grid = new THREE.Group();
-      if (fine.length > 0) grid.add(makeLines(fine, 0xe4e9f0, 0x2a3441));
-      grid.add(makeLines(minor, 0xd6dde7, 0x34404f));
-      grid.add(makeLines(major, 0xbac5d4, 0x4b5b6e));
-      return grid;
-    };
-    this.gridFeet.add(makeGrid('feet'));
-    this.gridInches.add(makeGrid('inches'));
-    this.gridInches.visible = false;
-    this.scene.add(this.gridFeet, this.gridInches);
+    const ext = 30 * GRID_STEP; // 30 feet each way for the axis lines
+    this.scene.add(this.gridGroup);
+    this.rebuildGrid(this.gridSpacing);
 
     const axes = new THREE.Group();
     const axis = (x: number, y: number, z: number, light: number, dark: number, opacity: number) => {
@@ -512,10 +476,57 @@ export class View {
     this.scene.add(axes);
   }
 
+  /** Build grid lines for a spacing in inches. Every tenth line is stronger. */
+  private rebuildGrid(step: number): void {
+    for (const child of [...this.gridGroup.children]) {
+      if (child instanceof THREE.LineSegments) {
+        child.geometry.dispose();
+        (child.material as THREE.Material).dispose();
+      }
+      this.gridGroup.remove(child);
+    }
+    for (const entry of this.gridThemeLines) {
+      const index = this.themeLines.indexOf(entry);
+      if (index >= 0) this.themeLines.splice(index, 1);
+    }
+    this.gridThemeLines = [];
+    const makeLines = (arr: number[], light: number, dark: number) => {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(arr), 3));
+      const material = new THREE.LineBasicMaterial({ color: this.theme === 'dark' ? dark : light });
+      const entry = { material, light, dark };
+      this.themeLines.push(entry);
+      this.gridThemeLines.push(entry);
+      const obj = new THREE.LineSegments(g, material);
+      obj.frustumCulled = false;
+      return obj;
+    };
+    const count = Math.max(8, Math.min(1200, Math.round(360 / step)));
+    const ext = count * step;
+    const minor: number[] = [];
+    const major: number[] = [];
+    for (let i = -count; i <= count; i++) {
+      if (i === 0) continue;
+      const c = i * step;
+      const target = i % 10 === 0 ? major : minor;
+      target.push(-ext, c, 0, ext, c, 0);
+      target.push(c, -ext, 0, c, ext, 0);
+    }
+    if (minor.length > 0) this.gridGroup.add(makeLines(minor, 0xd6dde7, 0x34404f));
+    if (major.length > 0) this.gridGroup.add(makeLines(major, 0xbac5d4, 0x4b5b6e));
+  }
+
+  /** Set the grid line spacing in model inches. */
+  setGridSpacing(step: number): void {
+    if (!Number.isFinite(step) || step <= 0) return;
+    if (Math.abs(step - this.gridSpacing) < 1e-9) return;
+    this.gridSpacing = step;
+    this.rebuildGrid(step);
+  }
+
   /** Show the grid for the chosen unit: feet or inches. */
   setGridUnit(unit: GridUnit): void {
-    this.gridFeet.visible = unit === 'feet';
-    this.gridInches.visible = unit === 'inches';
+    this.setGridSpacing(gridStep(unit));
   }
 
   /** Switch the scene background and line colors between light and dark. */
@@ -718,7 +729,7 @@ export class View {
         }
         const front = new THREE.Mesh(geometry, entry.material);
         front.frustumCulled = false;
-        if (entry.material.transparent) {
+        if (entry.material.transparent || (entry.kind === 'texture' && entry.doubleSided)) {
           this.texturedGroup.add(front);
           this.texturedMeshes.push({ front, back: null, geometry });
         } else {

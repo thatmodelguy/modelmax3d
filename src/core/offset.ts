@@ -286,16 +286,21 @@ function makeFaceTarget(model: Model, faceId: number): OffsetTarget | null {
       }
 
       const loop = targetFace.loops[0];
-      if (!loop || off3.length !== loop.length) return false;
-      for (let i = 0; i < loop.length; i++) {
-        const v = m.vertices.get(loop[i]);
-        if (!v) return false;
-        const p = off3[i];
-        v.x = p.x;
-        v.y = p.y;
-        v.z = p.z;
-      }
-      return true;
+      if (!loop || loop.length < 3) return false;
+      const outerIds = off3.map((p) => vertexNearOrAdd(m, p));
+      if (new Set(outerIds).size < 3) return false;
+      // Keep the original face and its edges fixed. Add a coplanar ring
+      // outside it so neighbouring faces keep their corners.
+      const ringId = m.addFace(
+        [outerIds, [...loop].reverse()],
+        targetFace.smooth,
+        targetFace.smoothness,
+        targetFace.materialId,
+        targetFace.uvTransform ?? null,
+        targetFace.uvProjected === true,
+        targetFace.uvAuto === true,
+      );
+      return m.faces.has(ringId);
     },
   };
 }

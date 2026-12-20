@@ -33,6 +33,7 @@ export class PushPullTool implements Tool {
   readonly name = 'Push/Pull';
   readonly measurementLabel = 'Distance';
   readonly placeholder = '12" or -6"';
+  readonly metricPlaceholder = '30 cm or -15 cm';
   readonly hint =
     'Click a face, move the mouse to push or pull it, then click again (or drag the face). Hover over other geometry to snap to its height or plane. Double-click a face to repeat the last distance. Hold or tap Ctrl (or Alt) to keep the original face when pulling out; tap again to turn it off. Esc cancels.';
 
@@ -141,7 +142,8 @@ export class PushPullTool implements Tool {
       return;
     }
     const key = `${eff.toFixed(4)}|${copy ? 1 : 0}`;
-    const baseText = copy ? `${formatLength(eff, 2)} · copy` : formatLength(eff, 2);
+    const lengthText = formatLength(eff, 2, app.unitSystem);
+    const baseText = copy ? `${lengthText} · copy` : lengthText;
     const text = snapped ? `${baseText} · snap` : baseText;
     if (key === this.previewKey) {
       // Same shape: only move the tip with the cursor.
@@ -227,9 +229,13 @@ export class PushPullTool implements Tool {
 
   onSubmit(app: App, text: string): boolean {
     if (!this.drag) return false;
-    const len = parseLength(text);
+    const len = parseLength(text, app.unitSystem);
     if (len === null) {
-      app.flash('Enter a distance like 12" or -6".');
+      app.flash(
+        app.unitSystem === 'metric'
+          ? 'Enter a distance like 30 cm or -15 cm.'
+          : 'Enter a distance like 12" or -6".',
+      );
       return false;
     }
     if (Math.abs(len) < 1e-6) return false;

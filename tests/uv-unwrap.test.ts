@@ -6,6 +6,7 @@ import { ModelIndex } from '../src/core/indexing';
 import { skpUvBasis, unmapPlanePoint } from '../src/core/meshGeometry';
 import { addBox } from '../src/core/ops';
 import { assignAutoPaintedUvs, type AutoUvOptions } from '../src/core/uvUnwrap';
+import pillarWallFixture from './fixtures/notched-pillar-wall.json?raw';
 
 function autoOptions(): AutoUvOptions {
   return {
@@ -60,7 +61,71 @@ function buildCylinderPatch(segments: number, rows: number): Model {
   return model;
 }
 
+function loadNotchedPillarWall(): Model {
+  const data = JSON.parse(pillarWallFixture) as {
+    vertices: [number, number, number][];
+    faces: Array<{ loops: number[][] }>;
+  };
+  const model = new Model();
+  const ids = data.vertices.map(([x, y, z]) => model.addVertex({ x, y, z }));
+  for (const face of data.faces) {
+    model.addFace(
+      face.loops.map((loop) => loop.map((i) => ids[i])),
+      true,
+      1,
+      'tex',
+    );
+  }
+  return model;
+}
+
 describe('automatic painted UVs', () => {
+  it('keeps the notched pillar wall free of stretched, flipped, or split UVs', () => {
+    const model = loadNotchedPillarWall();
+    const index = new ModelIndex(model);
+    const changed = assignAutoPaintedUvs(model, index, {
+      ...autoOptions(),
+      onlyFaces: new Set([1]),
+    });
+    expect(changed).toHaveLength(96);
+    for (const id of changed) {
+      const face = model.faces.get(id)!;
+      expect(face.uvAuto).toBe(true);
+      expect(face.uvTransform).toHaveLength(9);
+      const t = face.uvTransform!;
+      expect(t.every(Number.isFinite)).toBe(true);
+      const a = t[0];
+      const b = t[1];
+      const c = t[3];
+      const d = t[4];
+      const det = a * d - b * c;
+      const trace = a * a + b * b + c * c + d * d;
+      const spread = Math.sqrt(Math.max(0, trace * trace - 4 * det * det));
+      const sMax = Math.sqrt((trace + spread) / 2);
+      const sMin = Math.sqrt(Math.max(0, (trace - spread) / 2));
+      expect(det).toBeGreaterThan(0);
+      expect(sMax).toBeLessThan(1.3);
+      expect(sMin).toBeGreaterThan(0.95);
+    }
+    // Shared edges agree except the two cut-seam edges. Small fit differences
+    // from the per-face affine transforms are fine; large jumps are not.
+    let sharedEdges = 0;
+    let largeJumps = 0;
+    for (const edge of index.edgeList) {
+      if (edge.faces.length !== 2) continue;
+      sharedEdges++;
+      let maxJump = 0;
+      for (const vid of [edge.a, edge.b]) {
+        const a = texturePointAt(model, index, edge.faces[0], vid);
+        const b = texturePointAt(model, index, edge.faces[1], vid);
+        maxJump = Math.max(maxJump, Math.hypot(a.x - b.x, a.y - b.y));
+      }
+      if (maxJump > 5) largeJumps++;
+    }
+    expect(sharedEdges).toBe(144);
+    expect(largeJumps).toBeLessThanOrEqual(2);
+  });
+
   it('unwraps a curved open cylinder patch continuously', () => {
     const model = buildCylinderPatch(8, 2);
     const index = new ModelIndex(model);

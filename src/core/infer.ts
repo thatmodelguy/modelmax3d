@@ -67,6 +67,8 @@ export function isKeyPointSnap(kind: SnapKind): boolean {
 export interface SnapOptions {
   /** Snap points on the drawing plane to the grid instead of geometry. */
   gridSnap?: boolean;
+  /** Grid spacing in inches. Wins over gridUnit when given. */
+  gridStep?: number;
   /** Grid spacing unit. Defaults to feet. */
   gridUnit?: GridUnit;
 }
@@ -433,7 +435,8 @@ export function inferSnap(
   const hitT = hit ? hit.t : null;
 
   if (options.gridSnap) {
-    const grid = gridSnapResult(index, camera, vp, ray, hit, gridStep(options.gridUnit ?? 'feet'));
+    const step = options.gridStep ?? gridStep(options.gridUnit ?? 'feet');
+    const grid = gridSnapResult(index, camera, vp, ray, hit, step);
     if (grid) return grid;
   }
 

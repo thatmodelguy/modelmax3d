@@ -28,6 +28,7 @@ export abstract class TransformTool implements Tool {
   abstract readonly name: string;
   abstract readonly measurementLabel: string;
   abstract readonly placeholder: string;
+  readonly metricPlaceholder?: string;
   abstract readonly hint: string;
 
   protected readonly preview = new GhostPreview();

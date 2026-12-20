@@ -35,7 +35,11 @@ export class TapeMeasureTool implements Tool {
     app.view.setPreviewLines([this.start.x, this.start.y, this.start.z, this.end.x, this.end.y, this.end.z]);
     const mid = this.start.clone().add(this.end).multiplyScalar(0.5);
     const screen = projectToScreen(mid, app.localCamera, app.vp);
-    app.showTipAt(formatLength(this.start.distanceTo(this.end), 2), screen.x, screen.y);
+    app.showTipAt(
+      formatLength(this.start.distanceTo(this.end), 2, app.unitSystem),
+      screen.x,
+      screen.y,
+    );
   }
 
   onMove(app: App): void {
@@ -53,7 +57,7 @@ export class TapeMeasureTool implements Tool {
       return;
     }
     app.view.setPreviewLines([this.start.x, this.start.y, this.start.z, snap.point.x, snap.point.y, snap.point.z]);
-    app.showTip(formatLength(this.start.distanceTo(snap.point), 2));
+    app.showTip(formatLength(this.start.distanceTo(snap.point), 2, app.unitSystem));
   }
 
   onPointerDown(app: App): void {

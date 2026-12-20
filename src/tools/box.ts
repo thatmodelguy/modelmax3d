@@ -35,6 +35,7 @@ export class BoxTool implements Tool {
   readonly name = 'Box';
   readonly measurementLabel = 'Size';
   readonly placeholder = '24, 36';
+  readonly metricPlaceholder = '60, 90';
   readonly hint =
     'Click a corner, then click the opposite corner to draw a rectangle. Arrow keys lock the drawing plane (Right: Y-Z, Left: X-Z, Up/Down: X-Y). Use Push/Pull afterward to give it height. Or type sizes like 24,36 and press Enter.';
 
@@ -143,7 +144,9 @@ export class BoxTool implements Tool {
     app.showSnap(res.snap);
     this.previewRect(app, res.anchor, res.w, res.d);
     if (Math.abs(res.w) >= 1e-4 && Math.abs(res.d) >= 1e-4) {
-      app.showTip(`${formatLength(Math.abs(res.w), 2)} × ${formatLength(Math.abs(res.d), 2)}`);
+      app.showTip(
+        `${formatLength(Math.abs(res.w), 2, app.unitSystem)} × ${formatLength(Math.abs(res.d), 2, app.unitSystem)}`,
+      );
     } else {
       app.hideTip();
     }
@@ -188,9 +191,13 @@ export class BoxTool implements Tool {
   onSubmit(app: App, text: string): boolean {
     const anchor = this.currentAnchor();
     if (this.stage === 'idle' || !anchor) return false;
-    const vals = parseLengthList(text);
+    const vals = parseLengthList(text, app.unitSystem);
     if (!vals || vals.length === 0 || vals.length > 2) {
-      app.flash('Enter sizes like 24,36 (width, depth).');
+      app.flash(
+        app.unitSystem === 'metric'
+          ? 'Enter sizes like 60, 90 (width, depth).'
+          : 'Enter sizes like 24,36 (width, depth).',
+      );
       return false;
     }
     if (vals.some((v) => Math.abs(v) < 1e-6)) {

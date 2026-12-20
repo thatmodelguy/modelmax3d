@@ -143,6 +143,13 @@
             <path d="M12 5v14M3 12h18" />
           </svg>
         </button>
+        <button type="button" data-tool="image" data-tooltip="Import Image (I)" aria-label="Import Image (I)">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3" y="4.5" width="18" height="15" rx="1.5" />
+            <circle cx="8.5" cy="9.5" r="1.6" />
+            <path d="m4 17 5.5-5.5 4 4 2.5-2.5 4 4" />
+          </svg>
+        </button>
       </nav>
 
       <header id="toolbar">
@@ -234,26 +241,48 @@
           </label>
           <button type="button" class="pivot-pick-btn hidden" id="scalePickPivot">Pick Pivot</button>
         </div>
-        <div class="tool-group">
-          <button type="button" id="gridSnapBtn" title="Snap to Grid (G)" aria-pressed="false">Snap Grid</button>
-          <label class="tool-field" title="Grid spacing">
-            Grid
-            <select id="gridUnit" aria-label="Grid spacing">
-              <option value="feet">Feet</option>
-              <option value="inches">Inches</option>
+        <div class="tool-group tool-options hidden" id="imageOptions">
+          <label class="tool-field" title="How the image plane is turned when placed">
+            Plane
+            <select id="imageOrientation" aria-label="Image plane orientation">
+              <option value="vertical-xz">Vertical (XZ)</option>
+              <option value="vertical-yz">Vertical (YZ)</option>
+              <option value="flat">Flat (XY)</option>
+              <option value="face">Match hovered face</option>
             </select>
           </label>
+          <label class="tool-field" id="imageWidthField" title="Image plane width; height follows the image aspect ratio">
+            Width
+            <input id="imageWidth" type="number" min="0.01" max="10000" step="0.1" value="48" aria-label="Image plane width" />
+            <span id="imageWidthUnit">in</span>
+          </label>
+          <label class="tool-field slider-field" title="Opacity of the image plane">
+            Opacity
+            <input id="imageOpacity" type="range" min="10" max="100" step="5" value="100" aria-label="Image plane opacity percent" />
+            <span id="imageOpacityValue" class="slider-value">100%</span>
+          </label>
+          <label class="tool-check" title="Make transparent pixels invisible for a PNG cutout">
+            <input id="imageCutout" type="checkbox" /> Cutout (alpha)
+          </label>
+        </div>
+        <div class="tool-group">
+          <button type="button" id="gridSnapBtn" title="Snap to Grid (G)" aria-pressed="false">Snap Grid</button>
+          <span class="tool-field" title="Grid spacing; change it in Settings">
+            Grid
+            <button type="button" id="gridSpacingBtn" class="grid-spacing-btn" title="Change grid spacing in Settings" aria-haspopup="dialog">1'</button>
+          </span>
         </div>
         <div class="divider"></div>
         <div class="tool-group">
-          <button type="button" id="scaleFigureBtn" title="Show or hide the 6 ft scale figure" aria-pressed="false">Scale Figure</button>
-          <button type="button" id="placeFigureBtn" title="Click the model or ground to move the 6 ft scale figure" aria-pressed="false">Place Figure</button>
+          <button type="button" id="scaleFigureBtn" title="Show or hide the 6 ft (1.83 m) scale figure" aria-pressed="false">Scale Figure</button>
+          <button type="button" id="placeFigureBtn" title="Click the model or ground to move the 6 ft (1.83 m) scale figure" aria-pressed="false">Place Figure</button>
         </div>
         <div class="divider"></div>
         <div class="tool-group">
           <button type="button" id="groupsPanelBtn" title="Open groups panel" aria-pressed="false">Groups</button>
           <button type="button" id="texturePanelBtn" title="Open texture palette" aria-pressed="false">Textures</button>
           <button type="button" id="themeBtn" title="Toggle dark theme" aria-pressed="false">Dark Mode</button>
+          <button type="button" id="settingsBtn" title="Open settings for units, grid, and texture sizes" aria-haspopup="dialog">Settings</button>
         </div>
         <div class="divider"></div>
         <div class="tool-group">
@@ -269,6 +298,8 @@
         </div>
         <div class="divider"></div>
         <div class="tool-group">
+          <button type="button" id="importImageBtn" title="Import an image onto a flat reference plane">Import Image</button>
+          <input id="imageFileInput" class="hidden" type="file" accept="image/*" />
           <button type="button" id="importSkpBtn" title="Import a SketchUp model (.skp or .skb)">Import SKP</button>
           <input id="skpFileInput" class="hidden" type="file" accept=".skp,.skb" />
         </div>
@@ -347,13 +378,13 @@
         <div id="windowTarget" class="window-target"></div>
         <div class="window-section-head">Frame</div>
         <div class="window-fields">
-          <label title="Border thickness in the face plane">Width (in)
+          <label title="Border thickness in the face plane">Width (<span class="window-unit">in</span>)
             <input id="windowFrameWidth" type="number" step="any" min="0.01" />
           </label>
-          <label title="Extrusion depth along the face normal">Depth (in)
+          <label title="Extrusion depth along the face normal">Depth (<span class="window-unit">in</span>)
             <input id="windowFrameDepth" type="number" step="any" min="0.01" />
           </label>
-          <label title="Offset along the face normal">Offset (in)
+          <label title="Offset along the face normal">Offset (<span class="window-unit">in</span>)
             <input id="windowFrameOffset" type="number" step="any" />
           </label>
         </div>
@@ -361,10 +392,10 @@
           <input id="windowIncludeSash" type="checkbox" checked /> Include sash
         </label>
         <div class="window-fields">
-          <label title="Inner sash border thickness">Sash width (in)
+          <label title="Inner sash border thickness">Sash width (<span class="window-unit">in</span>)
             <input id="windowSashWidth" type="number" step="any" min="0.01" />
           </label>
-          <label title="Inner sash depth">Sash depth (in)
+          <label title="Inner sash depth">Sash depth (<span class="window-unit">in</span>)
             <input id="windowSashDepth" type="number" step="any" min="0.01" />
           </label>
         </div>
@@ -376,26 +407,26 @@
           <label title="Number of pane columns">Columns
             <input id="windowCols" type="number" step="1" min="1" max="20" />
           </label>
-          <label title="Width of muntins and mullions">Muntin width (in)
+          <label title="Width of muntins and mullions">Muntin width (<span class="window-unit">in</span>)
             <input id="windowMuntinWidth" type="number" step="any" min="0" />
           </label>
-          <label title="Depth of muntins and mullions">Muntin depth (in)
+          <label title="Depth of muntins and mullions">Muntin depth (<span class="window-unit">in</span>)
             <input id="windowMuntinDepth" type="number" step="any" min="0.01" />
           </label>
         </div>
         <div class="window-section-head">Glazing</div>
         <div class="window-fields">
-          <label title="Glass pane thickness">Glass thickness (in)
+          <label title="Glass pane thickness">Glass thickness (<span class="window-unit">in</span>)
             <input id="windowGlassThickness" type="number" step="any" min="0.001" />
           </label>
-          <label title="Glass shift along the face normal">Glass inset (in)
+          <label title="Glass shift along the face normal">Glass inset (<span class="window-unit">in</span>)
             <input id="windowGlassInset" type="number" step="any" />
           </label>
         </div>
         <label class="window-check">
           <input id="windowCutOpening" type="checkbox" checked /> Cut wall opening
         </label>
-        <label class="window-check" title="Also cut a matching hole in a parallel back wall face and add four inner reveal faces when the wall is within 24 in thick">
+        <label class="window-check" title="Also cut a matching hole in a parallel back wall face and add four inner reveal faces when the wall is within 24 in (61 cm) thick">
           <input id="windowCutThrough" type="checkbox" /> Cut through thin wall
         </label>
         <div class="window-actions">
@@ -419,7 +450,7 @@
             brick_color.png, brick_normal.png, brick_roughness.png, brick_metalness.png,
             brick_ao.png, and brick_height.png. You can correct them below. Type a category name
             such as Wood, Metal, Brick, or Tile. A new name makes a new category. Set the tile size
-            in inches or feet.
+            in the current length units.
           </p>
           <datalist id="importCategoryOptions"></datalist>
           <div id="importSets" class="import-sets"></div>
@@ -550,6 +581,57 @@
           <div class="modal-actions">
             <button type="button" id="replaceCancel">Cancel</button>
             <button type="button" id="replaceConfirm" class="primary">Replace</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="settingsDialog" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Settings">
+        <div class="modal-card modal-small settings-card">
+          <div class="modal-head">
+            <strong>Settings</strong>
+            <button type="button" id="settingsClose" title="Close" aria-label="Close">&times;</button>
+          </div>
+          <div class="settings-section">
+            <div class="settings-section-title">Units</div>
+            <label class="edit-field">Unit system
+              <select id="settingsUnits">
+                <option value="imperial">Imperial (feet &amp; inches)</option>
+                <option value="metric">Metric (centimeters &amp; meters)</option>
+              </select>
+            </label>
+            <p class="import-help">Changes how lengths, grid spacing, and texture tile sizes are shown and typed. The model keeps its size.</p>
+          </div>
+          <div class="settings-section">
+            <div class="settings-section-title">Grid</div>
+            <div class="settings-row">
+              <label>Grid spacing
+                <input id="settingsGridValue" type="number" step="0.1" />
+              </label>
+              <label>Unit
+                <select id="settingsGridUnit"></select>
+              </label>
+            </div>
+            <p class="import-help">Sets the distance between grid lines and Snap Grid steps.</p>
+          </div>
+          <div class="settings-section">
+            <div class="settings-section-title">Textures</div>
+            <div class="settings-row settings-row-tile">
+              <label>Default width
+                <input id="settingsTileWidth" type="number" step="0.1" />
+              </label>
+              <label>Default height
+                <input id="settingsTileHeight" type="number" step="0.1" />
+              </label>
+              <label>Unit
+                <select id="settingsTileUnit"></select>
+              </label>
+            </div>
+            <p class="import-help">New textures start with this tile size. Right-click a texture in the Texture Palette to change its tile size.</p>
+          </div>
+          <div id="settingsError" class="texture-error"></div>
+          <div class="modal-actions">
+            <button type="button" id="settingsCancel">Close</button>
+            <button type="button" id="settingsApply" class="primary">Apply</button>
           </div>
         </div>
       </div>

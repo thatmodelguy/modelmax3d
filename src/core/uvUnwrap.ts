@@ -410,6 +410,320 @@ interface PatchResult {
   uv: Map<number, Vec2>;
 }
 
+interface TriangleQuality {
+  flips: number;
+  minRatio: number;
+  maxRatio: number;
+}
+
+function triangleQuality(
+  cutPos: Vector3[],
+  triangles: CutTriangle[],
+  uv: Map<number, Vec2>,
+): TriangleQuality | null {
+  let positive = 0;
+  let negative = 0;
+  let minRatio = Infinity;
+  let maxRatio = 0;
+  for (const tri of triangles) {
+    const id = [tri.a, tri.b, tri.c];
+    const p = id.map((v) => uv.get(v));
+    if (p.some((point) => !point)) return null;
+    const q0 = cutPos[tri.a];
+    const q1 = cutPos[tri.b];
+    const q2 = cutPos[tri.c];
+    const e1x = q1.x - q0.x;
+    const e1y = q1.y - q0.y;
+    const e1z = q1.z - q0.z;
+    const e2x = q2.x - q0.x;
+    const e2y = q2.y - q0.y;
+    const e2z = q2.z - q0.z;
+    const cross3 = Math.hypot(
+      e1y * e2z - e1z * e2y,
+      e1z * e2x - e1x * e2z,
+      e1x * e2y - e1y * e2x,
+    );
+    const maxEdge = Math.max(
+      cutPos[tri.a].distanceTo(cutPos[tri.b]),
+      cutPos[tri.b].distanceTo(cutPos[tri.c]),
+      cutPos[tri.c].distanceTo(cutPos[tri.a]),
+    );
+    if (cross3 < 1e-9 * maxEdge * maxEdge) continue;
+    const area =
+      (p[1]!.x - p[0]!.x) * (p[2]!.y - p[0]!.y) -
+      (p[1]!.y - p[0]!.y) * (p[2]!.x - p[0]!.x);
+    const uvEdges = [
+      Math.hypot(p[1]!.x - p[0]!.x, p[1]!.y - p[0]!.y),
+      Math.hypot(p[2]!.x - p[1]!.x, p[2]!.y - p[1]!.y),
+      Math.hypot(p[0]!.x - p[2]!.x, p[0]!.y - p[2]!.y),
+    ];
+    const maxUvEdge = Math.max(...uvEdges);
+    const areaTol = 1e-12 * maxUvEdge * maxUvEdge;
+    if (area > areaTol) positive++;
+    else if (area < -areaTol) negative++;
+    for (let e = 0; e < 3; e++) {
+      const i = id[e];
+      const j = id[(e + 1) % 3];
+      const len3 = cutPos[i].distanceTo(cutPos[j]);
+      if (len3 < 1e-12) continue;
+      const ratio = uvEdges[e] / len3;
+      if (ratio < minRatio) minRatio = ratio;
+      if (ratio > maxRatio) maxRatio = ratio;
+    }
+  }
+  return {
+    flips: Math.min(positive, negative),
+    minRatio: minRatio === Infinity ? 1 : minRatio,
+    maxRatio: maxRatio === 0 ? 1 : maxRatio,
+  };
+}
+
+function smallestEigenvector(values: number[]): Vector3 {
+  const a = [
+    [values[0], values[1], values[2]],
+    [values[3], values[4], values[5]],
+    [values[6], values[7], values[8]],
+  ];
+  const v = [
+    [1, 0, 0],
+    [0, 1, 0],
+    [0, 0, 1],
+  ];
+  for (let sweep = 0; sweep < 32; sweep++) {
+    let p = 0;
+    let q = 1;
+    let max = Math.abs(a[0][1]);
+    if (Math.abs(a[0][2]) > max) {
+      max = Math.abs(a[0][2]);
+      p = 0;
+      q = 2;
+    }
+    if (Math.abs(a[1][2]) > max) {
+      max = Math.abs(a[1][2]);
+      p = 1;
+      q = 2;
+    }
+    if (max < 1e-12) break;
+    const app = a[p][p];
+    const aqq = a[q][q];
+    const apq = a[p][q];
+    const phi = 0.5 * Math.atan2(2 * apq, aqq - app);
+    const c = Math.cos(phi);
+    const s = Math.sin(phi);
+    for (let k = 0; k < 3; k++) {
+      if (k === p || k === q) continue;
+      const akp = a[k][p];
+      const akq = a[k][q];
+      a[k][p] = c * akp - s * akq;
+      a[p][k] = a[k][p];
+      a[k][q] = s * akp + c * akq;
+      a[q][k] = a[k][q];
+    }
+    a[p][p] = c * c * app - 2 * s * c * apq + s * s * aqq;
+    a[q][q] = s * s * app + 2 * s * c * apq + c * c * aqq;
+    a[p][q] = 0;
+    a[q][p] = 0;
+    for (let k = 0; k < 3; k++) {
+      const vkp = v[k][p];
+      const vkq = v[k][q];
+      v[k][p] = c * vkp - s * vkq;
+      v[k][q] = s * vkp + c * vkq;
+    }
+  }
+  let index = 0;
+  if (a[1][1] < a[index][index]) index = 1;
+  if (a[2][2] < a[index][index]) index = 2;
+  const result = new Vector3(v[0][index], v[1][index], v[2][index]);
+  return result.lengthSq() > 1e-20 ? result.normalize() : new Vector3(0, 0, 1);
+}
+
+function fitCircle2D(points: Vec2[]): Vec2 | null {
+  let sxx = 0;
+  let sxy = 0;
+  let sx = 0;
+  let syy = 0;
+  let sy = 0;
+  let count = 0;
+  let sxz = 0;
+  let syz = 0;
+  let sz = 0;
+  for (const point of points) {
+    const z = point.x * point.x + point.y * point.y;
+    sxx += point.x * point.x;
+    sxy += point.x * point.y;
+    sx += point.x;
+    syy += point.y * point.y;
+    sy += point.y;
+    sxz += point.x * z;
+    syz += point.y * z;
+    sz += z;
+    count++;
+  }
+  if (count < 3) return null;
+  const det3 = (m: number[][]): number =>
+    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
+    m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+    m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+  const matrix = [
+    [sxx, sxy, sx],
+    [sxy, syy, sy],
+    [sx, sy, count],
+  ];
+  const det = det3(matrix);
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-12) return null;
+  const detA = det3([
+    [sxz, sxy, sx],
+    [syz, syy, sy],
+    [sz, sy, count],
+  ]);
+  const detB = det3([
+    [sxx, sxz, sx],
+    [sxy, syz, sy],
+    [sx, sz, count],
+  ]);
+  return { x: detA / (2 * det), y: detB / (2 * det) };
+}
+
+// Unroll a tube-like patch around the axis found from its face normals.
+// Harmonic unwrap can fold when a notched boundary adds extra corners.
+function unwrapTubePatch(
+  model: Model,
+  index: ModelIndex,
+  comp: number[],
+  cutPos: Vector3[],
+  triangles: CutTriangle[],
+  boundaryLoops: number[][],
+  boundaryLoop: number[],
+  corners: number[],
+  seamCutIds: ReadonlySet<number>,
+  allCutVertices: Set<number>,
+  width: number,
+): Map<number, Vec2> | null {
+  const normals: Vector3[] = [];
+  for (const id of comp) {
+    const info = index.faces.get(id);
+    if (info) normals.push(info.normal);
+  }
+  const meanNormal = new Vector3();
+  for (const normal of normals) meanNormal.add(normal);
+  if (normals.length > 0) meanNormal.multiplyScalar(1 / normals.length);
+  const cov = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+  for (const normal of normals) {
+    const dx = normal.x - meanNormal.x;
+    const dy = normal.y - meanNormal.y;
+    const dz = normal.z - meanNormal.z;
+    cov[0] += dx * dx;
+    cov[1] += dx * dy;
+    cov[2] += dx * dz;
+    cov[3] += dy * dx;
+    cov[4] += dy * dy;
+    cov[5] += dy * dz;
+    cov[6] += dz * dx;
+    cov[7] += dz * dy;
+    cov[8] += dz * dz;
+  }
+  const axis = smallestEigenvector(cov);
+  const helper =
+    Math.abs(axis.x) < 0.9 ? new Vector3(1, 0, 0) : new Vector3(0, 1, 0);
+  const basisU = new Vector3().crossVectors(axis, helper).normalize();
+  const basisV = new Vector3().crossVectors(axis, basisU).normalize();
+  let centerU = 0;
+  let centerV = 0;
+  let centerCount = 0;
+  for (const loop of boundaryLoops) {
+    const pts = loop.map((id) => {
+      const p = model.position(id);
+      return { x: p.dot(basisU), y: p.dot(basisV) };
+    });
+    const center = fitCircle2D(pts);
+    if (center) {
+      centerU += center.x;
+      centerV += center.y;
+      centerCount++;
+    }
+  }
+  if (centerCount === 0) {
+    const average = new Vector3();
+    for (const id of allCutVertices) average.add(cutPos[id]);
+    average.multiplyScalar(1 / Math.max(allCutVertices.size, 1));
+    centerU = average.dot(basisU);
+    centerV = average.dot(basisV);
+    centerCount = 1;
+  }
+  const origin = new Vector3()
+    .addScaledVector(basisU, centerU / centerCount)
+    .addScaledVector(basisV, centerV / centerCount);
+  const seamPoint = cutPos[boundaryLoop[corners[0]]];
+  const seamRadial = seamPoint.clone().sub(origin);
+  seamRadial.addScaledVector(axis, -seamRadial.dot(axis));
+  if (seamRadial.lengthSq() < 1e-12) {
+    seamRadial.copy(cutPos[boundaryLoop[corners[2]]]).sub(origin);
+    seamRadial.addScaledVector(axis, -seamRadial.dot(axis));
+  }
+  if (seamRadial.lengthSq() <= 1e-12) return null;
+  const thetaStart = Math.atan2(seamRadial.dot(basisV), seamRadial.dot(basisU));
+  const scaleU = width / (2 * Math.PI);
+  const delta = new Map<number, number>();
+  for (const id of allCutVertices) {
+    const rel = cutPos[id].clone().sub(origin);
+    const radial = rel.clone().addScaledVector(axis, -rel.dot(axis));
+    const phi = Math.atan2(radial.dot(basisV), radial.dot(basisU));
+    let d = phi - thetaStart;
+    d = ((d % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+    delta.set(id, d);
+  }
+  const adjacency = new Map<number, Set<number>>();
+  for (const tri of triangles) {
+    const ids = [tri.a, tri.b, tri.c];
+    for (let e = 0; e < 3; e++) {
+      const a = ids[e];
+      const b = ids[(e + 1) % 3];
+      let la = adjacency.get(a);
+      if (!la) {
+        la = new Set();
+        adjacency.set(a, la);
+      }
+      la.add(b);
+      let lb = adjacency.get(b);
+      if (!lb) {
+        lb = new Set();
+        adjacency.set(b, lb);
+      }
+      lb.add(a);
+    }
+  }
+  const candidate = new Map<number, Vec2>();
+  for (const id of allCutVertices) {
+    const rel = cutPos[id].clone().sub(origin);
+    const axial = rel.dot(axis);
+    const d = delta.get(id)!;
+    let u = d * scaleU;
+    if (seamCutIds.has(id)) {
+      let sum = 0;
+      let count = 0;
+      for (const nb of adjacency.get(id) ?? []) {
+        if (seamCutIds.has(nb)) continue;
+        const dn = delta.get(nb)!;
+        sum += dn > Math.PI ? dn - 2 * Math.PI : dn;
+        count++;
+      }
+      const side = count > 0 ? sum / count : 0;
+      u = side < 0 ? width : 0;
+    }
+    candidate.set(id, { x: u, y: axial });
+  }
+  const quality = triangleQuality(cutPos, triangles, candidate);
+  if (
+    quality &&
+    quality.flips === 0 &&
+    quality.maxRatio <= 3 &&
+    quality.minRatio >= 0.3
+  ) {
+    return candidate;
+  }
+  return null;
+}
+
 function unwrapComponent(
   model: Model,
   index: ModelIndex,
@@ -501,6 +815,8 @@ function unwrapComponent(
   if (boundaryLoops.length === 0) return null;
 
   const seamEdges = new Set<string>();
+  const seamVertices = new Set<number>();
+  const seamCorners: number[] = [];
   for (let li = 1; li < boundaryLoops.length; li++) {
     const sources = boundaryLoops[0];
     const targets = new Set(boundaryLoops[li]);
@@ -525,16 +841,24 @@ function unwrapComponent(
     }
     if (end === null) return null;
     let cur = end;
+    let first = end;
+    seamVertices.add(cur);
     while (true) {
       const prev = parent.get(cur);
-      if (prev === undefined || prev === null) break;
+      if (prev === undefined || prev === null) {
+        first = cur;
+        break;
+      }
       seamEdges.add(edgeKey(prev, cur));
       cur = prev;
+      seamVertices.add(cur);
     }
+    seamCorners.push(first, end);
   }
 
   const cornerCut = new Map<string, number>();
   const cutPos: Vector3[] = [];
+  const cutOriginal: number[] = [];
   const vertexFaces = new Map<number, number[]>();
   for (const faceId of comp) {
     const face = model.faces.get(faceId);
@@ -554,16 +878,17 @@ function unwrapComponent(
     }
   }
 
-  const addCut = (position: Vector3): number => {
+  const addCut = (position: Vector3, originalId: number): number => {
     const id = cutPos.length;
     cutPos.push(position.clone());
+    cutOriginal.push(originalId);
     return id;
   };
 
   if (seamEdges.size === 0) {
     const cutByVertex = new Map<number, number>();
     for (const [vid, faces] of vertexFaces) {
-      const cut = addCut(model.position(vid));
+      const cut = addCut(model.position(vid), vid);
       cutByVertex.set(vid, cut);
       for (const faceId of faces) cornerCut.set(`${faceId}|${vid}`, cut);
     }
@@ -599,7 +924,7 @@ function unwrapComponent(
         const root = find(faceId);
         let cut = rootCut.get(root);
         if (cut === undefined) {
-          cut = addCut(model.position(vid));
+          cut = addCut(model.position(vid), vid);
           rootCut.set(root, cut);
         }
         cornerCut.set(`${faceId}|${vid}`, cut);
@@ -660,7 +985,9 @@ function unwrapComponent(
       const cy = v1z * v2x - v1x * v2z;
       const cz = v1x * v2y - v1y * v2x;
       const crossLen = Math.hypot(cx, cy, cz);
-      if (crossLen < 1e-12) continue;
+      const len1 = Math.hypot(v1x, v1y, v1z);
+      const len2 = Math.hypot(v2x, v2y, v2z);
+      if (crossLen < 1e-12 || crossLen < 1e-9 * len1 * len2) continue;
       const cot = (v1x * v2x + v1y * v2y + v1z * v2z) / crossLen;
       addWeight(i, j, 0.5 * cot);
     }
@@ -830,11 +1157,25 @@ function unwrapComponent(
   const interior: number[] = [];
   for (const v of allCutVertices) if (!boundarySet.has(v)) interior.push(v);
   interior.sort((a, b) => a - b);
+  const seamCutIds = new Set<number>();
+  for (let id = 0; id < cutOriginal.length; id++) {
+    if (seamVertices.has(cutOriginal[id])) seamCutIds.add(id);
+  }
 
-  const uv = new Map<number, Vec2>();
-  for (const [v, p] of boundaryUV) uv.set(v, { x: p.x, y: p.y });
-
-  if (interior.length > 0) {
+  const solveHarmonic = (): Map<number, Vec2> | null => {
+    const result = new Map<number, Vec2>();
+    let avgU = 0;
+    let avgV = 0;
+    for (const [id, point] of boundaryUV) {
+      result.set(id, { x: point.x, y: point.y });
+      avgU += point.x;
+      avgV += point.y;
+    }
+    if (boundaryUV.size > 0) {
+      avgU /= boundaryUV.size;
+      avgV /= boundaryUV.size;
+    }
+    if (interior.length === 0) return result;
     const rowIndex = new Map<number, number>();
     for (let i = 0; i < interior.length; i++) rowIndex.set(interior[i], i);
     const n = interior.length;
@@ -842,26 +1183,15 @@ function unwrapComponent(
     const rows: Array<Array<{ col: number; w: number }>> = Array.from({ length: n }, () => []);
     const rhsU = new Float64Array(n);
     const rhsV = new Float64Array(n);
-    let avgU = 0;
-    let avgV = 0;
-    let boundaryCount = 0;
-    for (const p of boundaryUV.values()) {
-      avgU += p.x;
-      avgV += p.y;
-      boundaryCount++;
-    }
-    avgU /= Math.max(boundaryCount, 1);
-    avgV /= Math.max(boundaryCount, 1);
     for (let r = 0; r < n; r++) {
       const v = interior[r];
       for (const { j, w } of neighbors.get(v) ?? []) {
         const col = rowIndex.get(j);
         if (col === undefined) {
-          const fixed = boundaryUV.get(j);
-          if (fixed) {
-            rhsU[r] += w * fixed.x;
-            rhsV[r] += w * fixed.y;
-          }
+          const point = boundaryUV.get(j);
+          if (!point) return null;
+          rhsU[r] += w * point.x;
+          rhsV[r] += w * point.y;
         } else {
           rows[r].push({ col, w });
         }
@@ -928,8 +1258,86 @@ function unwrapComponent(
     const solvedV = solve(rhsV, avgV);
     if (!solvedU || !solvedV) return null;
     for (let r = 0; r < n; r++) {
-      uv.set(interior[r], { x: solvedU[r], y: solvedV[r] });
+      result.set(interior[r], { x: solvedU[r], y: solvedV[r] });
     }
+    return result;
+  };
+
+  let uv = solveHarmonic();
+  if (!uv) return null;
+  const harmonicQuality = triangleQuality(cutPos, triangles, uv);
+  if (
+    !harmonicQuality ||
+    harmonicQuality.flips > 0 ||
+    harmonicQuality.maxRatio > 4 ||
+    harmonicQuality.minRatio < 0.25
+  ) {
+    let replacement: Map<number, Vec2> | null = null;
+    if (seamCorners.length === 2) {
+      const seamA = model.position(seamCorners[0]);
+      const seamB = model.position(seamCorners[1]);
+      const cornerIndices: number[] = [];
+      for (let i = 0; i < m; i++) {
+        const point = cutPos[boundaryLoop[i]];
+        if (
+          point.distanceToSquared(seamA) < 1e-12 ||
+          point.distanceToSquared(seamB) < 1e-12
+        ) {
+          cornerIndices.push(i);
+        }
+      }
+      if (cornerIndices.length === 4) {
+        const corners = cornerIndices;
+        const startPos = cutPos[boundaryLoop[corners[0]]];
+        const endPos = cutPos[boundaryLoop[corners[2]]];
+        const dir = endPos.clone().sub(startPos);
+        const hasDir = dir.lengthSq() > 1e-12;
+        if (hasDir) dir.normalize();
+        const arcLengths = [0, 0, 0, 0];
+        const sideLengths = [0, 0, 0, 0];
+        for (let k = 0; k < 4; k++) {
+          let i = corners[k];
+          const end = corners[(k + 1) % 4];
+          while (i !== end) {
+            const p0 = cutPos[boundaryLoop[i]];
+            const p1 = cutPos[boundaryLoop[(i + 1) % m]];
+            const len = p0.distanceTo(p1);
+            arcLengths[k] += len;
+            let include = true;
+            if (hasDir && len > 1e-12) {
+              const dot =
+                ((p1.x - p0.x) * dir.x +
+                  (p1.y - p0.y) * dir.y +
+                  (p1.z - p0.z) * dir.z) /
+                len;
+              if (Math.abs(dot) > 0.75) include = false;
+            }
+            if (include) sideLengths[k] += len;
+            i = (i + 1) % m;
+          }
+          if (sideLengths[k] < 1e-9) sideLengths[k] = arcLengths[k];
+        }
+        const width = (sideLengths[0] + sideLengths[2]) / 2;
+        const height = (arcLengths[1] + arcLengths[3]) / 2;
+        if (width > 1e-9 && height > 1e-9) {
+          replacement = unwrapTubePatch(
+            model,
+            index,
+            comp,
+            cutPos,
+            triangles,
+            boundaryLoops,
+            boundaryLoop,
+            corners,
+            seamCutIds,
+            allCutVertices,
+            width,
+          );
+        }
+      }
+    }
+    if (!replacement) return null;
+    uv = replacement;
   }
 
   // Align the patch to the default projection of its first face, without

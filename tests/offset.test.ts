@@ -236,19 +236,24 @@ describe('offset targets', () => {
     expect(hasVertex(m, 44, 44, 48)).toBe(true);
   });
 
-  it('offsets a face outward by moving its boundary vertices', () => {
+  it('offsets a face outward by adding a ring without moving the box corners', () => {
     const m = makeBox();
     const id = topFaceId(m);
+    const before = [...m.vertices.values()].map((v) => ({ id: v.id, x: v.x, y: v.y, z: v.z }));
     const prep = prepareOffset(m, new ModelIndex(m), { faces: [id], edges: [] });
     if (!('target' in prep)) throw new Error('target missing');
     expect(prep.target.apply(m, -4)).toBe(true);
-    expect(m.faces.size).toBe(6);
+    expect(m.faces.size).toBe(7);
     expect(m.looseEdges).toHaveLength(0);
-    expect(manifoldOK(m)).toBe(true);
-    expect(new ModelIndex(m).faces.get(id)!.area).toBeCloseTo(56 * 56, 4);
+    for (const v of before) {
+      expect(m.vertices.get(v.id)).toEqual(v);
+    }
+    const index = new ModelIndex(m);
+    expect(index.faces.get(id)!.area).toBeCloseTo(48 * 48, 4);
+    const ring = [...index.faces.values()].find((fi) => fi.face.id !== id && fi.normal.z > 0.99)!;
+    expect(ring.area).toBeCloseTo(56 * 56 - 48 * 48, 4);
     expect(hasVertex(m, -4, -4, 48)).toBe(true);
     expect(hasVertex(m, 52, 52, 48)).toBe(true);
-    expect(hasVertex(m, 0, 0, 0)).toBe(true);
   });
 
   it('treats the selected outer face edges like the face outline', () => {
@@ -394,10 +399,14 @@ describe('Offset tool', () => {
     tool.onPointerDown(app);
     tool.onPointerUp(app);
 
-    expect(state.model.faces.size).toBe(6);
-    expect(new ModelIndex(state.model).faces.get(topFaceId(state.model))!.area).toBeCloseTo(72 * 72, 4);
+    expect(state.model.faces.size).toBe(7);
+    expect(new ModelIndex(state.model).faces.get(topFaceId(state.model))!.area).toBeCloseTo(48 * 48, 4);
+    const ring = topAreas(state.model).find((a) => Math.abs(a - (72 * 72 - 48 * 48)) < 1e-3);
+    expect(ring).toBeCloseTo(72 * 72 - 48 * 48, 4);
     expect(hasVertex(state.model, -12, -12, 48)).toBe(true);
     expect(hasVertex(state.model, 60, 60, 48)).toBe(true);
+    expect(hasVertex(state.model, 0, 0, 48)).toBe(true);
+    expect(hasVertex(state.model, 48, 48, 48)).toBe(true);
   });
 
   it('accepts typed distances and flips direction with a negative value', () => {
@@ -424,10 +433,14 @@ describe('Offset tool', () => {
       selectFace(topFaceId(state.model));
       setCursor(V(10, 10, 48));
       expect(tool.onSubmit(app, '-4')).toBe(false);
+      expect(state.model.faces.size).toBe(7);
       expect(new ModelIndex(state.model).faces.get(topFaceId(state.model))!.area).toBeCloseTo(
-        56 * 56,
+        48 * 48,
         4,
       );
+      expect(topAreas(state.model)[0]).toBeCloseTo(56 * 56 - 48 * 48, 4);
+      expect(hasVertex(state.model, -4, -4, 48)).toBe(true);
+      expect(hasVertex(state.model, 52, 52, 48)).toBe(true);
     }
   });
 
@@ -567,9 +580,10 @@ describe('Offset tool', () => {
     expect(state.ghost).not.toBeNull();
     expect(state.lastTip).toBe('1\'');
     tool.onPointerDown(app);
-    expect(state.model.faces.size).toBe(6);
+    expect(state.model.faces.size).toBe(7);
     expect(hasVertex(state.model, -12, -12, 48)).toBe(true);
     expect(hasVertex(state.model, 60, 60, 48)).toBe(true);
+    expect(hasVertex(state.model, 0, 0, 48)).toBe(true);
   });
 
   it('accepts a typed distance after clicking a hovered face', () => {
