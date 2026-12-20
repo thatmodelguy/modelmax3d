@@ -7,7 +7,9 @@ import { formatLength, parseLength } from '../core/units';
 import {
   axisAnchor,
   axisForKey,
+  isGeometrySnap,
   makePlaneAnchor,
+  planeThroughSnap,
   pointOnAnchor,
   type PlaneAnchor,
   type PlaneAxis,
@@ -101,6 +103,27 @@ export class ArcTool implements Tool {
     return makePlaneAnchor(app, { ...hover, faceId });
   }
 
+  /**
+   * End point for the chord. A snapped key point or line in 3D wins over the
+   * start plane and moves the drawing plane to hold it. Arrow-key locks keep
+   * the point on the locked plane.
+   */
+  private endAt(
+    app: App,
+    anchor: PlaneAnchor,
+  ): { anchor: PlaneAnchor; point: Vector3; snap: SnapResult | null } | null {
+    if (!this.axis && !app.gridSnap) {
+      const raw = app.snap();
+      if (isGeometrySnap(raw) && raw.point.distanceTo(anchor.point) > 1e-4) {
+        const plane = planeThroughSnap(app, anchor, raw);
+        if (plane) return { anchor: plane, point: raw.point.clone(), snap: raw };
+      }
+    }
+    const hit = pointOnAnchor(app, anchor);
+    if (!hit || hit.point.distanceTo(anchor.point) < 1e-4) return null;
+    return { anchor, point: hit.point, snap: hit.snap };
+  }
+
   /** Signed bulge distance from the cursor point to the chord midpoint. */
   private bulgeAt(
     app: App,
@@ -132,8 +155,8 @@ export class ArcTool implements Tool {
     if (!anchor) return;
 
     if (this.stage === 'end') {
-      const hit = pointOnAnchor(app, anchor);
-      if (!hit || hit.point.distanceTo(anchor.point) < 1e-4) {
+      const hit = this.endAt(app, anchor);
+      if (!hit) {
         app.hideSnap();
         this.clearPreview(app);
         return;
@@ -181,8 +204,9 @@ export class ArcTool implements Tool {
     if (!anchor) return;
 
     if (this.stage === 'end') {
-      const hit = pointOnAnchor(app, anchor);
-      if (!hit || hit.point.distanceTo(anchor.point) < 1e-4) return;
+      const hit = this.endAt(app, anchor);
+      if (!hit) return;
+      if (!this.axis) this.anchor = hit.anchor;
       this.chord = { start: anchor.point.clone(), end: hit.point.clone() };
       this.stage = 'arc';
       this.clearPreview(app);

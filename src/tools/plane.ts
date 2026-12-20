@@ -9,6 +9,7 @@ import {
   type SnapResult,
 } from '../core/infer';
 import { acceptsAlignmentSnap } from '../core/inference';
+import { WELD_EPS } from '../core/model';
 import {
   clipSegmentToFace,
   pointOnFace,
@@ -110,6 +111,72 @@ export function snapPlaneAnchor(app: App, hover: SnapResult): PlaneAnchor {
     if (top) return faceAnchor(hover.point, top);
   }
   return makePlaneAnchor(app, hover);
+}
+
+/** Edge direction at a snapped point, picking the edge that fits the start plane best. */
+function endpointEdgeDirection(app: App, point: Vector3, anchor: PlaneAnchor): Vector3 | null {
+  const index = app.snapIndex;
+  const vertex = index.model.findVertexNear(point, WELD_EPS);
+  if (vertex === null) return null;
+  const rel = point.clone().sub(anchor.point);
+  let best: Vector3 | null = null;
+  let bestScore = Infinity;
+  for (const e of index.edgeList) {
+    if (e.a !== vertex && e.b !== vertex) continue;
+    const other = e.a === vertex ? e.b : e.a;
+    const dir = index.model.position(other).sub(point);
+    if (dir.length() < 1e-9) continue;
+    dir.normalize();
+    const score = Math.abs(new Vector3().crossVectors(dir, rel).dot(anchor.n));
+    if (score < bestScore - 1e-9) {
+      bestScore = score;
+      best = dir;
+    }
+  }
+  return best;
+}
+
+/** True for a snap on real geometry, not a face, ground or grid point. */
+export function isGeometrySnap(snap: SnapResult | null): snap is SnapResult {
+  return snap !== null && snap.kind !== 'face' && snap.kind !== 'ground' && snap.kind !== 'grid';
+}
+
+/**
+ * Drawing plane through the start point that holds a snapped 3D end point.
+ * It uses a face through the start when the end lies on it, else the plane
+ * through the start and the hovered edge, else a plane through the chord.
+ */
+export function planeThroughSnap(app: App, base: PlaneAnchor, raw: SnapResult): PlaneAnchor | null {
+  const rel = raw.point.clone().sub(base.point);
+  if (rel.length() < 1e-6) return null;
+  if (Math.abs(rel.dot(base.n)) <= 0.01) return base;
+  for (const fi of app.snapIndex.faces.values()) {
+    if (fi.face.id === base.faceId || !pointOnFace(fi, base.point)) continue;
+    if (Math.abs(rel.dot(fi.normal)) <= 0.01) return faceAnchor(base.point, fi);
+  }
+  const edgeDir =
+    raw.edgeDirection?.clone().normalize() ??
+    (raw.kind === 'endpoint' ? endpointEdgeDirection(app, raw.point, base) : null);
+  if (edgeDir) {
+    const perp = rel.clone().addScaledVector(edgeDir, -rel.dot(edgeDir));
+    if (perp.length() > 1e-4) {
+      const u = edgeDir;
+      const n = new Vector3().crossVectors(u, perp).normalize();
+      const v = new Vector3().crossVectors(n, u).normalize();
+      return { point: base.point.clone(), u, v, n, faceId: null };
+    }
+  }
+  const chord = rel.clone().normalize();
+  let n = base.n.clone().addScaledVector(chord, -base.n.dot(chord));
+  if (n.lengthSq() <= 1e-8) {
+    const view = app.localCamera.getWorldDirection(new Vector3());
+    n = new Vector3().crossVectors(chord, view);
+  }
+  if (n.lengthSq() <= 1e-8) n = new Vector3().crossVectors(chord, base.u);
+  if (n.lengthSq() <= 1e-8) return null;
+  n.normalize();
+  const v = new Vector3().crossVectors(n, chord).normalize();
+  return { point: base.point.clone(), u: chord, v, n, faceId: null };
 }
 
 /**

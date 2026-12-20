@@ -412,6 +412,50 @@ describe('2 Point Arc tool', () => {
     expect(hasVertex(state.model, 24, 36, 0)).toBe(true);
   });
 
+  it('snaps the end point to a loose line off the start plane without an arrow key', () => {
+    const m = new Model();
+    const bottom = m.addVertex(V(0, 0, 0));
+    const corner = m.addVertex(V(0, 0, 48));
+    const right = m.addVertex(V(48, 0, 48));
+    addLooseEdge(m, bottom, corner);
+    addLooseEdge(m, corner, right);
+    m.prune();
+
+    const { app, state, setCursor } = makeMockApp(m);
+    const tool = new ArcTool();
+    tool.activate();
+
+    setCursor(V(0, 0, 18));
+    tool.onMove(app);
+    expect(state.lastSnap?.kind).toBe('edge');
+    tool.onPointerDown(app);
+
+    // The start plane is horizontal, but the end line is in the X-Z plane.
+    // Hovering the line must snap the end point to it and choose the X-Z plane.
+    setCursor(V(30, 0, 48));
+    tool.onMove(app);
+    expect(state.lastSnap?.kind).toBe('edge');
+    expect(state.lastSnap!.point.distanceTo(V(30, 0, 48))).toBeLessThan(1e-4);
+    expect(state.previewLines).toHaveLength(6);
+    expect(state.previewLines![3]).toBeCloseTo(30, 4);
+    expect(state.previewLines![4]).toBeCloseTo(0, 4);
+    expect(state.previewLines![5]).toBeCloseTo(48, 4);
+    tool.onPointerDown(app);
+
+    setCursor(V(8, 0, 40));
+    tool.onMove(app);
+    expect(state.previewLines).toHaveLength(ARC_SEGMENTS * 6);
+    for (let i = 1; i < state.previewLines!.length; i += 3) {
+      expect(state.previewLines![i]).toBeCloseTo(0, 4);
+    }
+    tool.onPointerDown(app);
+
+    expect(state.commits).toEqual(['Arc']);
+    expect(hasVertex(state.model, 0, 0, 18)).toBe(true);
+    expect(hasVertex(state.model, 30, 0, 48)).toBe(true);
+    for (const v of state.model.vertices.values()) expect(v.y).toBeCloseTo(0, 4);
+  });
+
   it('uses an arrow key after the first click to draw a vertical arc', () => {
     const { app, state, setCursor } = makeMockApp(groundFace());
     const tool = new ArcTool();

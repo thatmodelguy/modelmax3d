@@ -2,7 +2,6 @@ import { Vector3 } from 'three';
 import type { App } from '../app';
 import type { SnapResult } from '../core/infer';
 import { pointOnFace } from '../core/indexing';
-import { WELD_EPS } from '../core/model';
 import { addRectFace, drawRectOnFace } from '../core/ops';
 import { formatLength, parseLengthList } from '../core/units';
 import {
@@ -10,6 +9,8 @@ import {
   axisForKey,
   faceAnchor,
   faceUnderCursor,
+  isGeometrySnap,
+  planeThroughSnap,
   pointOnAnchor,
   snapPlaneAnchor,
   type PlaneAnchor,
@@ -75,29 +76,6 @@ export class BoxTool implements Tool {
     return fi ? faceAnchor(anchor.point, fi) : anchor;
   }
 
-  /** Edge direction at a snapped end point, used to pick a plane through both corners. */
-  private endpointDirection(app: App, raw: SnapResult, anchor: PlaneAnchor): Vector3 | null {
-    const index = app.snapIndex;
-    const vertex = index.model.findVertexNear(raw.point, WELD_EPS);
-    if (vertex === null) return null;
-    const rel = raw.point.clone().sub(anchor.point);
-    let best: Vector3 | null = null;
-    let bestScore = Infinity;
-    for (const e of index.edgeList) {
-      if (e.a !== vertex && e.b !== vertex) continue;
-      const other = e.a === vertex ? e.b : e.a;
-      const dir = index.model.position(other).sub(raw.point);
-      if (dir.length() < 1e-9) continue;
-      dir.normalize();
-      const score = Math.abs(new Vector3().crossVectors(dir, rel).dot(anchor.n));
-      if (score < bestScore - 1e-9) {
-        bestScore = score;
-        best = dir;
-      }
-    }
-    return best;
-  }
-
   /** Opposite corner of the rectangle on the anchor plane. */
   private footprintAt(app: App, anchor: PlaneAnchor): Footprint | null {
     const hit = pointOnAnchor(app, anchor);
@@ -119,48 +97,17 @@ export class BoxTool implements Tool {
       const fp = this.footprintAt(app, anchor);
       return fp ? { anchor, ...fp } : null;
     }
+    const active = this.activeAnchor(app, base);
     const raw = app.gridSnap ? null : app.snap();
-    if (
-      raw &&
-      raw.kind !== 'face' &&
-      raw.kind !== 'ground' &&
-      raw.kind !== 'grid' &&
-      raw.point.distanceTo(base.point) > 1e-6
-    ) {
-      const index = app.snapIndex;
-      const candidates: PlaneAnchor[] = [this.activeAnchor(app, base)];
-      for (const fi of index.faces.values()) {
-        if (candidates.some((c) => c.faceId === fi.face.id)) continue;
-        if (!pointOnFace(fi, base.point)) continue;
-        candidates.push(faceAnchor(base.point, fi));
-      }
-      for (const anchor of candidates) {
+    if (isGeometrySnap(raw) && raw.point.distanceTo(base.point) > 1e-6) {
+      const anchor = planeThroughSnap(app, active, raw);
+      if (anchor) {
         const rel = raw.point.clone().sub(anchor.point);
-        if (Math.abs(rel.dot(anchor.n)) > 0.01) continue;
         return { anchor, w: rel.dot(anchor.u), d: rel.dot(anchor.v), snap: raw };
       }
-      const edgeDir =
-        raw.edgeDirection?.clone().normalize() ??
-        (raw.kind === 'endpoint' ? this.endpointDirection(app, raw, base) : null);
-      if (edgeDir) {
-        const u = edgeDir;
-        const rel = raw.point.clone().sub(base.point);
-        const perp = rel.clone().addScaledVector(u, -rel.dot(u));
-        if (perp.length() > 1e-4) {
-          const n = new Vector3().crossVectors(u, perp).normalize();
-          const v = new Vector3().crossVectors(n, u).normalize();
-          return {
-            anchor: { point: base.point.clone(), u, v, n, faceId: null },
-            w: rel.dot(u),
-            d: rel.dot(v),
-            snap: raw,
-          };
-        }
-      }
     }
-    const anchor = this.activeAnchor(app, base);
-    const fp = this.footprintAt(app, anchor);
-    return fp ? { anchor, ...fp } : null;
+    const fp = this.footprintAt(app, active);
+    return fp ? { anchor: active, ...fp } : null;
   }
 
   private previewRect(app: App, anchor: PlaneAnchor, w: number, d: number): void {
