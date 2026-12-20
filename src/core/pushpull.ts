@@ -306,6 +306,7 @@ function healTouchingLoops(model: Model): void {
         f.materialId,
         f.uvTransform ?? null,
         f.uvProjected === true,
+        f.uvAuto === true,
       );
     }
   }
@@ -343,10 +344,11 @@ function addFacesFromRegions(
   materialId: string | null = null,
   uvTransform: number[] | null = null,
   uvProjected = false,
+  uvAuto = false,
 ): number[] {
   const ids: number[] = [];
   for (const loops of buildRegionLoops(model, frame, regions, flip)) {
-    ids.push(model.addFace(loops, smooth, smoothness, materialId, uvTransform, uvProjected));
+    ids.push(model.addFace(loops, smooth, smoothness, materialId, uvTransform, uvProjected, uvAuto));
   }
   return ids;
 }
@@ -381,6 +383,7 @@ function cutFaceByRegion(
     face.materialId,
     face.uvTransform ?? null,
     face.uvProjected === true,
+    face.uvAuto === true,
   );
 }
 

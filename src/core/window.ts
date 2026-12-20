@@ -460,6 +460,7 @@ interface StoredFaceData {
   materialId: string | null;
   uvTransform: number[] | null;
   uvProjected: boolean;
+  uvAuto?: boolean;
 }
 
 interface StoredBackFaceData extends StoredFaceData {
@@ -508,6 +509,7 @@ function storedFaceData(model: Model, face: Face): StoredFaceData {
     materialId: face.materialId,
     uvTransform: face.uvTransform ? [...face.uvTransform] : null,
     uvProjected: face.uvProjected === true,
+    uvAuto: face.uvAuto === true,
   };
 }
 
@@ -590,6 +592,7 @@ function addStoredFace(model: Model, data: StoredFaceData): number | null {
       ? [...data.uvTransform]
       : null,
     data.uvProjected === true,
+    data.uvAuto === true,
   );
 }
 
@@ -709,6 +712,7 @@ function cutThickWallOpeningForBasis(
   const materialId = backFace.materialId;
   const uvTransform = backFace.uvTransform ? [...backFace.uvTransform] : null;
   const uvProjected = backFace.uvProjected === true;
+  const uvAuto = backFace.uvAuto === true;
   model.removeFace(backFace.id);
 
   const vertexAt = (pt: Pt): number => {
@@ -728,6 +732,7 @@ function cutThickWallOpeningForBasis(
       materialId,
       uvTransform ? [...uvTransform] : null,
       uvProjected,
+      uvAuto,
     );
     backData.keptFaceIds.push(faceId);
   }

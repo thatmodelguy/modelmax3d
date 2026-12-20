@@ -186,6 +186,7 @@ interface AppHarness {
   replaceDefinitionSelect: FakeElement;
   replaceConfirmBtn: FakeElement;
   contextMenuEl: FakeElement;
+  contextTextureResetBtn: FakeElement;
   flipMenuButtons: Record<'x' | 'y' | 'z', FakeElement>;
   controls: {
     enableZoom: boolean;
@@ -273,6 +274,7 @@ function makeAppHarness(scene: Scene): AppHarness {
     setInferenceGuides() {},
     setInferenceAnchors() {},
     setSelectionPreview() {},
+    clearTexturePreview() {},
     setScaleFigureVisible(visible: boolean) {
       figureVisible = visible;
     },
@@ -347,6 +349,12 @@ function makeAppHarness(scene: Scene): AppHarness {
   elementsById.set('recentProjectsMenu', recentMenuEl);
   const contextMenuEl = new FakeElement('div');
   contextMenuEl.classList.add('hidden');
+  const contextTexturePositionBtn = new FakeElement('button');
+  const contextTextureRotateBtn = new FakeElement('button');
+  const contextTextureResetBtn = new FakeElement('button');
+  contextTexturePositionBtn.classList.add('hidden');
+  contextTextureRotateBtn.classList.add('hidden');
+  contextTextureResetBtn.classList.add('hidden');
   const contextFlipSubmenuEl = new FakeElement('div');
   const flipMenuButtons = {
     x: new FakeElement('button'),
@@ -396,6 +404,7 @@ function makeAppHarness(scene: Scene): AppHarness {
     pickingPivot: false,
     groupPickMode: false,
     paintStroke: null,
+    paintStrokeFaces: new Set<number>(),
     shadeDrag: null,
     flashTimer: null,
     hintEl,
@@ -444,6 +453,10 @@ function makeAppHarness(scene: Scene): AppHarness {
     replaceTargetIds: [],
     contextMenuEl,
     contextFlipSubmenuEl,
+    contextTexturePositionBtn,
+    contextTextureRotateBtn,
+    contextTextureResetBtn,
+    contextFaceId: null,
     updateToolOptionsUI: () => {},
     updatePivotMarker: () => {},
     updateAxisWidget: () => {},
@@ -468,6 +481,7 @@ function makeAppHarness(scene: Scene): AppHarness {
     replaceDefinitionSelect,
     replaceConfirmBtn,
     contextMenuEl,
+    contextTextureResetBtn,
     flipMenuButtons,
     controls,
     renderNodes: () => renderedNodes,
@@ -1910,6 +1924,67 @@ describe('App group and component actions', () => {
     expect(h.contextMenuEl.classList.contains('hidden')).toBe(false);
     pressKey(h, 'Escape');
     expect(h.contextMenuEl.classList.contains('hidden')).toBe(true);
+  });
+
+  it('resets a painted face texture from the context menu and restores it with undo', () => {
+    const scene = new Scene();
+    addCubeMesh(scene.root.mesh, 10);
+    const faceId = [...scene.root.mesh.faces.keys()][0];
+    const face = scene.root.mesh.faces.get(faceId)!;
+    face.materialId = 'tex';
+    face.uvTransform = [1, 0, 0, 0, 1, 0, 12, 34, 1];
+    face.uvProjected = true;
+    face.uvAuto = false;
+    const h = makeAppHarness(scene);
+    h.app.palette.entries.set('tex', {
+      kind: 'texture',
+      id: 'tex',
+      name: 'Brick',
+      tileWidth: 24,
+      tileHeight: 12,
+      textures: {},
+      material: {},
+    } as unknown as TextureEntry);
+    (h.app as unknown as { contextFaceId: number | null }).contextFaceId = faceId;
+
+    h.contextTextureResetBtn.click();
+    const reset = h.app.model.faces.get(faceId)!;
+    expect(reset.uvTransform).toBeUndefined();
+    expect(reset.uvProjected).toBeUndefined();
+    expect(reset.uvAuto).toBeUndefined();
+    expect(h.app.resetFaceTexture(faceId)).toBe(false);
+
+    h.app.undo();
+    const undone = h.app.model.faces.get(faceId)!;
+    expect(undone.uvTransform).toEqual([1, 0, 0, 0, 1, 0, 12, 34, 1]);
+    expect(undone.uvProjected).toBe(true);
+  });
+
+  it('restores the automatic default wrap on a curved painted patch', () => {
+    const scene = new Scene();
+    const model = scene.root.mesh;
+    const a = model.addVertex({ x: 0, y: 0, z: 0 });
+    const b = model.addVertex({ x: 10, y: 0, z: 0 });
+    const c = model.addVertex({ x: 0, y: 10, z: 0 });
+    const d = model.addVertex({ x: 0, y: 8.66, z: 5 });
+    const first = model.addFace([[a, b, c]], true, 1, 'tex');
+    model.addFace([[a, b, d]], true, 1, 'tex');
+    const h = makeAppHarness(scene);
+    h.app.palette.entries.set('tex', {
+      kind: 'texture',
+      id: 'tex',
+      name: 'Brick',
+      tileWidth: 24,
+      tileHeight: 12,
+      textures: {},
+      material: {},
+    } as unknown as TextureEntry);
+
+    expect(h.app.resetFaceTexture(first)).toBe(true);
+    for (const face of h.app.model.faces.values()) {
+      expect(face.uvAuto).toBe(true);
+      expect(face.uvTransform).toHaveLength(9);
+    }
   });
 
   it('imports a SketchUp model, clears clipboard state, frames visible geometry, and reports counts', async () => {

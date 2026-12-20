@@ -486,6 +486,7 @@ function bevelGeneralEdges(
       face ? face.materialId : null,
       face?.uvTransform ?? null,
       face?.uvProjected === true,
+      face?.uvAuto === true,
     );
     faceKind.set(id, kind);
     return id;

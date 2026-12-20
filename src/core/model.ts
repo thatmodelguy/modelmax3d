@@ -28,6 +28,8 @@ export interface Face {
   uvTransform?: number[] | null;
   /** True when the imported texture was projected/draped in SketchUp. */
   uvProjected?: boolean;
+  /** True when uvTransform was generated to wrap a painted curved patch. */
+  uvAuto?: boolean;
 }
 
 /** Keep a smoothness value in the 0..1 range. Missing or bad values become 1. */
@@ -149,6 +151,7 @@ export class Model {
         face.uvTransform = f.uvTransform.slice(0, 9).map(Number);
       }
       if (f.uvProjected === true) face.uvProjected = true;
+      if (f.uvAuto === true) face.uvAuto = true;
       m.faces.set(f.id, face);
     }
     m.looseEdges = data.looseEdges.map((e) => [e[0], e[1]] as LooseEdge);
@@ -200,6 +203,7 @@ export class Model {
     materialId: string | null = null,
     uvTransform: number[] | null = null,
     uvProjected = false,
+    uvAuto = false,
   ): number {
     const id = this.nextFaceId++;
     const face: Face = {
@@ -213,6 +217,7 @@ export class Model {
       face.uvTransform = uvTransform.slice(0, 9).map(Number);
     }
     if (uvProjected) face.uvProjected = true;
+    if (uvAuto) face.uvAuto = true;
     this.faces.set(id, face);
     return id;
   }

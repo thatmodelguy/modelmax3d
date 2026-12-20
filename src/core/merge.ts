@@ -412,9 +412,18 @@ export function mergeCoplanarFaces(model: Model, ids: number[]): void {
     if (sameUv) uvTransform = [...base];
   }
   const uvProjected = cluster.every((f) => f.uvProjected === true);
+  const uvAuto = uvTransform !== null && cluster.every((f) => f.uvAuto === true);
   for (const f of cluster) model.removeFace(f.id);
   for (const loops of newLoops) {
-    model.addFace(loops, smooth, smoothness, materialId, uvTransform ? [...uvTransform] : null, uvProjected);
+    model.addFace(
+      loops,
+      smooth,
+      smoothness,
+      materialId,
+      uvTransform ? [...uvTransform] : null,
+      uvProjected,
+      uvAuto,
+    );
   }
 }
 

@@ -1441,7 +1441,10 @@ function copyRemappedFaceUv(
     transform,
     target.faceNormal(targetFace),
   );
-  if (remapped) targetFace.uvTransform = remapped;
+  if (remapped) {
+    targetFace.uvTransform = remapped;
+    if (sourceFace.uvAuto === true) targetFace.uvAuto = true;
+  }
 }
 
 /** Split face boundary edges at vertices that lie on them (T-junction cleanup). */

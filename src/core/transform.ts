@@ -147,7 +147,10 @@ export function copySelectionTranslated(
         transform,
         model.faceNormal(target),
       );
-      if (remapped) target.uvTransform = remapped;
+      if (remapped) {
+        target.uvTransform = remapped;
+        if (face.uvAuto === true) target.uvAuto = true;
+      }
     }
     newFaces.push(newId);
     for (const loop of face.loops) {

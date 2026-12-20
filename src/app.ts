@@ -43,6 +43,12 @@ import {
   type InferenceAnchor,
 } from './core/inference';
 import { ModelIndex, pointOnFace, raycastFaces } from './core/indexing';
+import { assignAutoPaintedUvs } from './core/uvUnwrap';
+import {
+  faceUvCenter,
+  initialUvTransform,
+  rotateUvTransform,
+} from './core/meshGeometry';
 import { Model, clampSmoothness, edgeKey, type Face } from './core/model';
 import { childGroupInRect } from './core/selection';
 import {
@@ -100,6 +106,7 @@ import { ScaleFigureTool } from './tools/scaleFigure';
 import { ScaleTool } from './tools/scale';
 import { SelectTool } from './tools/select';
 import { TapeMeasureTool } from './tools/tape';
+import { TextureTool } from './tools/texture';
 import type { Tool } from './tools/types';
 import { WindowTool } from './tools/window';
 import { deleteStoredTexture, loadStoredTextures, saveStoredTexture } from './view/textureStore';
@@ -438,6 +445,10 @@ export class App {
   private readonly windowToggleInputs: Record<WindowToggleKey, HTMLInputElement>;
   private readonly contextMenuEl: HTMLElement;
   private readonly contextFlipSubmenuEl: HTMLElement;
+  private readonly contextTexturePositionBtn: HTMLButtonElement;
+  private readonly contextTextureRotateBtn: HTMLButtonElement;
+  private readonly contextTextureResetBtn: HTMLButtonElement;
+  private contextFaceId: number | null = null;
   private readonly scaleOptionsEl: HTMLElement;
   private readonly pivotInputs: HTMLSelectElement[];
   private readonly pivotPickButtons: HTMLButtonElement[];
@@ -527,6 +538,7 @@ export class App {
   private pendingRemovedMaps = new Set<TextureMapKey>();
   private shadeDrag: { before: string } | null = null;
   private paintStroke: { before: string } | null = null;
+  private readonly paintStrokeFaces = new Set<number>();
   private groupPickMode = false;
   private flashTimer: number | null = null;
 
@@ -637,6 +649,15 @@ export class App {
     ) as Record<WindowToggleKey, HTMLInputElement>;
     this.contextMenuEl = document.getElementById('contextMenu')!;
     this.contextFlipSubmenuEl = document.getElementById('contextFlipSubmenu')!;
+    this.contextTexturePositionBtn = document.getElementById(
+      'contextTexturePositionBtn',
+    ) as HTMLButtonElement;
+    this.contextTextureRotateBtn = document.getElementById(
+      'contextTextureRotateBtn',
+    ) as HTMLButtonElement;
+    this.contextTextureResetBtn = document.getElementById(
+      'contextTextureResetBtn',
+    ) as HTMLButtonElement;
     this.scaleOptionsEl = document.getElementById('scaleOptions')!;
     this.pivotInputs = [
       document.getElementById('rotatePivot') as HTMLSelectElement,
@@ -770,6 +791,7 @@ export class App {
       rotate: new RotateTool(),
       scale: new ScaleTool(),
       paint: new PaintTool(),
+      texture: new TextureTool(),
       paste: new PasteTool(),
       scaleFigure: new ScaleFigureTool(),
       tape: new TapeMeasureTool(),
@@ -1716,6 +1738,7 @@ export class App {
   private applyScene(scene: Scene, hint: string): void {
     this.setTool('select');
     this.scene = scene;
+    this.ensureSceneAutoUvs(scene);
     this.markProjectClean();
     this.history.clear();
     this.clipboard = null;
@@ -2893,6 +2916,7 @@ export class App {
         const target = scene.findGroup(groupId);
         if (target) target.defaultMaterial = materialId;
       }
+      this.ensureSceneAutoUvs(scene);
     });
   }
 
@@ -3562,8 +3586,12 @@ export class App {
     for (const faceId of new Set(faceIds)) {
       const face = this.model.faces.get(faceId);
       if (!face || face.materialId === materialId) continue;
-      if (!this.paintStroke) this.paintStroke = { before: this.scene.serialize() };
+      if (!this.paintStroke) {
+        this.paintStroke = { before: this.scene.serialize() };
+        this.paintStrokeFaces.clear();
+      }
       face.materialId = materialId;
+      this.paintStrokeFaces.add(faceId);
       changed = true;
     }
     if (!changed) return;
@@ -3577,13 +3605,54 @@ export class App {
   /** Record one undo step when a paint drag ends. */
   endPaintStroke(): void {
     const stroke = this.paintStroke;
+    const faces = new Set(this.paintStrokeFaces);
     this.paintStroke = null;
+    this.paintStrokeFaces.clear();
     if (!stroke) return;
+    if (faces.size > 0 && this.ensureAutoUvs(this.model, this.scene.activeGroup, faces)) {
+      this.rebuild();
+    }
     if (this.scene.serialize() !== stroke.before) {
       this.history.record(stroke.before);
       this.updateHistoryButtons();
     }
     this.updateUnsavedChanges(stroke.before);
+  }
+
+  private textureMaterialIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const entry of this.palette.entries.values()) {
+      if (entry.kind === 'texture') ids.add(entry.id);
+    }
+    return ids;
+  }
+
+  private ensureAutoUvs(
+    model: Model,
+    node: GroupNode,
+    onlyFaces?: ReadonlySet<number>,
+    textureIds: ReadonlySet<string> = this.textureMaterialIds(),
+  ): boolean {
+    if (textureIds.size === 0 || model.faces.size === 0) return false;
+    const index = new ModelIndex(model);
+    const changed = assignAutoPaintedUvs(model, index, {
+      materialOf: (face) => faceMaterial(face, node),
+      textureMaterialIds: textureIds,
+      onlyFaces,
+    });
+    return changed.length > 0;
+  }
+
+  private ensureSceneAutoUvs(scene: Scene, onlyFaces?: ReadonlySet<number>): boolean {
+    const textureIds = this.textureMaterialIds();
+    if (textureIds.size === 0) return false;
+    let changed = false;
+    const visit = (node: GroupNode): void => {
+      if (this.ensureAutoUvs(node.mesh, node, onlyFaces, textureIds)) changed = true;
+      for (const child of node.children) visit(child);
+    };
+    visit(scene.root);
+    return changed;
   }
 
   /** Add a model's geometry transformed into target, optionally mapping pick faces. */
@@ -4071,18 +4140,96 @@ export class App {
     );
   }
 
+  private textureFaceAt(faceId: number): TextureEntry | null {
+    const face = this.model.faces.get(faceId);
+    if (!face) return null;
+    const materialId = faceMaterial(face, this.scene.activeGroup);
+    if (!materialId) return null;
+    const entry = this.palette.entries.get(materialId);
+    return entry && entry.kind === 'texture' ? entry : null;
+  }
+
+  private beginTexturePosition(faceId: number): void {
+    if (this.scene.activeGroup.isLocked) {
+      this.flash('This group is locked. Unlock it in the Groups panel.');
+      return;
+    }
+    if (!this.textureFaceAt(faceId)) {
+      this.flash('Right-click a face with a texture to position it.');
+      return;
+    }
+    const returnTool = this.activeTool.id === 'texture' ? 'select' : this.activeTool.id;
+    this.setTool('texture');
+    const began = (this.tools.texture as TextureTool).begin(this, faceId, returnTool);
+    if (!began) this.setTool(returnTool);
+  }
+
+  /** Rotate a face's texture around the center of the face. */
+  rotateFaceTexture(faceId: number, angle: number): boolean {
+    if (this.scene.activeGroup.isLocked) {
+      this.flash('This group is locked. Unlock it in the Groups panel.');
+      return false;
+    }
+    if (!this.textureFaceAt(faceId)) return false;
+    return this.commit('Rotate Texture', (model) => {
+      const face = model.faces.get(faceId);
+      if (!face) return;
+      const normal = model.faceNormal(face);
+      if (normal.lengthSq() < 1e-12) return;
+      const transform = initialUvTransform(face, normal);
+      const center = faceUvCenter(model, face, normal);
+      face.uvTransform = rotateUvTransform(transform, angle, center.x, center.y);
+      face.uvAuto = false;
+    });
+  }
+
+  /** Restore a face's texture to its default size, position and rotation. */
+  resetFaceTexture(faceId: number): boolean {
+    if (this.scene.activeGroup.isLocked) {
+      this.flash('This group is locked. Unlock it in the Groups panel.');
+      return false;
+    }
+    if (!this.textureFaceAt(faceId)) return false;
+    return this.commit('Reset Texture', (model) => {
+      const face = model.faces.get(faceId);
+      if (!face) return;
+      delete face.uvTransform;
+      delete face.uvProjected;
+      delete face.uvAuto;
+      this.ensureAutoUvs(model, this.scene.activeGroup, new Set([faceId]));
+    });
+  }
+
   private onContextMenu(e: MouseEvent): void {
     e.preventDefault();
     this.mouse.x = e.clientX;
     this.mouse.y = e.clientY;
     this.updateRay();
+    if (this.activeTool.id === 'texture') {
+      this.hideContextMenu();
+      return;
+    }
     if (!this.hasFlipSelection()) {
       const hit = this.pickSceneAt(e.clientX, e.clientY);
       if (hit.kind === 'child' && hit.group && !hit.group.isLocked) {
         this.selectGroupNode(hit.group.id);
       }
     }
-    if (!this.hasFlipSelection()) {
+    const hasFlip = this.hasFlipSelection();
+    let textureFaceId: number | null = null;
+    if (!this.scene.activeGroup.isLocked) {
+      const hit = this.pickSceneAt(e.clientX, e.clientY);
+      if (hit.kind === 'active') {
+        const faceHit = raycastFaces(this.index, this.ray);
+        if (faceHit && this.textureFaceAt(faceHit.faceId)) textureFaceId = faceHit.faceId;
+      }
+    }
+    this.contextFaceId = textureFaceId;
+    this.contextFlipSubmenuEl.parentElement?.classList.toggle('hidden', !hasFlip);
+    this.contextTexturePositionBtn.classList.toggle('hidden', textureFaceId === null);
+    this.contextTextureRotateBtn.classList.toggle('hidden', textureFaceId === null);
+    this.contextTextureResetBtn.classList.toggle('hidden', textureFaceId === null);
+    if (!hasFlip && textureFaceId === null) {
       this.hideContextMenu();
       return;
     }
@@ -4144,6 +4291,28 @@ export class App {
         btn.blur();
       });
     }
+    this.bindContextTextureAction(this.contextTexturePositionBtn, (faceId) =>
+      this.beginTexturePosition(faceId),
+    );
+    this.bindContextTextureAction(this.contextTextureRotateBtn, (faceId) =>
+      this.rotateFaceTexture(faceId, Math.PI / 2),
+    );
+    this.bindContextTextureAction(this.contextTextureResetBtn, (faceId) =>
+      this.resetFaceTexture(faceId),
+    );
+  }
+
+  private bindContextTextureAction(
+    btn: HTMLButtonElement,
+    run: (faceId: number) => void,
+  ): void {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const faceId = this.contextFaceId;
+      this.hideContextMenu();
+      btn.blur();
+      if (faceId !== null) run(faceId);
+    });
   }
 
   private hideContextMenu(): void {
@@ -4663,8 +4832,10 @@ export class App {
     this.clearInference();
     this.shadeDrag = null;
     this.paintStroke = null;
+    this.paintStrokeFaces.clear();
     this.view.setSelectionPreview(false);
     this.view.setGhost(null);
+    this.view.clearTexturePreview();
     this.view.setPreviewLines(null);
     this.view.setPreviewPolygon(null);
     this.view.setGroupBox(null);
@@ -4907,6 +5078,13 @@ export class App {
       if (this.activeTool.id === 'paste') {
         e.preventDefault();
         this.cancelPastePlacement();
+        return;
+      }
+      if (this.activeTool.id === 'texture') {
+        e.preventDefault();
+        this.activeTool.onCancel?.(this);
+        this.hideSnap();
+        this.hideTip();
         return;
       }
       this.clearInference();

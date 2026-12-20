@@ -293,6 +293,7 @@ export function drawSegmentsOnFace(
         face.materialId,
         face.uvTransform ?? null,
         face.uvProjected === true,
+        face.uvAuto === true,
       ),
     );
   }
