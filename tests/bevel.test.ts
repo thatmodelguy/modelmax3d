@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { Vector3 } from 'three';
 import { ModelIndex } from '../src/core/indexing';
-import { Model } from '../src/core/model';
+import { Model, edgeKey } from '../src/core/model';
 import { addBox, addLooseEdge } from '../src/core/ops';
 import { bevelEdge, bevelEdges } from '../src/core/bevel';
 
@@ -644,6 +644,44 @@ describe('bevel angle and rounding', () => {
   });
 });
 
+/** Count edges between smooth faces whose normals turn by more than a set angle. */
+function smoothFoldEdges(model: Model, minDot = 0.5): number {
+  const idx = new ModelIndex(model);
+  const byId = new Map([...idx.faces.values()].map((fi) => [fi.face.id, fi]));
+  let folds = 0;
+  for (const e of idx.edgeList) {
+    if (e.faces.length !== 2) continue;
+    const f1 = byId.get(e.faces[0])!;
+    const f2 = byId.get(e.faces[1])!;
+    if (!f1.face.smooth || !f2.face.smooth) continue;
+    if (f1.normal.dot(f2.normal) < minDot) folds++;
+  }
+  return folds;
+}
+
+/** True when each shared edge is used in opposite directions by its two faces. */
+function windingConsistent(model: Model): boolean {
+  const idx = new ModelIndex(model);
+  const byId = new Map([...idx.faces.values()].map((fi) => [fi.face.id, fi]));
+  const direction = (faceId: number, a: number, b: number): number => {
+    const face = byId.get(faceId)!.face;
+    for (const loop of face.loops) {
+      for (let i = 0; i < loop.length; i++) {
+        const x = loop[i];
+        const y = loop[(i + 1) % loop.length];
+        if (x === a && y === b) return 1;
+        if (x === b && y === a) return -1;
+      }
+    }
+    return 0;
+  };
+  for (const e of idx.edgeList) {
+    if (e.faces.length !== 2) continue;
+    if (direction(e.faces[0], e.a, e.b) === direction(e.faces[1], e.a, e.b)) return false;
+  }
+  return true;
+}
+
 /** True when every face loop lies in one plane. */
 function allFacesPlanar(model: Model): boolean {
   const idx = new ModelIndex(model);
@@ -655,6 +693,21 @@ function allFacesPlanar(model: Model): boolean {
     }
   }
   return true;
+}
+
+/** Regular tetrahedron with non-right face angles. */
+function makeTetrahedron(): Model {
+  const m = new Model();
+  const a = m.addVertex(V(1, 1, 1));
+  const b = m.addVertex(V(1, -1, -1));
+  const c = m.addVertex(V(-1, 1, -1));
+  const d = m.addVertex(V(-1, -1, 1));
+  m.addFace([[a, c, b]]);
+  m.addFace([[a, b, d]]);
+  m.addFace([[a, d, c]]);
+  m.addFace([[b, c, d]]);
+  m.prune();
+  return m;
 }
 
 /** Convex wedge with a very thin top ridge, like the sample project. */
@@ -731,5 +784,111 @@ describe('bevel sample cases', () => {
     const edges = loop.map((id, i) => [id, loop[(i + 1) % loop.length]] as [number, number]);
     expect(bevelEdges(m, edges, 1, { angle: 45 })).toBe(true);
     expect(manifoldOK(m)).toBe(true);
+  });
+
+  it('rounds all edges of a non-convex channel with smooth corners', () => {
+    const m = makeChannel();
+    const before = volume(m);
+    const edges = new ModelIndex(m).edgeList.map((e) => [e.a, e.b] as [number, number]);
+    expect(bevelEdges(m, edges, 4, { round: true, segments: 4 })).toBe(true);
+    expect(manifoldOK(m)).toBe(true);
+    expect(allFacesPlanar(m)).toBe(true);
+    expect(windingConsistent(m)).toBe(true);
+    expect(smoothFoldEdges(m)).toBe(0);
+    expect(volume(m)).toBeLessThan(before);
+  });
+
+  it('rounds all edges of a thin-ridge wedge with a smooth top ridge', () => {
+    const m = makeThinWedge();
+    const before = volume(m);
+    const edges = new ModelIndex(m).edgeList.map((e) => [e.a, e.b] as [number, number]);
+    expect(bevelEdges(m, edges, 4, { round: true, segments: 4 })).toBe(true);
+    expect(manifoldOK(m)).toBe(true);
+    expect(allFacesPlanar(m)).toBe(true);
+    expect(windingConsistent(m)).toBe(true);
+    expect(smoothFoldEdges(m)).toBe(0);
+    expect(volume(m)).toBeLessThan(before);
+    const idx = new ModelIndex(m);
+    const topRidge = [...idx.faces.values()].filter((fi) => fi.face.smooth && fi.normal.z > 0.9);
+    expect(topRidge.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('rounds every edge of a box with smooth corners', () => {
+    const m = makeBox(24, 36, 48);
+    const edges = new ModelIndex(m).edgeList.map((e) => [e.a, e.b] as [number, number]);
+    expect(bevelEdges(m, edges, 4, { round: true, segments: 4 })).toBe(true);
+    expect(manifoldOK(m)).toBe(true);
+    expect(allFacesPlanar(m)).toBe(true);
+    expect(windingConsistent(m)).toBe(true);
+    expect(smoothFoldEdges(m)).toBe(0);
+  });
+
+  it('rounds convex solids with non-right face angles smoothly', () => {
+    const cases: Array<{ model: Model; radii: number[] }> = [
+      { model: makeTetrahedron(), radii: [0.1, 0.5] },
+      { model: makeTriangularPrism().m, radii: [1, 3] },
+    ];
+    for (const { model, radii } of cases) {
+      for (const radius of radii) {
+        const m = model.clone();
+        const edges = new ModelIndex(m).edgeList.map((e) => [e.a, e.b] as [number, number]);
+        expect(bevelEdges(m, edges, radius, { round: true, segments: 4 })).toBe(true);
+        expect(manifoldOK(m)).toBe(true);
+        expect(windingConsistent(m)).toBe(true);
+        expect(smoothFoldEdges(m, 0.7)).toBe(0);
+      }
+    }
+  });
+
+  it('rejects a rounded box bevel that reaches half its width', () => {
+    for (const radius of [12, 12.5, 14]) {
+      const m = makeBox(24, 36, 48);
+      const before = m.serialize();
+      const edges = new ModelIndex(m).edgeList.map((e) => [e.a, e.b] as [number, number]);
+      expect(bevelEdges(m, edges, radius, { round: true, segments: 4 })).toBe(false);
+      expect(m.serialize()).toBe(before);
+    }
+    const m = makeBox(24, 36, 48);
+    const edges = new ModelIndex(m).edgeList.map((e) => [e.a, e.b] as [number, number]);
+    expect(bevelEdges(m, edges, 11.99, { round: true, segments: 4 })).toBe(true);
+    expect(manifoldOK(m)).toBe(true);
+    expect(windingConsistent(m)).toBe(true);
+    expect(smoothFoldEdges(m, 0.7)).toBe(0);
+  });
+
+  it('rounds a thin-ridge wedge cleanly at high segment counts', () => {
+    for (const segments of [24, 32]) {
+      const m = makeThinWedge();
+      const before = volume(m);
+      const edges = new ModelIndex(m).edgeList.map((e) => [e.a, e.b] as [number, number]);
+      expect(bevelEdges(m, edges, 4, { round: true, segments })).toBe(true);
+      expect(manifoldOK(m)).toBe(true);
+      expect(windingConsistent(m)).toBe(true);
+      expect(smoothFoldEdges(m)).toBe(0);
+      expect(volume(m)).toBeLessThan(before);
+    }
+  });
+
+  it('rounds a non-convex channel with one edge left sharp', () => {
+    const m = makeChannel();
+    const a = vertexId(m, 60, 0, 0);
+    const b = vertexId(m, 60, 0, 30);
+    const keep = new Set([edgeKey(a, b)]);
+    const edges = new ModelIndex(m)
+      .edgeList.filter((e) => !keep.has(e.key))
+      .map((e) => [e.a, e.b] as [number, number]);
+    expect(edges).toHaveLength(23);
+    expect(bevelEdges(m, edges, 4, { round: true, segments: 4 })).toBe(true);
+    expect(manifoldOK(m)).toBe(true);
+    expect(windingConsistent(m)).toBe(true);
+    expect(smoothFoldEdges(m)).toBe(0);
+  });
+
+  it('rejects an all-edge rounded bevel that is too large on a non-convex solid', () => {
+    const m = makeChannel();
+    const before = m.serialize();
+    const edges = new ModelIndex(m).edgeList.map((e) => [e.a, e.b] as [number, number]);
+    expect(bevelEdges(m, edges, 9, { round: true, segments: 4 })).toBe(false);
+    expect(m.serialize()).toBe(before);
   });
 });

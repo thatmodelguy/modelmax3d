@@ -293,6 +293,10 @@ function bevelGeneralEdges(
   const cornersByFace = new Map<number, Map<number, number>>();
   const faceKind = new Map<number, 'orig' | 'bevel' | 'cap'>();
   const facePlanes = new Map<number, { normal: Vector3; c: number }>();
+  /** Original vertex for each generated round-profile vertex at an edge end. */
+  const profileOwner = new Map<number, number>();
+  /** Original edge key for each middle round-profile vertex. */
+  const profileEdge = new Map<number, string>();
 
   const addWorkFace = (
     loops: number[][],
@@ -398,12 +402,17 @@ function bevelGeneralEdges(
     const info = plan.round!;
     const base = model.position(vertexId);
     const edgeDir = model.position(plan.b).sub(model.position(plan.a)).normalize();
-    const shift =
-      (work.position(q1).sub(base).dot(edgeDir) + work.position(q2).sub(base).dot(edgeDir)) * 0.5;
-    const center = base.addScaledVector(edgeDir, shift).add(info.centerOffset);
+    const shift1 = work.position(q1).sub(base).dot(edgeDir);
+    const shift2 = work.position(q2).sub(base).dot(edgeDir);
+    const count = info.middleDirs.length + 1;
     const ids = [q1];
-    for (const dir of info.middleDirs) {
-      const p = center.clone().addScaledVector(dir, info.radialSign * info.spread);
+    for (let j = 0; j < info.middleDirs.length; j++) {
+      const t = (j + 1) / count;
+      const center = base
+        .clone()
+        .addScaledVector(edgeDir, shift1 + (shift2 - shift1) * t)
+        .add(info.centerOffset);
+      const p = center.addScaledVector(info.middleDirs[j], info.radialSign * info.spread);
       ids.push(addWeldedVertex(work, p));
     }
     ids.push(q2);
@@ -422,6 +431,11 @@ function bevelGeneralEdges(
     if (plan.round) {
       const profA = roundProfile(plan, plan.a, q1a, q2a);
       const profB = roundProfile(plan, plan.b, q1b, q2b);
+      for (const id of profA) profileOwner.set(id, plan.a);
+      for (const id of profB) profileOwner.set(id, plan.b);
+      const planKey = edgeKey(plan.a, plan.b);
+      for (let i = 1; i + 1 < profA.length; i++) profileEdge.set(profA[i], planKey);
+      for (let i = 1; i + 1 < profB.length; i++) profileEdge.set(profB[i], planKey);
       for (let i = 0; i < plan.round.normals.length; i++) {
         let loop = [profA[i], profB[i], profB[i + 1], profA[i + 1]];
         const pts = loop.map((id) => work.position(id));
@@ -495,6 +509,235 @@ function bevelGeneralEdges(
     u: number;
     v: number;
   }
+
+  /**
+   * Centre point for a rounded corner fan. Convex and concave trihedral
+   * corners use a sphere centred at the intersection of the three offset face
+   * planes. Other corners return the loop centroid as a fallback when a
+   * fairing patch cannot be built.
+   */
+  const roundedCornerCenter = (
+    vertexId: number,
+    loopPts: Vector3[],
+  ): { center: Vector3; spherical: boolean } | null => {
+    if (loopPts.length < 3) return null;
+    const vertex = model.vertices.get(vertexId);
+    if (!vertex) return null;
+    const origin = model.position(vertexId);
+    const incidentFaces: Face[] = [];
+    for (const face of model.faces.values()) {
+      if (face.loops.some((loop) => loop.includes(vertexId))) incidentFaces.push(face);
+    }
+    const incidentPlans = [...plans.values()].filter((p) => p.a === vertexId || p.b === vertexId);
+    let allConvex = incidentPlans.length > 0;
+    let allConcave = incidentPlans.length > 0;
+    for (const p of incidentPlans) {
+      if (!p.round) {
+        allConvex = false;
+        allConcave = false;
+      } else if (p.concave) {
+        allConvex = false;
+      } else {
+        allConcave = false;
+      }
+    }
+    if ((allConvex || allConcave) && incidentFaces.length === 3 && incidentPlans.length === 3) {
+      const normals = incidentFaces.map((f) => model.faceNormal(f));
+      const [n1, n2, n3] = normals;
+      const det = n1.dot(new Vector3().crossVectors(n2, n3));
+      if (Math.abs(det) > 1e-7) {
+        const offset = allConvex ? -distance : distance;
+        const d1 = n1.dot(origin) + offset;
+        const d2 = n2.dot(origin) + offset;
+        const d3 = n3.dot(origin) + offset;
+        const center = new Vector3()
+          .addScaledVector(new Vector3().crossVectors(n2, n3), d1)
+          .addScaledVector(new Vector3().crossVectors(n3, n1), d2)
+          .addScaledVector(new Vector3().crossVectors(n1, n2), d3)
+          .multiplyScalar(1 / det);
+        const dir = origin.clone().sub(center);
+        if (dir.lengthSq() > 1e-10) {
+          dir.normalize();
+          const radii = loopPts.map((p) => p.distanceTo(center));
+          const radius = radii.reduce((sum, r) => sum + r, 0) / radii.length;
+          if (radius > WELD_EPS) {
+            return { center: center.addScaledVector(dir, radius), spherical: true };
+          }
+        }
+      }
+    }
+    const centroid = new Vector3();
+    for (const p of loopPts) centroid.add(p);
+    centroid.multiplyScalar(1 / loopPts.length);
+    return { center: centroid, spherical: false };
+  };
+
+  /**
+   * Fill a mixed-corner loop with a fairing patch. The loop has three profile
+   * chains of `segments` points each between three face corners. A triangular
+   * grid spans the loop and its interior points relax to a smooth surface, so
+   * the two convex arcs and the concave arc flow into each other without a
+   * fold at the corner point.
+   */
+  const addMixedCornerPatch = (loop: number[]): boolean => {
+    const n = settings.segments;
+    if (loop.length !== 3 * n) return false;
+    const corners: number[] = [];
+    for (let i = 0; i < loop.length; i++) if (!profileEdge.has(loop[i])) corners.push(i);
+    if (corners.length !== 3) return false;
+    const c0 = corners[0];
+    if (corners[1] !== c0 + n || corners[2] !== c0 + 2 * n) return false;
+    const L = loop.length;
+    const chainA: number[] = [];
+    const chainB: number[] = [];
+    const chainC: number[] = [];
+    for (let m = 0; m <= n; m++) {
+      chainA.push(loop[(c0 + m) % L]);
+      chainB.push(loop[(c0 + n + m) % L]);
+      chainC.push(loop[(c0 + 2 * n + m) % L]);
+    }
+    if (chainA[n] !== chainB[0] || chainB[n] !== chainC[0] || chainC[n] !== chainA[0]) return false;
+    const grid = new Map<string, number>();
+    const gkey = (i: number, j: number, k: number): string => `${i},${j},${k}`;
+    for (let m = 0; m <= n; m++) {
+      grid.set(gkey(n - m, m, 0), chainA[m]);
+      grid.set(gkey(0, n - m, m), chainB[m]);
+      grid.set(gkey(m, 0, n - m), chainC[m]);
+    }
+    const cornerA = work.position(chainA[0]);
+    const cornerB = work.position(chainB[0]);
+    const cornerC = work.position(chainC[0]);
+    const used = new Set<number>(loop);
+    const interior: Array<{ i: number; j: number; k: number; id: number }> = [];
+    for (let i = 1; i < n - 1; i++) {
+      for (let j = 1; j < n - i; j++) {
+        const k = n - i - j;
+        if (k < 1) continue;
+        const p = new Vector3()
+          .addScaledVector(cornerA, i / n)
+          .addScaledVector(cornerB, j / n)
+          .addScaledVector(cornerC, k / n);
+        const id = addWeldedVertex(work, p);
+        if (used.has(id)) return false;
+        used.add(id);
+        grid.set(gkey(i, j, k), id);
+        interior.push({ i, j, k, id });
+      }
+    }
+    const offsets = [
+      [1, -1, 0],
+      [-1, 1, 0],
+      [1, 0, -1],
+      [-1, 0, 1],
+      [0, 1, -1],
+      [0, -1, 1],
+    ];
+    for (let iter = 0; iter < 80; iter++) {
+      for (const v of interior) {
+        const sum = new Vector3();
+        let count = 0;
+        for (const [di, dj, dk] of offsets) {
+          const id = grid.get(gkey(v.i + di, v.j + dj, v.k + dk));
+          if (id === undefined) continue;
+          sum.add(work.position(id));
+          count++;
+        }
+        if (count === 0) continue;
+        sum.multiplyScalar(1 / count);
+        const vert = work.vertices.get(v.id);
+        if (vert) {
+          vert.x = sum.x;
+          vert.y = sum.y;
+          vert.z = sum.z;
+        }
+      }
+    }
+    const tris: number[][] = [];
+    for (let i = 0; i <= n - 1; i++) {
+      for (let j = 0; j <= n - 1 - i; j++) {
+        const k = n - 1 - i - j;
+        if (k < 0) continue;
+        const a = grid.get(gkey(i + 1, j, k));
+        const b = grid.get(gkey(i, j + 1, k));
+        const c = grid.get(gkey(i, j, k + 1));
+        if (a === undefined || b === undefined || c === undefined) return false;
+        tris.push([a, b, c]);
+      }
+    }
+    for (let i = 0; i <= n - 2; i++) {
+      for (let j = 0; j <= n - 2 - i; j++) {
+        const k = n - 2 - i - j;
+        if (k < 0) continue;
+        const a = grid.get(gkey(i, j + 1, k + 1));
+        const b = grid.get(gkey(i + 1, j, k + 1));
+        const c = grid.get(gkey(i + 1, j + 1, k));
+        if (a === undefined || b === undefined || c === undefined) return false;
+        tris.push([a, b, c]);
+      }
+    }
+    const capN = newellNormal(loop.map((id) => work.position(id)));
+    if (capN.length() < 1e-9) return false;
+    const total = new Vector3();
+    for (const tri of tris) {
+      const nrm = newellNormal(tri.map((id) => work.position(id)));
+      if (nrm.length() < 1e-9) return false;
+      total.add(nrm);
+    }
+    if (total.dot(capN) < 1e-12) return false;
+    const flip = total.dot(capN) < 0;
+    for (const tri of tris) {
+      addWorkFace([flip ? [tri[0], tri[2], tri[1]] : tri], 'cap', null, true);
+    }
+    return true;
+  };
+
+  /**
+   * Fill a corner where two rounded edges meet and the third edge is not
+   * beveled. The loop has two profile chains of `segments` edges between the
+   * face corner and the point on the untouched edge. A ruled strip between
+   * the two chains closes it without a pinched fan.
+   */
+  const addRoundedLensPatch = (loop: number[]): boolean => {
+    const n = settings.segments;
+    if (loop.length !== 2 * n) return false;
+    const corners: number[] = [];
+    for (let i = 0; i < loop.length; i++) if (!profileEdge.has(loop[i])) corners.push(i);
+    if (corners.length !== 2) return false;
+    const c0 = corners[0];
+    if (corners[1] !== c0 + n) return false;
+    const L = loop.length;
+    const chainA: number[] = [];
+    const chainD: number[] = [];
+    for (let k = 0; k <= n; k++) {
+      chainA.push(loop[(c0 + k) % L]);
+      chainD.push(loop[(c0 + 2 * n - k) % L]);
+    }
+    if (chainA[0] !== chainD[0] || chainA[n] !== chainD[n]) return false;
+    const capN = newellNormal(loop.map((id) => work.position(id)));
+    if (capN.length() < 1e-9) return false;
+    const tris: number[][] = [];
+    const total = new Vector3();
+    const addTri = (tri: number[]): boolean => {
+      if (new Set(tri).size !== 3) return true;
+      const pts = tri.map((id) => work.position(id));
+      const nrm = newellNormal(pts);
+      if (nrm.length() < 1e-9) return false;
+      total.add(nrm);
+      tris.push(tri);
+      return true;
+    };
+    for (let k = 0; k < n; k++) {
+      if (!addTri([chainA[k], chainA[k + 1], chainD[k + 1]])) return false;
+      if (!addTri([chainA[k], chainD[k + 1], chainD[k]])) return false;
+    }
+    if (total.dot(capN) < 1e-12) return false;
+    const flip = total.dot(capN) < 0;
+    for (const tri of tris) {
+      addWorkFace([flip ? [tri[0], tri[2], tri[1]] : tri], 'cap', null, true);
+    }
+    return true;
+  };
+
   let guard = 0;
   for (;;) {
     if (++guard > 2000) return false;
@@ -642,6 +885,62 @@ function bevelGeneralEdges(
     const capNormal = newellNormal(pts);
     if (capNormal.length() < 1e-9) return false;
     const capSmooth = chain.some((o) => work.faces.get(o.faceId)?.smooth === true);
+    const roundCorner =
+      capLoop.length > 3 &&
+      chain.every((o) => {
+        const face = work.faces.get(o.faceId);
+        return faceKind.get(o.faceId) === 'bevel' && face?.smooth === true;
+      });
+    if (roundCorner) {
+      const owners = new Set<number>();
+      let hasOwner = true;
+      for (const o of chain) {
+        const a = profileOwner.get(o.u);
+        const b = profileOwner.get(o.v);
+        if (a === undefined || b === undefined || a !== b) {
+          hasOwner = false;
+          break;
+        }
+        owners.add(a);
+      }
+      const owner = hasOwner && owners.size === 1 ? [...owners][0] : null;
+      const loopPts = capLoop.map((id) => work.position(id));
+      const fan = owner !== null ? roundedCornerCenter(owner, loopPts) : null;
+      if (fan && !fan.spherical && owner !== null) {
+        if (addMixedCornerPatch(capLoop)) continue;
+        if (addRoundedLensPatch(capLoop)) continue;
+      }
+      if (fan) {
+        const center = fan.center;
+        const nearBoundary = loopPts.some((p) => p.distanceTo(center) < WELD_EPS * 4);
+        if (!nearBoundary) {
+          const centerId = addWeldedVertex(work, center);
+          let valid = !capLoop.includes(centerId);
+          if (valid) {
+            for (let i = 0; i < capLoop.length; i++) {
+              const a = work.position(capLoop[i]);
+              const b = work.position(capLoop[(i + 1) % capLoop.length]);
+              const n = newellNormal([center, a, b]);
+              if (n.length() < 1e-10) {
+                valid = false;
+                break;
+              }
+            }
+          }
+          if (valid) {
+            for (let i = 0; i < capLoop.length; i++) {
+              addWorkFace(
+                [[centerId, capLoop[i], capLoop[(i + 1) % capLoop.length]]],
+                'cap',
+                null,
+                true,
+              );
+            }
+            continue;
+          }
+        }
+      }
+    }
     if (capLoop.length === 3) {
       addWorkFace([capLoop], 'cap', null, capSmooth);
     } else {
@@ -888,6 +1187,7 @@ function clipSolidByPlane(
   vanished: Set<number> | null = null,
 ): boolean {
   const updates = new Map<number, number[] | null>();
+  const cutIds = new Set<number>();
   let didCut = false;
   for (const face of [...model.faces.values()]) {
     if (face.loops.length !== 1) return false;
@@ -918,12 +1218,15 @@ function clipSolidByPlane(
           const id = cutVertex(model, prevId, currId, sp, sc);
           if (id === null) return false;
           out.push(id);
+          cutIds.add(id);
         }
         out.push(currId);
+        if (Math.abs(sc) <= SIDE_EPS) cutIds.add(currId);
       } else if (pin) {
         const id = cutVertex(model, prevId, currId, sp, sc);
         if (id === null) return false;
         out.push(id);
+        cutIds.add(id);
       }
     }
     const clipped = collapseDuplicates(out);
@@ -952,11 +1255,9 @@ function clipSolidByPlane(
   for (const face of model.faces.values()) {
     for (const loop of face.loops) {
       for (const id of loop) {
-        if (seen.has(id)) continue;
-        if (Math.abs(normal.dot(model.position(id)) - c) <= 1e-5) {
-          seen.add(id);
-          onPlane.push(id);
-        }
+        if (seen.has(id) || !cutIds.has(id)) continue;
+        seen.add(id);
+        onPlane.push(id);
       }
     }
   }
@@ -1017,6 +1318,199 @@ function bevelConvexEdges(model: Model, planes: BevelPlane[]): boolean {
   if (!closedManifold(work)) return false;
   replaceModelGeometry(model, work);
   return true;
+}
+
+/**
+ * Round every edge of a convex solid from its inward offset core. Offsetting
+ * each face plane by the radius gives a smaller solid. Rounding that core with
+ * the same radius gives the finished shape: faces that vanish keep their
+ * neighbours as a new edge, so a thin ridge gets one smooth round instead of
+ * overlapping edge cuts.
+ */
+function bevelRoundConvexSolid(model: Model, radius: number, segments: number): boolean {
+  const faces = [...model.faces.values()];
+  if (faces.length < 4) return false;
+  const normals = faces.map((f) => model.faceNormal(f));
+  const offsets = faces.map((f, i) => normals[i].dot(model.position(f.loops[0][0])));
+  const planes: BevelPlane[] = [];
+  const activeFaces = new Set<number>();
+  for (let i = 0; i < faces.length; i++) {
+    for (let j = i + 1; j < faces.length; j++) {
+      const ni = normals[i];
+      const nj = normals[j];
+      const d = new Vector3().crossVectors(ni, nj);
+      const dl2 = d.lengthSq();
+      if (dl2 < 1e-8) continue;
+      const ci = offsets[i] - radius;
+      const cj = offsets[j] - radius;
+      const x0 = new Vector3()
+        .addScaledVector(new Vector3().crossVectors(nj, d), ci)
+        .addScaledVector(new Vector3().crossVectors(d, ni), cj)
+        .multiplyScalar(1 / dl2);
+      const dh = d.clone().multiplyScalar(1 / Math.sqrt(dl2));
+      let tmin = -Infinity;
+      let tmax = Infinity;
+      let feasible = true;
+      for (let k = 0; k < faces.length; k++) {
+        if (k === i || k === j) continue;
+        const a = normals[k].dot(x0) - (offsets[k] - radius);
+        const b = normals[k].dot(dh);
+        if (b > 1e-7) tmax = Math.min(tmax, -a / b);
+        else if (b < -1e-7) tmin = Math.max(tmin, -a / b);
+        else if (a > 1e-5) {
+          feasible = false;
+          break;
+        }
+      }
+      if (!feasible || tmax - tmin <= 1e-4) continue;
+      activeFaces.add(i);
+      activeFaces.add(j);
+      const dot = clampedDot(ni, nj);
+      if (dot > 1 - 1e-6 || dot < -1 + 1e-4) continue;
+      const alpha = Math.acos(dot);
+      const e = nj.clone().addScaledVector(ni, -dot);
+      if (e.lengthSq() < 1e-12) continue;
+      e.normalize();
+      const delta = alpha / segments;
+      for (let s = 0; s < segments; s++) {
+        const theta = (s + 0.5) * delta;
+        const u = ni
+          .clone()
+          .multiplyScalar(Math.cos(theta))
+          .addScaledVector(e, Math.sin(theta))
+          .normalize();
+        planes.push({ normal: u, c: u.dot(x0) + radius, smooth: true });
+      }
+    }
+  }
+  if (activeFaces.size < 4 || planes.length === 0) return false;
+  // Spherical corner facets: tangent planes around each vertex of the inner
+  // solid fill the gap between the edge strips with small, even steps.
+  const activeList = [...activeFaces];
+  const seenVertices: Array<{ p: Vector3; faces: Set<number> }> = [];
+  for (let ai = 0; ai < activeList.length; ai++) {
+    for (let aj = ai + 1; aj < activeList.length; aj++) {
+      for (let ak = aj + 1; ak < activeList.length; ak++) {
+        const i = activeList[ai];
+        const j = activeList[aj];
+        const k = activeList[ak];
+        const ni = normals[i];
+        const nj = normals[j];
+        const nk = normals[k];
+        const njxk = new Vector3().crossVectors(nj, nk);
+        const det = ni.dot(njxk);
+        if (Math.abs(det) < 1e-7) continue;
+        const x = new Vector3()
+          .addScaledVector(njxk, offsets[i] - radius)
+          .addScaledVector(new Vector3().crossVectors(nk, ni), offsets[j] - radius)
+          .addScaledVector(new Vector3().crossVectors(ni, nj), offsets[k] - radius)
+          .multiplyScalar(1 / det);
+        let feasible = true;
+        for (let l = 0; l < faces.length; l++) {
+          if (normals[l].dot(x) - (offsets[l] - radius) > 1e-4) {
+            feasible = false;
+            break;
+          }
+        }
+        if (!feasible) continue;
+        const incident = new Set<number>();
+        for (const l of activeList) {
+          if (Math.abs(normals[l].dot(x) - (offsets[l] - radius)) <= 1e-4) incident.add(l);
+        }
+        if (incident.size < 3) continue;
+        const existing = seenVertices.find((v) => v.p.distanceTo(x) < 1e-4);
+        if (existing) {
+          for (const l of incident) existing.faces.add(l);
+        } else {
+          seenVertices.push({ p: x, faces: incident });
+        }
+      }
+    }
+  }
+  // The inner core must be a real 3D solid. Reject a radius that collapses it
+  // onto a plane or line, such as half the width of a box.
+  if (seenVertices.length < 4) return false;
+  const corePts = seenVertices.map((v) => v.p);
+  const p0 = corePts[0];
+  let p1 = p0;
+  let maxD = 0;
+  for (const p of corePts) {
+    const d = p.distanceTo(p0);
+    if (d > maxD) {
+      maxD = d;
+      p1 = p;
+    }
+  }
+  if (maxD < 1e-7) return false;
+  let maxArea = 0;
+  for (const p of corePts) {
+    maxArea = Math.max(maxArea, new Vector3().crossVectors(p1.clone().sub(p0), p.clone().sub(p0)).length());
+  }
+  if (maxArea <= 1e-8 * maxD * maxD) return false;
+  let maxVol = 0;
+  const e1 = p1.clone().sub(p0);
+  for (const p of corePts) {
+    const e2 = p.clone().sub(p0);
+    const cr = new Vector3().crossVectors(e1, e2);
+    for (const q of corePts) {
+      maxVol = Math.max(maxVol, Math.abs(cr.dot(q.clone().sub(p0))));
+    }
+  }
+  if (maxVol <= 1e-8 * maxD * maxD * maxD) return false;
+
+  // Sample each spherical normal cone with angle-based geodesic steps. Linear
+  // face-normal weights bunch up and leave big creases when face angles differ
+  // from 90 degrees. The outer boundary arc of every cone is already covered
+  // by the edge strip planes, so only interior and cone-spoke points are added.
+  const cornerSteps = Math.min(Math.max(segments, 3), 4);
+  const cornerDirections = new Set<string>();
+  const slerpDir = (a: Vector3, b: Vector3, t: number): Vector3 => {
+    const theta = Math.acos(clampedDot(a, b));
+    const sin = Math.sin(theta);
+    if (theta < 1e-5 || sin < 1e-8) return a.clone().lerp(b, t).normalize();
+    return a
+      .clone()
+      .multiplyScalar(Math.sin((1 - t) * theta) / sin)
+      .addScaledVector(b, Math.sin(t * theta) / sin);
+  };
+  for (const vertex of seenVertices) {
+    const idList = [...vertex.faces];
+    const axis = new Vector3();
+    for (const id of idList) axis.add(normals[id]);
+    if (axis.lengthSq() < 1e-10) continue;
+    axis.normalize();
+    const ref = Math.abs(axis.x) > 0.9 ? new Vector3(0, 1, 0) : new Vector3(1, 0, 0);
+    const u = new Vector3().crossVectors(axis, ref).normalize();
+    const v = new Vector3().crossVectors(axis, u);
+    idList.sort((a, b) => {
+      const na = normals[a];
+      const nb = normals[b];
+      return Math.atan2(na.dot(v), na.dot(u)) - Math.atan2(nb.dot(v), nb.dot(u));
+    });
+    for (let s = 0; s < idList.length; s++) {
+      const na = normals[idList[s]];
+      const nb = normals[idList[(s + 1) % idList.length]];
+      if (Math.abs(na.dot(new Vector3().crossVectors(nb, axis))) < 1e-7) continue;
+      for (let i = 0; i <= cornerSteps; i++) {
+        for (let j = 0; j <= cornerSteps - i; j++) {
+          const k = cornerSteps - i - j;
+          if (k === 0) continue;
+          const denom = i + j;
+          const tab = denom > 0 ? i / denom : 0;
+          const pab = slerpDir(na, nb, tab);
+          const uDir = slerpDir(pab, axis, k / cornerSteps);
+          if (uDir.lengthSq() < 1e-12) continue;
+          uDir.normalize();
+          const key = `${uDir.x.toFixed(4)},${uDir.y.toFixed(4)},${uDir.z.toFixed(4)}`;
+          if (cornerDirections.has(key)) continue;
+          cornerDirections.add(key);
+          planes.push({ normal: uDir, c: uDir.dot(vertex.p) + radius, smooth: true });
+        }
+      }
+    }
+  }
+  for (const i of activeFaces) planes.push({ normal: normals[i], c: offsets[i] });
+  return bevelConvexEdges(model, planes);
 }
 
 interface ModelComponent {
@@ -1116,6 +1610,20 @@ function mergeComponent(target: Model, source: Model, comp: ModelComponent): voi
  * mitering cut path even when the model also holds other solids. Other solids
  * use the general trim path. Returns true when the model was changed.
  */
+/** True when the selected edges cover every edge of the solid. */
+function componentFullySelected(model: Model, edges: Array<[number, number]>): boolean {
+  const allEdges = new Set<string>();
+  for (const face of model.faces.values()) {
+    for (const loop of face.loops) {
+      for (let i = 0; i < loop.length; i++) {
+        allEdges.add(edgeKey(loop[i], loop[(i + 1) % loop.length]));
+      }
+    }
+  }
+  const chosen = new Set(edges.map(([a, b]) => edgeKey(a, b)));
+  return allEdges.size === chosen.size && [...allEdges].every((k) => chosen.has(k));
+}
+
 export function bevelEdges(
   model: Model,
   edges: Array<[number, number]>,
@@ -1157,16 +1665,24 @@ export function bevelEdges(
     if (!comp) continue;
     const sub = buildComponentModel(model, comp, combined.nextVertexId, combined.nextFaceId);
     let ok = false;
+    const fullSolid = componentFullySelected(sub, groupEdges);
     if (isConvexSolid(sub)) {
-      const planes: BevelPlane[] = [];
-      for (const [a, b] of groupEdges) {
-        const edgePlanes = bevelPlanesFor(sub, a, b, distance, settings);
-        if (edgePlanes) planes.push(...edgePlanes);
+      if (settings.round && fullSolid) {
+        // A full-solid rounded bevel is all or nothing. Do not fall back to
+        // independent edge cuts, which can fold when the radius is too large.
+        ok = bevelRoundConvexSolid(sub, distance, settings.segments);
+      } else {
+        const planes: BevelPlane[] = [];
+        for (const [a, b] of groupEdges) {
+          const edgePlanes = bevelPlanesFor(sub, a, b, distance, settings);
+          if (edgePlanes) planes.push(...edgePlanes);
+        }
+        if (planes.length > 0) ok = bevelConvexEdges(sub, planes);
       }
-      if (planes.length > 0) ok = bevelConvexEdges(sub, planes);
     } else {
       ok = bevelGeneralEdges(sub, groupEdges, distance, settings);
-      if (!ok) {
+      if (!ok && !fullSolid) {
+        // Partial selections keep the edges that can be beveled on their own.
         let changedSub = false;
         for (const [a, b] of groupEdges) {
           if (bevelGeneralEdges(sub, [[a, b]], distance, settings)) changedSub = true;
