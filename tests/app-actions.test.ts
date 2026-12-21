@@ -30,10 +30,18 @@ import { bytesToBase64, parseProjectFile } from '../src/core/projectFile';
 import type { DesktopBridge, DesktopExportRequest } from '../src/app/desktopBridge';
 import {
   DEFAULT_WINDOW_PARAMS,
+  WINDOW_NUMERIC_KEYS,
+  WINDOW_TOGGLE_KEYS,
   insertWindowComponent,
   updateWindowComponent,
   windowParamsFromNode,
+  type WindowParams,
 } from '../src/core/window';
+import {
+  confirmImportDialog as confirmImportDialogChanges,
+  previewImportFiles as previewImportDialogFiles,
+  type ImportDialogHost,
+} from '../src/app/importDialog';
 
 const V = (x: number, y: number, z: number) => new Vector3(x, y, z);
 
@@ -43,6 +51,7 @@ class FakeElement {
   textContent = '';
   title = '';
   value = '';
+  files: Array<{ name: string }> = [];
   type = '';
   href = '';
   download = '';
@@ -81,6 +90,10 @@ class FakeElement {
   };
 
   constructor(public readonly tagName: string) {}
+
+  get valueAsNumber(): number {
+    return this.value.trim() === '' ? Number.NaN : Number(this.value);
+  }
 
   append(...nodes: FakeElement[]): void {
     for (const node of nodes) this.children.push(node);
@@ -225,6 +238,11 @@ function makeAppHarness(scene: Scene): AppHarness {
   const body = new FakeElement('body');
   vi.stubGlobal('document', {
     createElement: (tag: string) => new FakeElement(tag),
+    createTextNode: (text: string) => {
+      const node = new FakeElement('#text');
+      node.textContent = text;
+      return node;
+    },
     getElementById: (id: string) => elementsById.get(id) ?? null,
     body,
   });
@@ -4106,5 +4124,334 @@ describe('App open, save and export', () => {
     expect(h.scaleFigureBtn.classList.contains('active')).toBe(false);
     expect(h.app.activeTool.id).toBe('select');
     expect(h.placeFigureBtn.classList.contains('active')).toBe(false);
+  });
+});
+
+type SettingsApi = {
+  openSettingsDialog(): void;
+  closeSettingsDialog(): void;
+  onSettingsSystemChange(): void;
+  onSettingsGridUnitChange(): void;
+  onSettingsTileUnitChange(): void;
+  applySettingsDialog(): void;
+  readWindowParamsFromPanel(): WindowParams;
+  importDialogHost(): ImportDialogHost;
+};
+
+interface SettingsHarness extends AppHarness {
+  raw: Record<string, any>;
+  api: SettingsApi;
+  storage: Map<string, string>;
+  settingsDialog: FakeElement;
+  settingsUnitsInput: FakeElement;
+  settingsGridValueInput: FakeElement;
+  settingsGridUnitInput: FakeElement;
+  settingsTileWidthInput: FakeElement;
+  settingsTileHeightInput: FakeElement;
+  settingsTileUnitInput: FakeElement;
+  settingsErrorEl: FakeElement;
+  gridSpacingBtn: FakeElement;
+  windowUnitLabels: FakeElement[];
+  windowNumericInputs: Record<string, FakeElement>;
+  windowToggleInputs: Record<string, FakeElement>;
+  setGridSpacing: ReturnType<typeof vi.fn>;
+  updatePalette: ReturnType<typeof vi.fn>;
+}
+
+function makeSettingsHarness(scene: Scene, initialStorage: Record<string, string> = {}): SettingsHarness {
+  const base = makeAppHarness(scene);
+  const raw = base.app as unknown as Record<string, any>;
+  const storage = new Map<string, string>(Object.entries(initialStorage));
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      storage.set(key, String(value));
+    },
+    removeItem: (key: string) => {
+      storage.delete(key);
+    },
+  });
+  const make = (tag: string) => new FakeElement(tag);
+  const settingsDialog = make('div');
+  settingsDialog.classList.add('hidden');
+  const settingsUnitsInput = make('select');
+  settingsUnitsInput.value = 'imperial';
+  const settingsGridValueInput = make('input');
+  const settingsGridUnitInput = make('select');
+  const settingsTileWidthInput = make('input');
+  const settingsTileHeightInput = make('input');
+  const settingsTileUnitInput = make('select');
+  const settingsErrorEl = make('span');
+  const gridSpacingBtn = make('button');
+  gridSpacingBtn.textContent = "1'";
+  const windowUnitLabels = Array.from({ length: 9 }, () => make('span'));
+  const windowNumericInputs = Object.fromEntries(
+    WINDOW_NUMERIC_KEYS.map((key) => [key, make('input')]),
+  ) as Record<string, FakeElement>;
+  const windowToggleInputs = Object.fromEntries(
+    WINDOW_TOGGLE_KEYS.map((key) => [key, make('input')]),
+  ) as Record<string, FakeElement>;
+  const setGridSpacing = vi.fn();
+  (raw.view as { setGridSpacing?: (step: number) => void }).setGridSpacing = setGridSpacing;
+  const updatePalette = vi.fn();
+  Object.assign(raw, {
+    settingsDialog,
+    settingsUnitsInput,
+    settingsGridValueInput,
+    settingsGridUnitInput,
+    settingsTileWidthInput,
+    settingsTileHeightInput,
+    settingsTileUnitInput,
+    settingsErrorEl,
+    gridSpacingBtn,
+    windowUnitLabels,
+    windowNumericInputs,
+    windowToggleInputs,
+    gridSpacing: 12,
+    unitSystem: 'imperial',
+    defaultTileWidth: 24,
+    defaultTileHeight: 24,
+    settingsGridUnit: 'ft',
+    settingsTileUnit: 'in',
+    imagePlaneWidth: 48,
+    updateTexturePaletteUI: updatePalette,
+  });
+  return {
+    ...base,
+    raw,
+    api: base.app as unknown as SettingsApi,
+    storage,
+    settingsDialog,
+    settingsUnitsInput,
+    settingsGridValueInput,
+    settingsGridUnitInput,
+    settingsTileWidthInput,
+    settingsTileHeightInput,
+    settingsTileUnitInput,
+    settingsErrorEl,
+    gridSpacingBtn,
+    windowUnitLabels,
+    windowNumericInputs,
+    windowToggleInputs,
+    setGridSpacing,
+    updatePalette,
+  };
+}
+
+describe('App settings dialog', () => {
+  it('applies unit, grid, and texture defaults, converts metric values, and saves them', () => {
+    const h = makeSettingsHarness(new Scene());
+    h.api.openSettingsDialog();
+    expect(h.settingsDialog.classList.contains('hidden')).toBe(false);
+    expect(h.settingsUnitsInput.value).toBe('imperial');
+    expect(h.settingsGridValueInput.value).toBe('1');
+    expect(h.settingsGridUnitInput.value).toBe('ft');
+    expect(h.settingsTileWidthInput.value).toBe('24');
+    expect(h.settingsTileHeightInput.value).toBe('24');
+    expect(h.settingsTileUnitInput.value).toBe('in');
+
+    h.settingsUnitsInput.value = 'metric';
+    h.api.onSettingsSystemChange();
+    expect(h.settingsGridValueInput.value).toBe('30.48');
+    expect(h.settingsGridUnitInput.value).toBe('cm');
+    expect(h.settingsGridUnitInput.children.map((option) => option.value)).toEqual(['m', 'cm']);
+    expect(h.settingsTileWidthInput.value).toBe('60.96');
+    expect(h.settingsTileHeightInput.value).toBe('60.96');
+    expect(h.settingsTileUnitInput.value).toBe('cm');
+    expect(h.settingsTileUnitInput.children.map((option) => option.value)).toEqual(['cm', 'm']);
+
+    h.settingsGridUnitInput.value = 'm';
+    h.api.onSettingsGridUnitChange();
+    expect(h.settingsGridValueInput.value).toBe('0.3048');
+    h.settingsTileUnitInput.value = 'm';
+    h.api.onSettingsTileUnitChange();
+    expect(h.settingsTileWidthInput.value).toBe('0.6096');
+
+    h.settingsGridValueInput.value = '1';
+    h.settingsTileWidthInput.value = '0.6';
+    h.settingsTileHeightInput.value = '0.4';
+    h.api.applySettingsDialog();
+
+    expect(h.app.unitSystem).toBe('metric');
+    expect(h.app.gridStep).toBeCloseTo(39.37007874, 6);
+    expect(h.app.defaultTileWidth).toBeCloseTo(23.62204724, 6);
+    expect(h.app.defaultTileHeight).toBeCloseTo(15.7480315, 6);
+    expect(h.gridSpacingBtn.textContent).toBe('1 m');
+    expect(h.setGridSpacing).toHaveBeenCalledTimes(1);
+    expect(h.setGridSpacing.mock.calls[0][0]).toBeCloseTo(39.37007874, 6);
+    expect(h.settingsDialog.classList.contains('hidden')).toBe(true);
+    expect(h.settingsErrorEl.textContent).toBe('');
+    expect(h.hintEl.textContent).toBe('Settings saved.');
+    expect(h.updatePalette).toHaveBeenCalled();
+    expect(h.storage.get('modelmax3d.unitSystem')).toBe('metric');
+    expect(Number(h.storage.get('modelmax3d.gridSpacing'))).toBeCloseTo(39.37007874, 6);
+    expect(Number(h.storage.get('modelmax3d.defaultTileWidth'))).toBeCloseTo(23.62204724, 6);
+    expect(Number(h.storage.get('modelmax3d.defaultTileHeight'))).toBeCloseTo(15.7480315, 6);
+  });
+
+  it('keeps the current settings when the dialog is cancelled', () => {
+    const h = makeSettingsHarness(new Scene());
+    h.api.openSettingsDialog();
+    h.settingsUnitsInput.value = 'metric';
+    h.api.onSettingsSystemChange();
+    h.settingsGridValueInput.value = '5';
+    h.settingsTileWidthInput.value = '99';
+    h.settingsTileHeightInput.value = '88';
+
+    h.api.closeSettingsDialog();
+
+    expect(h.settingsDialog.classList.contains('hidden')).toBe(true);
+    expect(h.app.unitSystem).toBe('imperial');
+    expect(h.app.gridStep).toBe(12);
+    expect(h.app.defaultTileWidth).toBe(24);
+    expect(h.app.defaultTileHeight).toBe(24);
+    expect(h.gridSpacingBtn.textContent).toBe("1'");
+    expect(h.setGridSpacing).not.toHaveBeenCalled();
+    expect(h.storage.size).toBe(0);
+
+    h.api.openSettingsDialog();
+    expect(h.settingsUnitsInput.value).toBe('imperial');
+    expect(h.settingsGridUnitInput.value).toBe('ft');
+    expect(h.settingsGridValueInput.value).toBe('1');
+    expect(h.settingsTileUnitInput.value).toBe('in');
+    expect(h.settingsTileWidthInput.value).toBe('24');
+    expect(h.settingsTileHeightInput.value).toBe('24');
+  });
+
+  it('converts active window fields to centimeters and reads them back as inches', () => {
+    const h = makeSettingsHarness(new Scene());
+    const params: WindowParams = {
+      ...DEFAULT_WINDOW_PARAMS,
+      frame_width: 30,
+      frame_depth: 12,
+      frame_offset: -6,
+      rows: 3,
+      cols: 2,
+      include_sash: true,
+      cut_wall_opening: false,
+      cut_through_wall: true,
+    };
+    h.raw.activeTool = { id: 'window', measurementLabel: null, hint: 'Window' };
+    h.raw.tools = {
+      ...(h.raw.tools as Record<string, unknown>),
+      window: { currentParams: params },
+    };
+    h.api.openSettingsDialog();
+    h.settingsUnitsInput.value = 'metric';
+    h.api.onSettingsSystemChange();
+    h.api.applySettingsDialog();
+
+    expect(h.app.unitSystem).toBe('metric');
+    expect(h.windowUnitLabels.map((label) => label.textContent)).toEqual(Array(9).fill('cm'));
+    expect(h.windowNumericInputs.frame_width.value).toBe('76.2');
+    expect(h.windowNumericInputs.frame_depth.value).toBe('30.48');
+    expect(h.windowNumericInputs.frame_offset.value).toBe('-15.24');
+    expect(h.windowNumericInputs.rows.value).toBe('3');
+    expect(h.windowNumericInputs.cols.value).toBe('2');
+    expect(h.windowNumericInputs.glass_inset_z.value).toBe('0');
+    expect(h.windowToggleInputs.include_sash.checked).toBe(true);
+    expect(h.windowToggleInputs.cut_wall_opening.checked).toBe(false);
+    expect(h.windowToggleInputs.cut_through_wall.checked).toBe(true);
+
+    h.windowNumericInputs.frame_width.value = '100';
+    h.windowNumericInputs.frame_depth.value = '25.4';
+    h.windowNumericInputs.frame_offset.value = '-10';
+    h.windowNumericInputs.rows.value = '4';
+    h.windowToggleInputs.include_sash.checked = false;
+    const read = h.api.readWindowParamsFromPanel();
+    expect(read.frame_width).toBeCloseTo(100 / 2.54, 6);
+    expect(read.frame_depth).toBeCloseTo(10, 6);
+    expect(read.frame_offset).toBeCloseTo(-10 / 2.54, 6);
+    expect(read.rows).toBe(4);
+    expect(read.cols).toBe(2);
+    expect(read.include_sash).toBe(false);
+    expect(read.cut_wall_opening).toBe(false);
+    expect(read.cut_through_wall).toBe(true);
+  });
+
+  it('uses the saved metric texture tile defaults for new texture imports', () => {
+    const h = makeSettingsHarness(new Scene());
+    h.api.openSettingsDialog();
+    h.settingsUnitsInput.value = 'metric';
+    h.api.onSettingsSystemChange();
+    h.settingsGridUnitInput.value = 'm';
+    h.api.onSettingsGridUnitChange();
+    h.settingsGridValueInput.value = '1';
+    h.settingsTileUnitInput.value = 'm';
+    h.api.onSettingsTileUnitChange();
+    h.settingsTileWidthInput.value = '0.6';
+    h.settingsTileHeightInput.value = '0.4';
+    h.api.applySettingsDialog();
+
+    const importDialog = new FakeElement('div');
+    importDialog.classList.add('hidden');
+    const importFilesInput = new FakeElement('input');
+    const importSetsEl = new FakeElement('div');
+    const importErrorEl = new FakeElement('span');
+    importFilesInput.files = [
+      Object.assign(new Blob(['base'], { type: 'image/png' }), { name: 'Brick_BaseColor.png' }),
+      Object.assign(new Blob(['normal'], { type: 'image/png' }), { name: 'Brick_Normal.png' }),
+    ];
+    Object.assign(h.raw, {
+      importDialog,
+      importFilesInput,
+      importSetsEl,
+      importErrorEl,
+      importDialogState: { files: [], sets: [] },
+      activeCategory: 'Textures',
+    });
+    const host = h.api.importDialogHost();
+    expect(host.unitSystem).toBe('metric');
+    expect(host.defaultTileWidth).toBeCloseTo(23.62204724, 6);
+    expect(host.defaultTileHeight).toBeCloseTo(15.7480315, 6);
+
+    const persist = vi.fn();
+    host.persistTextureEntry = persist;
+    host.ensureCustomCategory = (raw) => raw.trim();
+    host.updateTexturePaletteUI = vi.fn();
+    host.rebuild = vi.fn();
+    host.setTexturePanelOpen = vi.fn();
+    host.setActiveMaterialId = vi.fn();
+    host.setActiveCategory = vi.fn();
+    previewImportDialogFiles(host);
+
+    expect(host.state.sets).toHaveLength(1);
+    const imported = host.state.sets[0];
+    expect(imported.unit).toBe('cm');
+    expect(imported.tileWidth).toBeCloseTo(23.62204724, 6);
+    expect(imported.tileHeight).toBeCloseTo(15.7480315, 6);
+    expect(imported.lockTile).toBe(false);
+    const card = importSetsEl.children[0];
+    expect(descendText(card)).toContain('Width (cm)');
+    expect(descendText(card)).toContain('Height (cm)');
+    const tileRow = card.children.find((child) => child.className === 'import-tile-row')!;
+    const widthInput = tileRow.children[0].children[1];
+    const heightInput = tileRow.children[1].children[1];
+    const unitSelect = tileRow.children[2].children[0];
+    expect(widthInput.value).toBe('60');
+    expect(heightInput.value).toBe('40');
+    expect(unitSelect.value).toBe('cm');
+    expect(unitSelect.children.map((option) => option.value)).toEqual(['cm', 'm']);
+
+    const palette = new TexturePalette();
+    const loadSpy = vi.spyOn(TextureLoader.prototype, 'load').mockReturnValue(new Texture());
+    const urlSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:import-defaults');
+    try {
+      host.palette = palette;
+      confirmImportDialogChanges(host);
+      expect(persist).toHaveBeenCalledTimes(1);
+      const entry = [...palette.entries.values()].find((item) => item.kind === 'texture');
+      expect(entry?.kind).toBe('texture');
+      if (entry?.kind === 'texture') {
+        expect(entry.tileWidth).toBeCloseTo(23.62204724, 6);
+        expect(entry.tileHeight).toBeCloseTo(15.7480315, 6);
+        expect(entry.lockTile).toBe(false);
+        expect(entry.name).toBe('Brick');
+      }
+    } finally {
+      palette.dispose();
+      loadSpy.mockRestore();
+      urlSpy.mockRestore();
+    }
   });
 });
