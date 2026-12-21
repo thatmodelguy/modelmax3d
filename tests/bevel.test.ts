@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { Vector3 } from 'three';
 import { ModelIndex } from '../src/core/indexing';
-import { Model, edgeKey } from '../src/core/model';
+import { Model, edgeKey, type Face } from '../src/core/model';
 import { addBox, addLooseEdge } from '../src/core/ops';
 import { bevelEdge, bevelEdges } from '../src/core/bevel';
 
@@ -949,5 +949,214 @@ describe('bevel sample cases', () => {
     const edges = new ModelIndex(m).edgeList.map((e) => [e.a, e.b] as [number, number]);
     expect(bevelEdges(m, edges, 9, { round: true, segments: 4 })).toBe(false);
     expect(m.serialize()).toBe(before);
+  });
+});
+
+interface CupSpec {
+  sides: number;
+  outer: number;
+  inner: number;
+  height: number;
+  floor: number;
+  smooth?: boolean;
+}
+
+interface CupParts {
+  bottom: Face;
+  floor: Face;
+  rim: Face;
+  outerQuads: Face[];
+  innerQuads: Face[];
+}
+
+const CUP_SPEC: CupSpec = {
+  sides: 48,
+  outer: 50.155,
+  inner: 36.503,
+  height: 119.287,
+  floor: 27.485,
+};
+
+/** Hollow cup with a closed bottom, wall ring, inner floor and a rim face with a hole loop. */
+function makeCup(spec: CupSpec): Model {
+  const { sides: N, outer: Ro, inner: Ri, height: H, floor: F } = spec;
+  const smooth = spec.smooth === true;
+  const m = new Model();
+  const ring = (r: number, z: number): number[] =>
+    Array.from({ length: N }, (_, i) => {
+      const t = (2 * Math.PI * i) / N;
+      return m.addVertex(V(r * Math.cos(t), r * Math.sin(t), z));
+    });
+  const OB = ring(Ro, 0);
+  const OT = ring(Ro, H);
+  const IB = ring(Ri, F);
+  const IT = ring(Ri, H);
+  m.addFace([[OB[0], ...OB.slice(1).reverse()]], smooth);
+  for (let i = 0; i < N; i++) {
+    const j = (i + 1) % N;
+    m.addFace([[OB[i], OB[j], OT[j], OT[i]]], smooth);
+    m.addFace([[IT[i], IT[j], IB[j], IB[i]]], smooth);
+  }
+  m.addFace([[...IB]], smooth);
+  m.addFace([[...OT], [IT[0], ...IT.slice(1).reverse()]], smooth);
+  m.prune();
+  return m;
+}
+
+function cupParts(m: Model, spec: CupSpec): CupParts {
+  const faces = [...m.faces.values()];
+  const radius = (f: Face): number => {
+    const p = m.position(f.loops[0][0]);
+    return Math.hypot(p.x, p.y);
+  };
+  const bottom = faces.find(
+    (f) =>
+      f.loops.length === 1 &&
+      f.loops[0].length === spec.sides &&
+      f.loops[0].every((v) => Math.abs(m.position(v).z) < 1e-6),
+  )!;
+  const floor = faces.find(
+    (f) =>
+      f.loops.length === 1 &&
+      f.loops[0].length === spec.sides &&
+      f.loops[0].every((v) => Math.abs(m.position(v).z - spec.floor) < 1e-6),
+  )!;
+  const rim = faces.find((f) => f.loops.length === 2)!;
+  const quads = faces.filter((f) => f.loops.length === 1 && f.loops[0].length === 4);
+  const mid = (spec.outer + spec.inner) / 2;
+  return {
+    bottom,
+    floor,
+    rim,
+    outerQuads: quads.filter((f) => radius(f) > mid),
+    innerQuads: quads.filter((f) => radius(f) < mid),
+  };
+}
+
+function loopEdges(loops: number[][]): [number, number][] {
+  const out: [number, number][] = [];
+  for (const loop of loops) {
+    for (let i = 0; i < loop.length; i++) out.push([loop[i], loop[(i + 1) % loop.length]]);
+  }
+  return out;
+}
+
+function verticalEdge(m: Model, face: Face): [number, number] {
+  const loop = face.loops[0];
+  for (let i = 0; i < loop.length; i++) {
+    const a = m.position(loop[i]);
+    const b = m.position(loop[(i + 1) % loop.length]);
+    if (Math.abs(a.x - b.x) < 1e-6 && Math.abs(a.y - b.y) < 1e-6) {
+      return [loop[i], loop[(i + 1) % loop.length]];
+    }
+  }
+  throw new Error('vertical edge not found');
+}
+
+function expectValidBevel(m: Model): void {
+  expect(manifoldOK(m)).toBe(true);
+  expect(windingConsistent(m)).toBe(true);
+  expect(allFacesPlanar(m)).toBe(true);
+  expect(smoothFoldEdges(m)).toBe(0);
+  expect(volume(m)).toBeGreaterThan(0);
+}
+
+describe('bevel on hollow cups', () => {
+  it('bevels the rim face of a cup with a hole loop', () => {
+    const optionCases: Array<{ round?: boolean; segments?: number }> = [{}, { round: true, segments: 4 }];
+    for (const sides of [12, 24, 48]) {
+      for (const options of optionCases) {
+        const spec = { ...CUP_SPEC, sides };
+        const m = makeCup(spec);
+        const before = volume(m);
+        const rim = cupParts(m, spec).rim;
+        expect(bevelEdges(m, loopEdges(rim.loops), 1, options)).toBe(true);
+        expectValidBevel(m);
+        expect(volume(m)).toBeLessThan(before);
+        expect(volume(m)).toBeGreaterThan(before * 0.9);
+      }
+    }
+    // Default rounded rim bevel at the real cup proportions.
+    const base = makeCup(CUP_SPEC);
+    const rim = cupParts(base, CUP_SPEC).rim;
+    expect(bevelEdges(base, loopEdges(rim.loops), 1, { round: true, segments: 6 })).toBe(true);
+    expectValidBevel(base);
+    // Small cuts with many segments exercise the lens seam tolerance.
+    for (const { sides, d } of [
+      { sides: 48, d: 0.05 },
+      { sides: 24, d: 0.015 },
+    ]) {
+      const spec: CupSpec = { sides, outer: 40, inner: 38, height: 80, floor: 10 };
+      const m = makeCup(spec);
+      const rimFace = cupParts(m, spec).rim;
+      expect(bevelEdges(m, loopEdges(rimFace.loops), d, { round: true, segments: 8 })).toBe(true);
+      expectValidBevel(m);
+    }
+  });
+
+  it('closes single edge and wall-face cuts on a cup', () => {
+    const spec = CUP_SPEC;
+    const cases: Array<{
+      edges: (m: Model, parts: CupParts) => [number, number][];
+      d: number;
+      options: { round?: boolean; segments?: number };
+    }> = [
+      { edges: (_m, p) => [loopEdges(p.outerQuads[0].loops)[0]], d: 1, options: {} },
+      { edges: (_m, p) => [loopEdges(p.outerQuads[0].loops)[0]], d: 1, options: { round: true, segments: 6 } },
+      { edges: (_m, p) => [loopEdges(p.outerQuads[0].loops)[2]], d: 1, options: { round: true, segments: 6 } },
+      { edges: (_m, p) => [[p.rim.loops[1][0], p.rim.loops[1][1]]], d: 0.5, options: {} },
+      { edges: (_m, p) => [[p.rim.loops[1][0], p.rim.loops[1][1]]], d: 0.5, options: { round: true, segments: 6 } },
+      { edges: (m, p) => [verticalEdge(m, p.outerQuads[0])], d: 1, options: {} },
+      { edges: (m, p) => [verticalEdge(m, p.outerQuads[0])], d: 1, options: { round: true, segments: 6 } },
+      { edges: (m, p) => [verticalEdge(m, p.innerQuads[0])], d: 1, options: { round: true, segments: 6 } },
+      { edges: (_m, p) => loopEdges(p.outerQuads[0].loops), d: 1, options: {} },
+      { edges: (_m, p) => loopEdges(p.outerQuads[0].loops), d: 1, options: { round: true, segments: 4 } },
+      { edges: (_m, p) => loopEdges(p.innerQuads[0].loops), d: 1, options: { round: true, segments: 6 } },
+    ];
+    for (const c of cases) {
+      const m = makeCup(spec);
+      const parts = cupParts(m, spec);
+      expect(bevelEdges(m, c.edges(m, parts), c.d, c.options)).toBe(true);
+      expectValidBevel(m);
+    }
+  });
+
+  it('rounds every edge of a cup without smooth folds', () => {
+    for (const { sides, segments } of [
+      { sides: 12, segments: 6 },
+      { sides: 16, segments: 4 },
+      { sides: 48, segments: 4 },
+    ]) {
+      const m = makeCup({ ...CUP_SPEC, sides });
+      const before = volume(m);
+      const edges = new ModelIndex(m).edgeList.map((e) => [e.a, e.b] as [number, number]);
+      expect(bevelEdges(m, edges, 0.5, { round: true, segments })).toBe(true);
+      expectValidBevel(m);
+      expect(volume(m)).toBeLessThan(before);
+    }
+  });
+
+  it('keeps smooth shading and small distances on thin-walled cups', () => {
+    const smoothSpec: CupSpec = { sides: 12, outer: 30, inner: 18, height: 70, floor: 15, smooth: true };
+    const baselineFolds = smoothFoldEdges(makeCup(smoothSpec));
+    const smooth = makeCup(smoothSpec);
+    const smoothParts = cupParts(smooth, smoothSpec);
+    expect(
+      bevelEdges(smooth, loopEdges(smoothParts.innerQuads[0].loops), 1, { round: true, segments: 6 }),
+    ).toBe(true);
+    expect(manifoldOK(smooth)).toBe(true);
+    expect(windingConsistent(smooth)).toBe(true);
+    expect(allFacesPlanar(smooth)).toBe(true);
+    expect(smoothFoldEdges(smooth)).toBeLessThanOrEqual(baselineFolds);
+
+    const thinSpec: CupSpec = { sides: 24, outer: 40, inner: 38, height: 80, floor: 10 };
+    for (const d of [0.005, 0.015, 0.5]) {
+      const m = makeCup(thinSpec);
+      const before = volume(m);
+      const rim = cupParts(m, thinSpec).rim;
+      expect(bevelEdges(m, loopEdges(rim.loops), d, { round: true, segments: 8 })).toBe(true);
+      expectValidBevel(m);
+      expect(volume(m)).toBeLessThan(before);
+    }
   });
 });

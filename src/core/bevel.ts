@@ -299,6 +299,27 @@ function buildLensPatch(
 }
 
 /** Check that a corner patch faces outward and flows into the strip faces. */
+/** True when two triangles of a smooth patch meet at a visible crease. */
+function patchHasFold(tris: PatchTriangle[]): boolean {
+  const byEdge = new Map<string, Vector3[]>();
+  for (const tri of tris) {
+    const n = tri.nrm.clone().normalize();
+    for (let i = 0; i < 3; i++) {
+      const k = edgeKey(tri.ids[i], tri.ids[(i + 1) % 3]);
+      const list = byEdge.get(k);
+      if (!list) {
+        byEdge.set(k, [n]);
+        continue;
+      }
+      for (const other of list) {
+        if (n.dot(other) < MIN_SMOOTH_DOT) return true;
+      }
+      list.push(n);
+    }
+  }
+  return false;
+}
+
 function validateCornerPatch(
   tris: PatchTriangle[],
   capNormal: Vector3,
@@ -375,7 +396,9 @@ function lensSlidePoints(
   }
   const a = sa.from.clone().addScaledVector(sa.unit, newTa);
   const d = sd.from.clone().addScaledVector(sd.unit, newTd);
-  if (a.distanceTo(d) < WELD_EPS) return null;
+  // Compare with the edge scale, not a fixed length. Small bevel distances
+  // give a small seam separation that must still be usable.
+  if (a.distanceTo(d) < 1e-7 * Math.max(1, Math.min(sa.len, sd.len))) return null;
   return { a, d };
 }
 
@@ -465,6 +488,13 @@ function bevelGeneralEdges(
   work.nextVertexId = model.nextVertexId;
   work.nextFaceId = model.nextFaceId;
   work.looseEdges = model.looseEdges.map(([x, y]) => [x, y]);
+  // Keep weld tolerance below the size of the cut so small bevels do not
+  // merge profile vertices from separate strips at a corner.
+  const weldEps = Math.min(WELD_EPS, Math.max(1e-8, distance * 1e-3));
+  const addVertex = (p: Vector3): number => {
+    const existing = work.findVertexNear(p, weldEps);
+    return existing !== null ? existing : work.addVertex(p);
+  };
   const cornersByFace = new Map<number, Map<number, number>>();
   const faceKind = new Map<number, 'orig' | 'bevel' | 'cap'>();
   const facePlanes = new Map<number, { normal: Vector3; c: number }>();
@@ -499,6 +529,8 @@ function bevelGeneralEdges(
     for (const loop of face.loops) {
       const n = loop.length;
       if (n < 3) return false;
+      // Outer loops wind with the face normal; hole loops wind against it.
+      const loopSign = newellNormal(loop.map((id) => model.position(id))).dot(normal) < 0 ? -1 : 1;
       const lines: Array<{ selected: boolean; point: Vector3; dir: Vector3 }> = [];
       let anySelected = false;
       for (let i = 0; i < n; i++) {
@@ -524,46 +556,74 @@ function bevelGeneralEdges(
         }
       }
       if (!anySelected) {
-        newLoops.push(loop.map((id) => addWeldedVertex(work, model.position(id))));
+        newLoops.push(loop.map((id) => addVertex(model.position(id))));
         continue;
       }
-      const ids: number[] = [];
-      for (let k = 0; k < n; k++) {
-        const prev = lines[(k - 1 + n) % n];
-        const next = lines[k];
-        let corner: Vector3;
-        if (!prev.selected && !next.selected) {
-          corner = model.position(loop[k]);
-        } else {
+      const buildLoop = (
+        squareEnds: boolean,
+      ): { ids: number[]; corners: Map<number, number> } | null => {
+        const ids: number[] = [];
+        const corners = new Map<number, number>();
+        for (let k = 0; k < n; k++) {
+          const prev = lines[(k - 1 + n) % n];
+          const next = lines[k];
+          const pv = model.position(loop[k]);
+          if (!prev.selected && !next.selected) {
+            const vid = addVertex(pv);
+            ids.push(vid);
+            corners.set(loop[k], vid);
+            continue;
+          }
           const denom = new Vector3().crossVectors(prev.dir, next.dir).dot(normal);
-          if (Math.abs(denom) < 1e-9) return false;
+          if (Math.abs(denom) < 1e-9) return null;
           const rhs = new Vector3().subVectors(next.point, prev.point);
           const t = new Vector3().crossVectors(rhs, next.dir).dot(normal) / denom;
-          if (!Number.isFinite(t)) return false;
-          corner = prev.point.clone().addScaledVector(prev.dir, t);
-          const pv = model.position(loop[k]);
+          if (!Number.isFinite(t)) return null;
+          const corner = prev.point.clone().addScaledVector(prev.dir, t);
+          let inside = true;
           for (const neighbor of [loop[(k - 1 + n) % n], loop[(k + 1) % n]]) {
             const d = model.position(neighbor).sub(pv);
             const len = d.length();
-            if (len < EPS) return false;
+            if (len < EPS) return null;
             d.multiplyScalar(1 / len);
-            if (corner.clone().sub(pv).dot(d) > len - 1e-5) return false;
+            if (corner.clone().sub(pv).dot(d) > len - 1e-5) inside = false;
+          }
+          if (inside && (!squareEnds || prev.selected === next.selected)) {
+            const vid = addVertex(corner);
+            ids.push(vid);
+            corners.set(loop[k], vid);
+            continue;
+          }
+          // An offset edge on a shallow corner can pass the next vertex, or
+          // cut across the loop. End the cut squarely at this vertex and let
+          // a cap close the small gap.
+          if (prev.selected === next.selected) return null;
+          const selectedLine = prev.selected ? prev : next;
+          const along = pv.clone().sub(selectedLine.point).dot(selectedLine.dir);
+          const foot = selectedLine.point.clone().addScaledVector(selectedLine.dir, along);
+          const footId = addVertex(foot);
+          const vertexId = addVertex(pv);
+          if (footId === vertexId) return null;
+          if (prev.selected) ids.push(footId, vertexId);
+          else ids.push(vertexId, footId);
+          corners.set(loop[k], footId);
+        }
+        for (let i = 0; i < ids.length; i++) {
+          if (work.position(ids[i]).distanceTo(work.position(ids[(i + 1) % ids.length])) < weldEps) {
+            return null;
           }
         }
-        const vid = addWeldedVertex(work, corner);
-        ids.push(vid);
-        cornerMap.set(loop[k], vid);
-      }
-      for (let i = 0; i < ids.length; i++) {
-        if (work.position(ids[i]).distanceTo(work.position(ids[(i + 1) % ids.length])) < WELD_EPS) {
-          return false;
-        }
-      }
-      const pts = ids.map((id) => work.position(id));
-      const nrm = newellNormal(pts);
-      if (nrm.length() < 1e-8 || nrm.dot(normal) <= 0) return false;
-      if (!isSimpleLoop2D(pts, normal)) return false;
-      newLoops.push(ids);
+        const pts = ids.map((id) => work.position(id));
+        const nrm = newellNormal(pts);
+        if (nrm.length() < 1e-8 || nrm.dot(normal) * loopSign <= 0) return null;
+        if (!isSimpleLoop2D(pts, normal)) return null;
+        return { ids, corners };
+      };
+      let built = buildLoop(false);
+      if (!built) built = buildLoop(true);
+      if (!built) return false;
+      for (const [id, vid] of built.corners) cornerMap.set(id, vid);
+      newLoops.push(built.ids);
     }
     cornersByFace.set(face.id, cornerMap);
     addWorkFace(newLoops, 'orig', face);
@@ -589,7 +649,7 @@ function bevelGeneralEdges(
         .addScaledVector(edgeDir, shift1 + (shift2 - shift1) * t)
         .add(info.centerOffset);
       const p = center.addScaledVector(info.middleDirs[j], info.radialSign * info.spread);
-      ids.push(addWeldedVertex(work, p));
+      ids.push(addVertex(p));
     }
     ids.push(q2);
     return ids;
@@ -659,6 +719,9 @@ function bevelGeneralEdges(
         const mids: Array<{ id: number; t: number }> = [];
         for (const cand of candidates) {
           if (cand.id === u || cand.id === v || cand.id === loop[i]) continue;
+          // Rounded profile points near a corner stay on their own strip and
+          // join through the corner patch, not by splitting a strip edge.
+          if (profileOwner.has(cand.id) && faceKind.get(f.id) === 'bevel') continue;
           const rel = cand.p.clone().sub(pu);
           const t = rel.dot(unit);
           if (t <= 1e-5 || t >= len - 1e-5) continue;
@@ -687,7 +750,7 @@ function bevelGeneralEdges(
   const roundedCornerCenter = (
     vertexId: number,
     loopPts: Vector3[],
-  ): { center: Vector3; spherical: boolean } | null => {
+  ): { center: Vector3; spherical: boolean; sphereCenter?: Vector3; radius?: number } | null => {
     if (loopPts.length < 3) return null;
     const vertex = model.vertices.get(vertexId);
     if (!vertex) return null;
@@ -728,8 +791,13 @@ function bevelGeneralEdges(
           dir.normalize();
           const radii = loopPts.map((p) => p.distanceTo(center));
           const radius = radii.reduce((sum, r) => sum + r, 0) / radii.length;
-          if (radius > WELD_EPS) {
-            return { center: center.addScaledVector(dir, radius), spherical: true };
+          if (radius > weldEps) {
+            return {
+              center: center.clone().addScaledVector(dir, radius),
+              spherical: true,
+              sphereCenter: center.clone(),
+              radius,
+            };
           }
         }
       }
@@ -780,7 +848,7 @@ function bevelGeneralEdges(
           .addScaledVector(cornerA, i / n)
           .addScaledVector(cornerB, j / n)
           .addScaledVector(cornerC, k / n);
-        const id = addWeldedVertex(work, p);
+        const id = addVertex(p);
         if (used.has(id)) return null;
         used.add(id);
         grid.set(gkey(i, j, k), id);
@@ -855,11 +923,233 @@ function bevelGeneralEdges(
     );
   };
 
-  const addMixedCornerPatch = (loop: number[]): boolean => {
+  /**
+   * Build the same three-chain corner grid on a sphere so a lopsided corner
+   * (two long chains and one tiny chain) does not flatten or fold.
+   */
+  const buildSphericalCornerPatch = (
+    loop: number[],
+    corners: number[],
+    sphereCenter: Vector3,
+    radius: number,
+  ): PatchTriangle[] | null => {
+    const n = settings.segments;
+    if (loop.length !== 3 * n || corners.length !== 3) return null;
+    const c0 = corners[0];
+    if (corners[1] !== c0 + n || corners[2] !== c0 + 2 * n) return null;
+    const L = loop.length;
+    const chainA: number[] = [];
+    const chainB: number[] = [];
+    const chainC: number[] = [];
+    for (let m = 0; m <= n; m++) {
+      chainA.push(loop[(c0 + m) % L]);
+      chainB.push(loop[(c0 + n + m) % L]);
+      chainC.push(loop[(c0 + 2 * n + m) % L]);
+    }
+    if (chainA[n] !== chainB[0] || chainB[n] !== chainC[0] || chainC[n] !== chainA[0]) return null;
+    const grid = new Map<string, number>();
+    const gkey = (i: number, j: number, k: number): string => `${i},${j},${k}`;
+    for (let m = 0; m <= n; m++) {
+      grid.set(gkey(n - m, m, 0), chainA[m]);
+      grid.set(gkey(0, n - m, m), chainB[m]);
+      grid.set(gkey(m, 0, n - m), chainC[m]);
+    }
+    const projectToSphere = (p: Vector3): Vector3 | null => {
+      const offset = p.sub(sphereCenter);
+      if (offset.lengthSq() < 1e-12) return null;
+      return sphereCenter.clone().addScaledVector(offset.normalize(), radius);
+    };
+    const cornerA = work.position(chainA[0]);
+    const cornerB = work.position(chainB[0]);
+    const cornerC = work.position(chainC[0]);
+    const used = new Set<number>(loop);
+    const interior: Array<{ i: number; j: number; k: number; id: number }> = [];
+    for (let i = 1; i < n - 1; i++) {
+      for (let j = 1; j < n - i; j++) {
+        const k = n - i - j;
+        if (k < 1) continue;
+        const chord = new Vector3()
+          .addScaledVector(cornerA, i / n)
+          .addScaledVector(cornerB, j / n)
+          .addScaledVector(cornerC, k / n);
+        const p = projectToSphere(chord);
+        if (!p) return null;
+        const id = addVertex(p);
+        if (used.has(id)) return null;
+        used.add(id);
+        grid.set(gkey(i, j, k), id);
+        interior.push({ i, j, k, id });
+      }
+    }
+    const offsets = [
+      [1, -1, 0],
+      [-1, 1, 0],
+      [1, 0, -1],
+      [-1, 0, 1],
+      [0, 1, -1],
+      [0, -1, 1],
+    ];
+    for (let iter = 0; iter < 80; iter++) {
+      for (const v of interior) {
+        const sum = new Vector3();
+        let count = 0;
+        for (const [di, dj, dk] of offsets) {
+          const id = grid.get(gkey(v.i + di, v.j + dj, v.k + dk));
+          if (id === undefined) continue;
+          sum.add(work.position(id));
+          count++;
+        }
+        if (count === 0) continue;
+        const p = projectToSphere(sum.multiplyScalar(1 / count));
+        if (!p) continue;
+        const vert = work.vertices.get(v.id);
+        if (vert) {
+          vert.x = p.x;
+          vert.y = p.y;
+          vert.z = p.z;
+        }
+      }
+    }
+    const tris: PatchTriangle[] = [];
+    const pushTri = (ids: number[]): boolean => {
+      const nrm = newellNormal(ids.map((id) => work.position(id)));
+      if (nrm.length() < 1e-9) return false;
+      tris.push({ ids, nrm });
+      return true;
+    };
+    for (let i = 0; i <= n - 1; i++) {
+      for (let j = 0; j <= n - 1 - i; j++) {
+        const k = n - 1 - i - j;
+        if (k < 0) continue;
+        const a = grid.get(gkey(i + 1, j, k));
+        const b = grid.get(gkey(i, j + 1, k));
+        const c = grid.get(gkey(i, j, k + 1));
+        if (a === undefined || b === undefined || c === undefined) return null;
+        if (!pushTri([a, b, c])) return null;
+      }
+    }
+    for (let i = 0; i <= n - 2; i++) {
+      for (let j = 0; j <= n - 2 - i; j++) {
+        const k = n - 2 - i - j;
+        if (k < 0) continue;
+        const a = grid.get(gkey(i, j + 1, k + 1));
+        const b = grid.get(gkey(i + 1, j, k + 1));
+        const c = grid.get(gkey(i + 1, j + 1, k));
+        if (a === undefined || b === undefined || c === undefined) return null;
+        if (!pushTri([a, b, c])) return null;
+      }
+    }
+    const capN = newellNormal(loop.map((id) => work.position(id)));
+    if (capN.length() < 1e-9) return null;
+    const total = new Vector3();
+    for (const tri of tris) total.add(tri.nrm);
+    if (total.dot(capN) < 1e-12) return null;
+    const flip = total.dot(capN) < 0;
+    return tris.map(({ ids, nrm }) =>
+      flip ? { ids: [ids[0], ids[2], ids[1]], nrm: nrm.clone().negate() } : { ids, nrm },
+    );
+  };
+
+  const addMixedCornerPatch = (loop: number[], lookup: ChainEdgeLookup): boolean => {
     const corners: number[] = [];
     for (let i = 0; i < loop.length; i++) if (!profileEdge.has(loop[i])) corners.push(i);
     const tris = buildMixedCornerPatch(loop, corners);
-    if (!tris) return false;
+    if (!tris || patchHasFold(tris)) return false;
+    const capN = newellNormal(loop.map((id) => work.position(id)));
+    if (capN.length() < 1e-9) return false;
+    if (!validateCornerPatch(tris, capN.normalize(), lookup)) return false;
+    for (const tri of tris) addWorkFace([tri.ids], 'cap', null, true);
+    return true;
+  };
+
+  /**
+   * Close a lopsided three-chain corner as a lens strip between its two long
+   * chains, with a small fan that carries the short opposite chain.
+   */
+  const buildLensFanCornerPatch = (loop: number[]): PatchTriangle[] | null => {
+    const n = settings.segments;
+    const L = loop.length;
+    if (L !== 3 * n) return null;
+    const corners: number[] = [];
+    for (let i = 0; i < L; i++) if (!profileEdge.has(loop[i])) corners.push(i);
+    if (corners.length !== 3) return null;
+    const c0 = corners[0];
+    if (corners[1] !== c0 + n || corners[2] !== c0 + 2 * n) return null;
+    const chainLength = (start: number): number => {
+      let len = 0;
+      for (let m = 0; m < n; m++) {
+        len += work.position(loop[(start + m) % L]).distanceTo(work.position(loop[(start + m + 1) % L]));
+      }
+      return len;
+    };
+    let short = 0;
+    let shortLen = Infinity;
+    for (let k = 0; k < 3; k++) {
+      const len = chainLength(c0 + k * n);
+      if (len < shortLen) {
+        shortLen = len;
+        short = k;
+      }
+    }
+    const cB = c0 + short * n;
+    const cC = c0 + ((short + 1) % 3) * n;
+    const cA = c0 + ((short + 2) % 3) * n;
+    const chainA: number[] = [];
+    const chainB: number[] = [];
+    const chainC: number[] = [];
+    for (let m = 0; m <= n; m++) {
+      chainA.push(loop[(cA + m) % L]);
+      chainB.push(loop[(cB + m) % L]);
+      chainC.push(loop[(cC + m) % L]);
+    }
+    if (chainA[n] !== chainB[0] || chainB[n] !== chainC[0] || chainC[n] !== chainA[0]) return null;
+    const tris: PatchTriangle[] = [];
+    const pushTri = (ids: number[]): boolean => {
+      if (new Set(ids).size !== 3) return true;
+      const nrm = newellNormal(ids.map((id) => work.position(id)));
+      if (nrm.length() < 1e-9) return false;
+      tris.push({ ids, nrm });
+      return true;
+    };
+    for (let k = 0; k <= n - 2; k++) {
+      const p0 = chainA[k];
+      const p1 = chainA[k + 1];
+      const q0 = chainC[n - k];
+      const q1 = chainC[n - k - 1];
+      if (!pushTri([p0, p1, q1])) return null;
+      if (!pushTri([p0, q1, q0])) return null;
+    }
+    const apex = chainA[n - 1];
+    for (let m = 0; m < n; m++) {
+      if (!pushTri([apex, chainB[m], chainB[m + 1]])) return null;
+    }
+    if (!pushTri([apex, chainB[n], chainC[1]])) return null;
+    const capN = newellNormal(loop.map((id) => work.position(id)));
+    if (capN.length() < 1e-9) return null;
+    const total = new Vector3();
+    for (const tri of tris) total.add(tri.nrm);
+    if (total.dot(capN) < 1e-12) return null;
+    const flip = total.dot(capN) < 0;
+    return tris.map(({ ids, nrm }) =>
+      flip ? { ids: [ids[0], ids[2], ids[1]], nrm: nrm.clone().negate() } : { ids, nrm },
+    );
+  };
+
+  const addLensFanCornerPatch = (loop: number[], lookup: ChainEdgeLookup): boolean => {
+    const tris = buildLensFanCornerPatch(loop);
+    if (!tris || patchHasFold(tris)) return false;
+    const capN = newellNormal(loop.map((id) => work.position(id)));
+    if (capN.length() < 1e-9) return false;
+    capN.normalize();
+    for (const tri of tris) {
+      if (tri.nrm.clone().normalize().dot(capN) <= 1e-6) return false;
+    }
+    for (let i = 0; i < loop.length; i++) {
+      const edge = lookup.get(edgeKey(loop[i], loop[(i + 1) % loop.length]));
+      if (!edge) continue;
+      const tri = tris.find((t) => t.ids.includes(loop[i]) && t.ids.includes(loop[(i + 1) % loop.length]));
+      if (!tri || tri.nrm.clone().normalize().dot(edge.normal) < MIN_SMOOTH_DOT) return false;
+    }
     for (const tri of tris) addWorkFace([tri.ids], 'cap', null, true);
     return true;
   };
@@ -984,7 +1274,7 @@ function bevelGeneralEdges(
     const p1 = work.position(V[1]);
     const subIds: number[] = [];
     for (let m = 1; m < n; m++) {
-      subIds.push(addWeldedVertex(work, p0.clone().lerp(p1, m / n)));
+      subIds.push(addVertex(p0.clone().lerp(p1, m / n)));
     }
     if (new Set([V[0], V[1], ...subIds]).size !== n + 1) return false;
     const loop: number[] = [];
@@ -992,9 +1282,24 @@ function bevelGeneralEdges(
     loop.push(V[1], ...subIds.slice().reverse(), V[0]);
     for (let k = 2 * n; k >= n + 2; k--) loop.push(V[k]);
     const tris = buildMixedCornerPatch(loop, [0, n, 2 * n]);
-    if (!tris) return false;
+    if (!tris || patchHasFold(tris)) return false;
     const capN = newellNormal(loop.map((id) => work.position(id))).normalize();
     if (!validateCornerPatch(tris, capN, chainLookup)) return false;
+    // The split edge is not in the chain lookup. Check its smooth face fit
+    // against the subdivided boundary edges directly.
+    if (face.smooth) {
+      const faceN = newellNormal(face.loops[0].map((id) => work.position(id)));
+      if (faceN.length() > 1e-9) {
+        faceN.normalize();
+        for (let k = 0; k < n; k++) {
+          const a = loop[n + k];
+          const b = loop[(n + k + 1) % loop.length];
+          const tri = tris.find((t) => t.ids.includes(a) && t.ids.includes(b));
+          if (!tri) continue;
+          if (tri.nrm.clone().normalize().dot(faceN) < MIN_SMOOTH_DOT) return false;
+        }
+      }
+    }
     faceLoop.splice(split.index + 1, 0, ...subIds);
     for (const tri of tris) addWorkFace([tri.ids], 'cap', null, true);
     return true;
@@ -1075,7 +1380,45 @@ function bevelGeneralEdges(
       if (middle.some((o) => faceKind.get(o.faceId) !== 'bevel')) continue;
       const insert = middle.slice(0, -1).map((o) => o.v).reverse();
       const loop = face.loops[foundLoop];
-      loop.splice(foundIndex, 1, ...insert);
+      // The absorbed corner must stay in the face plane and keep the loop simple.
+      const planeN = newellNormal(loop.map((id) => work.position(id)));
+      if (planeN.length() < 1e-9) continue;
+      planeN.normalize();
+      // Do not fold a smooth strip into a smooth face at a sharp angle.
+      if (face.smooth) {
+        let sharp = false;
+        for (const o of middle) {
+          const midFace = work.faces.get(o.faceId);
+          if (!midFace?.smooth) continue;
+          const midN = newellNormal(midFace.loops[0].map((id) => work.position(id)));
+          if (midN.length() < 1e-9) continue;
+          if (midN.normalize().dot(planeN) < MIN_SMOOTH_DOT) {
+            sharp = true;
+            break;
+          }
+        }
+        if (sharp) continue;
+      }
+      const origin = work.position(loop[0]);
+      if (insert.some((id) => Math.abs(planeN.dot(work.position(id).sub(origin))) > 1e-3)) {
+        continue;
+      }
+      if (new Set([...loop, ...insert]).size !== loop.length + insert.length) continue;
+      const testLoop = [...loop];
+      testLoop.splice(foundIndex, 1, ...insert);
+      const testPts = testLoop.map((id) => work.position(id));
+      let simple = true;
+      for (let i = 0; i < testPts.length; i++) {
+        if (testPts[i].distanceTo(testPts[(i + 1) % testPts.length]) < weldEps) {
+          simple = false;
+          break;
+        }
+      }
+      if (!simple) continue;
+      const testN = newellNormal(testPts);
+      if (testN.length() < 1e-8 || testN.dot(planeN) <= 0) continue;
+      if (!isSimpleLoop2D(testPts, planeN)) continue;
+      face.loops[foundLoop] = testLoop;
       trimmed = true;
     }
     if (trimmed) continue;
@@ -1101,7 +1444,7 @@ function bevelGeneralEdges(
             .multiplyScalar(1 / det);
           const chainPoints = chain.map((o) => work.position(o.u));
           const diameter = Math.max(...chainPoints.flatMap((a) => chainPoints.map((b) => a.distanceTo(b))));
-          const nearExisting = chainPoints.some((p) => p.distanceTo(miter) < WELD_EPS);
+          const nearExisting = chainPoints.some((p) => p.distanceTo(miter) < weldEps);
           let valid = miter.lengthSq() < 1e6 && !nearExisting;
           if (valid) {
             const limit = Math.max(diameter * 6, distance * 12);
@@ -1133,7 +1476,7 @@ function bevelGeneralEdges(
             }
           }
           if (valid) {
-            const mid = addWeldedVertex(work, miter);
+            const mid = addVertex(miter);
             for (const ins of inserts) ins.loop.splice(ins.edgeIndex + 1, 0, mid);
             continue;
           }
@@ -1148,7 +1491,12 @@ function bevelGeneralEdges(
     const pts = capLoop.map((id) => work.position(id));
     const capNormal = newellNormal(pts);
     if (capNormal.length() < 1e-9) return false;
-    const capSmooth = chain.some((o) => work.faces.get(o.faceId)?.smooth === true);
+    // Only a cap between smooth bevel strips continues the rounded shading.
+    // A flat end cap next to an original face must stay flat.
+    const capSmooth = chain.every((o) => {
+      const face = work.faces.get(o.faceId);
+      return faceKind.get(o.faceId) === 'bevel' && face?.smooth === true;
+    });
     const roundCorner =
       capLoop.length > 3 &&
       chain.every((o) => {
@@ -1171,35 +1519,62 @@ function bevelGeneralEdges(
       const loopPts = capLoop.map((id) => work.position(id));
       const fan = owner !== null ? roundedCornerCenter(owner, loopPts) : null;
       if (fan && !fan.spherical && owner !== null) {
-        if (addMixedCornerPatch(capLoop)) continue;
+        if (addMixedCornerPatch(capLoop, chainEdges())) continue;
+        if (addLensFanCornerPatch(capLoop, chainEdges())) continue;
         if (addRoundedLensPatch(capLoop, chainEdges())) continue;
       }
       if (fan) {
         const center = fan.center;
-        const nearBoundary = loopPts.some((p) => p.distanceTo(center) < WELD_EPS * 4);
+        const nearBoundary = loopPts.some((p) => p.distanceTo(center) < weldEps * 4);
         if (!nearBoundary) {
-          const centerId = addWeldedVertex(work, center);
+          const centerId = addVertex(center);
+          const fanTris: PatchTriangle[] = [];
           let valid = !capLoop.includes(centerId);
           if (valid) {
             for (let i = 0; i < capLoop.length; i++) {
-              const a = work.position(capLoop[i]);
-              const b = work.position(capLoop[(i + 1) % capLoop.length]);
-              const n = newellNormal([center, a, b]);
+              const ids = [centerId, capLoop[i], capLoop[(i + 1) % capLoop.length]];
+              const n = newellNormal(ids.map((id) => work.position(id)));
               if (n.length() < 1e-10) {
                 valid = false;
                 break;
               }
+              fanTris.push({ ids, nrm: n });
+            }
+          }
+          // A lopsided trihedral corner can fold a flat fan. Fair the corner
+          // with an interior grid instead when that gives a valid smooth patch.
+          let fanFolded = valid && patchHasFold(fanTris);
+          if (valid && !fanFolded && fan.spherical) {
+            const lookup = chainEdges();
+            for (let i = 0; i < capLoop.length; i++) {
+              const edge = lookup.get(edgeKey(capLoop[i], capLoop[(i + 1) % capLoop.length]));
+              if (!edge) continue;
+              if (fanTris[i].nrm.clone().normalize().dot(edge.normal) < MIN_SMOOTH_DOT) {
+                fanFolded = true;
+                break;
+              }
+            }
+          }
+          if (valid && fan.spherical && fanFolded) {
+            const corners: number[] = [];
+            for (let i = 0; i < capLoop.length; i++) if (!profileEdge.has(capLoop[i])) corners.push(i);
+            const tris =
+              corners.length === 3 && fan.sphereCenter !== undefined && fan.radius !== undefined
+                ? buildSphericalCornerPatch(capLoop, corners, fan.sphereCenter, fan.radius)
+                : corners.length === 3
+                  ? buildMixedCornerPatch(capLoop, corners)
+                  : null;
+            if (
+              tris &&
+              !patchHasFold(tris) &&
+              validateCornerPatch(tris, capNormal.clone().normalize(), chainEdges())
+            ) {
+              for (const tri of tris) addWorkFace([tri.ids], 'cap', null, true);
+              continue;
             }
           }
           if (valid) {
-            for (let i = 0; i < capLoop.length; i++) {
-              addWorkFace(
-                [[centerId, capLoop[i], capLoop[(i + 1) % capLoop.length]]],
-                'cap',
-                null,
-                true,
-              );
-            }
+            for (const tri of fanTris) addWorkFace([tri.ids], 'cap', null, true);
             continue;
           }
         }
