@@ -7,7 +7,7 @@ export class PaintTool implements Tool {
   readonly name = 'Paint Bucket';
   readonly measurementLabel = null;
   readonly hint =
-    'Pick a texture or color in the Texture Palette, then click or drag over faces to paint them. Click a group or a selected group to paint the whole group. Alt-click or Alt-drag to clear.';
+    'Pick a texture or color in the Texture Palette, set the Texture angle if needed, then click or drag over faces to paint them. Click a group or a selected group to paint the whole group. Alt-click or Alt-drag to clear.';
 
   private painting = false;
   private materialId: string | null = null;

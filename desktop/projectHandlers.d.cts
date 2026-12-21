@@ -18,6 +18,7 @@ export interface SaveProjectRequest {
   text: string;
   suggestedName?: string;
   existingPath?: string | null;
+  saveAs?: boolean;
 }
 
 export interface ExportPayload {

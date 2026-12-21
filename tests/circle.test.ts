@@ -5,10 +5,13 @@ import { inferSnap, rayFromClient, type SnapResult, type Viewport } from '../src
 import { ModelIndex } from '../src/core/indexing';
 import { Model } from '../src/core/model';
 import {
+  CIRCLE_MAX_SEGMENTS,
+  CIRCLE_MIN_SEGMENTS,
   CIRCLE_SEGMENTS,
   addCircleFace,
   addBox,
   circlePoints,
+  clampCircleSegments,
   drawCircleOnFace,
 } from '../src/core/ops';
 import { CircleTool } from '../src/tools/circle';
@@ -30,7 +33,7 @@ function groundFace(): Model {
   return m;
 }
 
-function makeMockApp(model: Model, gridSnap = false) {
+function makeMockApp(model: Model, gridSnap = false, circleSegments = CIRCLE_SEGMENTS) {
   const camera = new PerspectiveCamera(45, 800 / 600, 0.1, 10000);
   camera.up.set(0, 0, 1);
   camera.position.set(130, -170, 130);
@@ -65,6 +68,7 @@ function makeMockApp(model: Model, gridSnap = false) {
     mouse: state.mouse,
     gridSnap,
     gridStep: 12,
+    circleSegments,
     view: {
       camera,
       setPreviewPolygon(points: Vector3[] | null) {
@@ -148,6 +152,13 @@ describe('circle geometry', () => {
     expect(addCircleFace(m, V(0, 0, 0), V(1, 0, 0), V(0, 1, 0), 10, V(0, 0, -1), 24)).toBe(false);
     expect(m.faces.size).toBe(1);
   });
+
+  it('clamps circle segment counts to a valid polygon range', () => {
+    expect(clampCircleSegments(Number.NaN)).toBe(CIRCLE_SEGMENTS);
+    expect(clampCircleSegments(2)).toBe(CIRCLE_MIN_SEGMENTS);
+    expect(clampCircleSegments(8.4)).toBe(8);
+    expect(clampCircleSegments(999)).toBe(CIRCLE_MAX_SEGMENTS);
+  });
 });
 
 describe('Circle tool', () => {
@@ -180,6 +191,77 @@ describe('Circle tool', () => {
     expect(areas[0]).toBeCloseTo(polyArea(CIRCLE_SEGMENTS, 12), 4);
     expect(areas[1]).toBeCloseTo(48 * 48 - polyArea(CIRCLE_SEGMENTS, 12), 4);
     expect(state.previewPolygon).toBeNull();
+  });
+
+  it('uses the chosen segment count for an octagon preview and commit', () => {
+    const { app, state, setCursor } = makeMockApp(groundFace(), false, 8);
+    const tool = new CircleTool();
+    tool.activate();
+
+    setCursor(V(24, 24, 0));
+    tool.onMove(app);
+    tool.onPointerDown(app);
+
+    setCursor(V(36, 24, 0));
+    tool.onMove(app);
+    const pts = state.previewPolygon!;
+    expect(pts).toHaveLength(8);
+    for (const p of pts) {
+      expect(Math.hypot(p.x - 24, p.y - 24)).toBeCloseTo(12, 4);
+      expect(p.z).toBeCloseTo(0, 6);
+    }
+
+    tool.onPointerDown(app);
+    expect(state.model.faces.size).toBe(2);
+    expect(state.model.looseEdges).toHaveLength(0);
+    const faces = [...new ModelIndex(state.model).faces.values()];
+    const areas = faces.map((fi) => fi.area).sort((a, b) => a - b);
+    expect(areas[0]).toBeCloseTo(polyArea(8, 12), 4);
+    expect(areas[1]).toBeCloseTo(48 * 48 - polyArea(8, 12), 4);
+    const octagon = faces.find((fi) => fi.area < 1000)!;
+    expect(octagon.face.loops[0]).toHaveLength(8);
+  });
+
+  it('uses the chosen segment count for a free-space polygon and typed radius', () => {
+    const { app, state, setCursor } = makeMockApp(new Model(), false, 6);
+    const tool = new CircleTool();
+    tool.activate();
+
+    setCursor(V(24, 24, 0));
+    tool.onMove(app);
+    tool.onPointerDown(app);
+
+    setCursor(V(30, 24, 0));
+    tool.onMove(app);
+    expect(state.previewPolygon).toHaveLength(6);
+    tool.onSubmit(app, '12');
+    expect(state.flashes).toHaveLength(0);
+    expect(state.model.faces.size).toBe(1);
+    const face = [...state.model.faces.values()][0];
+    expect(face.loops[0]).toHaveLength(6);
+    const fi = new ModelIndex(state.model).faces.get(face.id)!;
+    expect(fi.area).toBeCloseTo(polyArea(6, 12), 4);
+  });
+
+  it('updates the preview when the segment count changes mid-draw', () => {
+    const { app, state, setCursor } = makeMockApp(groundFace());
+    const tool = new CircleTool();
+    tool.activate();
+
+    setCursor(V(24, 24, 0));
+    tool.onMove(app);
+    tool.onPointerDown(app);
+
+    setCursor(V(36, 24, 0));
+    tool.onMove(app);
+    expect(state.previewPolygon).toHaveLength(CIRCLE_SEGMENTS);
+
+    app.circleSegments = 12;
+    tool.onMove(app);
+    expect(state.previewPolygon).toHaveLength(12);
+    for (const p of state.previewPolygon!) {
+      expect(Math.hypot(p.x - 24, p.y - 24)).toBeCloseTo(12, 4);
+    }
   });
 
   it('accepts a typed radius after the center click', () => {

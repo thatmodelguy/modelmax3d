@@ -6,6 +6,7 @@ import {
   mapTexturePoint,
   moveUvTransform,
   remapFaceUvTransform,
+  rotateTextureSpaceUvTransform,
   rotateUvTransform,
   scaleUvTransform,
   skpUvBasis,
@@ -71,6 +72,33 @@ describe('Texture UV transforms', () => {
     const back = rotateUvTransform(rotated, -Math.PI / 2, 36, 30);
     expect(mapTexturePoint(back, 48, 30).x).toBeCloseTo(48, 6);
     expect(mapTexturePoint(back, 48, 30).y).toBeCloseTo(30, 6);
+  });
+
+  it('rotates the texture pattern in texture space around a shared point', () => {
+    const rotated = rotateTextureSpaceUvTransform(
+      [1, 0, 0, 0, 1, 0, 0, 0, 1],
+      Math.PI / 2,
+      36,
+      30,
+    );
+    const center = mapTexturePoint(rotated, 36, 30);
+    expect(center.x).toBeCloseTo(36, 6);
+    expect(center.y).toBeCloseTo(30, 6);
+    const right = mapTexturePoint(rotated, 48, 30);
+    expect(right.x).toBeCloseTo(36, 6);
+    expect(right.y).toBeCloseTo(42, 6);
+    const scaled = rotateTextureSpaceUvTransform(
+      [2, 0, 0, 0, 2, 0, 0, 0, 1],
+      Math.PI / 2,
+      20,
+      10,
+    );
+    const fixed = mapTexturePoint(scaled, 20, 10);
+    expect(fixed.x).toBeCloseTo(40, 6);
+    expect(fixed.y).toBeCloseTo(20, 6);
+    const turned = mapTexturePoint(scaled, 30, 10);
+    expect(turned.x).toBeCloseTo(40, 6);
+    expect(turned.y).toBeCloseTo(40, 6);
   });
 
   it('scales the texture around a texture-space point, including after rotation', () => {

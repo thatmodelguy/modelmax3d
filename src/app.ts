@@ -41,6 +41,19 @@ import {
   type InferenceAnchor,
 } from './core/inference';
 import { ModelIndex, pointOnFace, raycastFaces } from './core/indexing';
+import {
+  ARC_MAX_SEGMENTS,
+  ARC_MIN_SEGMENTS,
+  ARC_SEGMENTS,
+  clampArcSegments,
+} from './core/arc';
+import {
+  CIRCLE_MAX_SEGMENTS,
+  CIRCLE_MIN_SEGMENTS,
+  CIRCLE_SEGMENTS,
+  clampCircleSegments,
+} from './core/ops';
+import { intersectFaceSets } from './core/intersect';
 import { assignAutoPaintedUvs } from './core/uvUnwrap';
 import {
   faceUvCenter,
@@ -171,7 +184,11 @@ import {
   recentProjectLabel,
   removeRecentProject,
 } from './app/recentProjects';
-import { getDesktopBridge, type DesktopBridge } from './app/desktopBridge';
+import {
+  getDesktopBridge,
+  type DesktopBridge,
+  type DesktopMenuAction,
+} from './app/desktopBridge';
 import {
   closeImportDialog as hideImportDialog,
   confirmImportDialog as confirmImportDialogChanges,
@@ -220,6 +237,9 @@ const LINE_CHAIN_KEY = 'modelmax3d.lineChain';
 const BEVEL_ANGLE_KEY = 'modelmax3d.bevelAngle';
 const BEVEL_ROUND_KEY = 'modelmax3d.bevelRound';
 const BEVEL_SEGMENTS_KEY = 'modelmax3d.bevelSegments';
+const PAINT_ROTATION_KEY = 'modelmax3d.paintRotation';
+const CIRCLE_SEGMENTS_KEY = 'modelmax3d.circleSegments';
+const ARC_SEGMENTS_KEY = 'modelmax3d.arcSegments';
 const ZOOM_SPEED_KEY = 'modelmax3d.zoomSpeed';
 const ROTATE_AXIS_KEY = 'modelmax3d.rotateAxis';
 const PIVOT_MODE_KEY = 'modelmax3d.pivotMode';
@@ -294,12 +314,32 @@ function loadBevelAngle(): number {
   return loadNumber(BEVEL_ANGLE_KEY, 45, 1, 179);
 }
 
+function loadPaintRotation(): number {
+  return loadNumber(PAINT_ROTATION_KEY, 0, -360, 360);
+}
+
+function normalizeRadians(angle: number): number {
+  const twoPi = Math.PI * 2;
+  let value = angle % twoPi;
+  if (value > Math.PI) value -= twoPi;
+  if (value <= -Math.PI) value += twoPi;
+  return value;
+}
+
+function sameRadians(a: number, b: number): boolean {
+  return Math.abs(normalizeRadians(a - b)) < 1e-9;
+}
+
 function loadBevelRound(): boolean {
   return loadBoolean(BEVEL_ROUND_KEY, false);
 }
 
 function loadBevelSegments(): number {
   return loadNumber(BEVEL_SEGMENTS_KEY, 6, 2, 32, true);
+}
+
+function loadSegments(key: string, fallback: number, min: number, max: number): number {
+  return loadNumber(key, fallback, min, max, true);
 }
 
 function loadZoomSpeed(): number {
@@ -512,8 +552,16 @@ export class App {
   theme: ViewTheme = loadTheme();
   lineChain = loadLineChain();
   bevelAngle = loadBevelAngle();
+  paintRotation = loadPaintRotation();
   bevelRound = loadBevelRound();
   bevelSegments = loadBevelSegments();
+  circleSegments = loadSegments(
+    CIRCLE_SEGMENTS_KEY,
+    CIRCLE_SEGMENTS,
+    CIRCLE_MIN_SEGMENTS,
+    CIRCLE_MAX_SEGMENTS,
+  );
+  arcSegments = loadSegments(ARC_SEGMENTS_KEY, ARC_SEGMENTS, ARC_MIN_SEGMENTS, ARC_MAX_SEGMENTS);
   rotateAxis: AxisName = loadRotateAxis();
   pivotMode: PivotMode = loadPivotMode();
   pivotPoint: Vector3 | null = null;
@@ -567,6 +615,10 @@ export class App {
   private readonly bevelRoundInput: HTMLInputElement;
   private readonly bevelSegmentsInput: HTMLInputElement;
   private readonly bevelSegmentsField: HTMLElement;
+  private readonly circleOptionsEl: HTMLElement;
+  private readonly circleSegmentsInput: HTMLInputElement;
+  private readonly arcOptionsEl: HTMLElement;
+  private readonly arcSegmentsInput: HTMLInputElement;
   private readonly zoomSpeedInput: HTMLInputElement;
   private readonly zoomSpeedValue: HTMLElement;
   private readonly hideOptionsEl: HTMLElement;
@@ -591,6 +643,7 @@ export class App {
   private readonly windowToggleInputs: Record<WindowToggleKey, HTMLInputElement>;
   private readonly contextMenuEl: HTMLElement;
   private readonly contextFlipSubmenuEl: HTMLElement;
+  private readonly contextIntersectBtn: HTMLButtonElement;
   private readonly contextTexturePositionBtn: HTMLButtonElement;
   private readonly contextTextureRotateBtn: HTMLButtonElement;
   private readonly contextTextureResetBtn: HTMLButtonElement;
@@ -624,6 +677,8 @@ export class App {
   private replaceTargetIds: number[] = [];
   private readonly paintOptionsEl: HTMLElement;
   private readonly paintTextureLabel: HTMLElement;
+  private readonly paintRotationInput: HTMLInputElement;
+  private readonly paintRotate90Btn: HTMLButtonElement;
   private readonly importImageBtn: HTMLButtonElement;
   private readonly imageFileInput: HTMLInputElement;
   private readonly imageOptionsEl: HTMLElement;
@@ -637,8 +692,6 @@ export class App {
   private readonly imageCutoutInput: HTMLInputElement;
   private readonly newProjectBtn: HTMLButtonElement;
   private readonly openProjectBtn: HTMLButtonElement;
-  private readonly openRecentBtn: HTMLButtonElement;
-  private readonly recentMenuEl: HTMLElement;
   private recentProjects: string[] = parseRecentProjects(readStored(RECENT_PROJECTS_KEY));
   private readonly openProjectInput: HTMLInputElement;
   private readonly saveProjectBtn: HTMLButtonElement;
@@ -669,7 +722,6 @@ export class App {
   private readonly importFilesInput: HTMLInputElement;
   private readonly importSetsEl: HTMLElement;
   private readonly importErrorEl: HTMLElement;
-  private readonly importCategoryOptions: HTMLDataListElement;
   private readonly editDialog: HTMLElement;
   private readonly editTitleEl: HTMLElement;
   private readonly editNameInput: HTMLInputElement;
@@ -694,7 +746,7 @@ export class App {
   private pendingMapFiles = new Map<TextureMapKey, File>();
   private pendingRemovedMaps = new Set<TextureMapKey>();
   private shadeDrag: { before: string } | null = null;
-  private paintStroke: { before: string } | null = null;
+  private paintStroke: { before: string; rotation: number } | null = null;
   private readonly paintStrokeFaces = new Set<number>();
   private groupPickMode = false;
   private flashTimer: number | null = null;
@@ -713,6 +765,7 @@ export class App {
 
   constructor() {
     this.desktop = getDesktopBridge();
+    if (this.desktop) document.body.classList.add('desktop-app');
     this.view = new View(document.getElementById('viewport')!, this.palette);
     this.view.pickOrbitPoint = (x, y) => this.pickOrbitPointAt(x, y);
     this.index = new ModelIndex(this.scene.root.mesh);
@@ -766,6 +819,10 @@ export class App {
     this.bevelRoundInput = document.getElementById('bevelRound') as HTMLInputElement;
     this.bevelSegmentsInput = document.getElementById('bevelSegments') as HTMLInputElement;
     this.bevelSegmentsField = document.getElementById('bevelSegmentsField')!;
+    this.circleOptionsEl = document.getElementById('circleOptions')!;
+    this.circleSegmentsInput = document.getElementById('circleSegments') as HTMLInputElement;
+    this.arcOptionsEl = document.getElementById('arcOptions')!;
+    this.arcSegmentsInput = document.getElementById('arcSegments') as HTMLInputElement;
     this.zoomSpeedInput = document.getElementById('zoomSpeed') as HTMLInputElement;
     this.zoomSpeedValue = document.getElementById('zoomSpeedValue')!;
     this.hideOptionsEl = document.getElementById('hideOptions')!;
@@ -818,6 +875,9 @@ export class App {
     ) as Record<WindowToggleKey, HTMLInputElement>;
     this.contextMenuEl = document.getElementById('contextMenu')!;
     this.contextFlipSubmenuEl = document.getElementById('contextFlipSubmenu')!;
+    this.contextIntersectBtn = document.getElementById(
+      'contextIntersectBtn',
+    ) as HTMLButtonElement;
     this.contextTexturePositionBtn = document.getElementById(
       'contextTexturePositionBtn',
     ) as HTMLButtonElement;
@@ -887,6 +947,8 @@ export class App {
     this.replaceErrorEl = document.getElementById('replaceError')!;
     this.paintOptionsEl = document.getElementById('paintOptions')!;
     this.paintTextureLabel = document.getElementById('paintTextureLabel')!;
+    this.paintRotationInput = document.getElementById('paintRotation') as HTMLInputElement;
+    this.paintRotate90Btn = document.getElementById('paintRotate90Btn') as HTMLButtonElement;
     this.importImageBtn = document.getElementById('importImageBtn') as HTMLButtonElement;
     this.imageFileInput = document.getElementById('imageFileInput') as HTMLInputElement;
     this.imageOptionsEl = document.getElementById('imageOptions')!;
@@ -900,8 +962,6 @@ export class App {
     this.imageCutoutInput = document.getElementById('imageCutout') as HTMLInputElement;
     this.newProjectBtn = document.getElementById('newProjectBtn') as HTMLButtonElement;
     this.openProjectBtn = document.getElementById('openProjectBtn') as HTMLButtonElement;
-    this.openRecentBtn = document.getElementById('openRecentBtn') as HTMLButtonElement;
-    this.recentMenuEl = document.getElementById('recentProjectsMenu')!;
     this.openProjectInput = document.getElementById('openProjectInput') as HTMLInputElement;
     this.saveProjectBtn = document.getElementById('saveProjectBtn') as HTMLButtonElement;
     this.exportBtn = document.getElementById('exportBtn') as HTMLButtonElement;
@@ -927,7 +987,6 @@ export class App {
     this.importFilesInput = document.getElementById('textureImportFiles') as HTMLInputElement;
     this.importSetsEl = document.getElementById('importSets')!;
     this.importErrorEl = document.getElementById('importError')!;
-    this.importCategoryOptions = document.getElementById('importCategoryOptions') as HTMLDataListElement;
     this.editDialog = document.getElementById('textureEditDialog')!;
     this.editTitleEl = document.getElementById('textureEditTitle')!;
     this.editNameInput = document.getElementById('textureEditName') as HTMLInputElement;
@@ -947,8 +1006,11 @@ export class App {
 
     this.lineChainInput.checked = this.lineChain;
     this.bevelAngleInput.value = String(this.bevelAngle);
+    this.paintRotationInput.value = String(this.paintRotation);
     this.bevelRoundInput.checked = this.bevelRound;
     this.bevelSegmentsInput.value = String(this.bevelSegments);
+    this.circleSegmentsInput.value = String(this.circleSegments);
+    this.arcSegmentsInput.value = String(this.arcSegments);
     this.setZoomSpeed(loadZoomSpeed(), false);
     this.rotateAxisInput.value = this.rotateAxis;
     for (const axis of ['x', 'y', 'z'] as const) this.scaleAxisInputs[axis].checked = this.scaleAxes[axis];
@@ -1134,6 +1196,26 @@ export class App {
       this.setTexturePanelOpen(true);
       paintPaletteBtn.blur();
     });
+    this.paintRotationInput.addEventListener('input', () => {
+      const raw = this.paintRotationInput.value.trim();
+      if (raw === '') return;
+      const value = Number(raw);
+      if (Number.isFinite(value)) this.setPaintRotation(value, false);
+    });
+    this.paintRotationInput.addEventListener('change', () => {
+      const raw = this.paintRotationInput.value.trim();
+      const value = Number(raw);
+      if (raw !== '' && Number.isFinite(value)) {
+        this.setPaintRotation(value, true);
+      } else {
+        this.paintRotationInput.value = String(Number(this.paintRotation.toFixed(4)));
+      }
+    });
+    this.paintRotate90Btn.addEventListener('click', () => {
+      const wrapped = (((this.paintRotation + 90) % 360) + 360) % 360;
+      this.setPaintRotation(wrapped, true);
+      this.paintRotate90Btn.blur();
+    });
     document.getElementById('importClose')!.addEventListener('click', () => this.closeImportDialog());
     document.getElementById('importCancel')!.addEventListener('click', () => this.closeImportDialog());
     document.getElementById('importConfirm')!.addEventListener('click', () => this.confirmImportDialog());
@@ -1156,36 +1238,6 @@ export class App {
       this.openProjectInput.value = '';
       if (file) void this.openProjectFile(file);
     });
-    this.openRecentBtn.classList.toggle('hidden', !this.desktop);
-    this.openRecentBtn.addEventListener('click', (event) => {
-      event.stopPropagation();
-      if (!this.desktop) return;
-      if (this.recentMenuEl.classList.contains('hidden')) this.openRecentMenu();
-      else this.closeRecentMenu();
-    });
-    document.addEventListener(
-      'pointerdown',
-      (event) => {
-        if (this.recentMenuEl.classList.contains('hidden')) return;
-        const target = event.target as Node | null;
-        if (target && (this.recentMenuEl.contains(target) || this.openRecentBtn.contains(target))) {
-          return;
-        }
-        this.closeRecentMenu();
-      },
-      true,
-    );
-    document.addEventListener(
-      'keydown',
-      (event) => {
-        if (event.key !== 'Escape' || this.recentMenuEl.classList.contains('hidden')) return;
-        event.preventDefault();
-        event.stopPropagation();
-        this.closeRecentMenu();
-        this.openRecentBtn.focus();
-      },
-      true,
-    );
     this.saveProjectBtn.addEventListener('click', () => {
       void this.saveProjectFile();
       this.saveProjectBtn.blur();
@@ -1200,8 +1252,7 @@ export class App {
       void this.confirmExportDialog();
     });
     this.importSkpBtn.addEventListener('click', () => {
-      this.skpFileInput.value = '';
-      this.skpFileInput.click();
+      this.openSkpPicker();
       this.importSkpBtn.blur();
     });
     this.skpFileInput.addEventListener('change', () => {
@@ -1322,6 +1373,13 @@ export class App {
     this.bevelAngleInput.addEventListener('input', syncBevel);
     this.bevelSegmentsInput.addEventListener('input', syncBevel);
     this.bevelRoundInput.addEventListener('change', syncBevel);
+    this.bindSegmentsInput(
+      this.circleSegmentsInput,
+      CIRCLE_SEGMENTS_KEY,
+      clampCircleSegments,
+      'circle',
+    );
+    this.bindSegmentsInput(this.arcSegmentsInput, ARC_SEGMENTS_KEY, clampArcSegments, 'arc');
     this.unhideAllBtn.addEventListener('click', () => {
       this.unhideAll();
       this.unhideAllBtn.blur();
@@ -1432,6 +1490,9 @@ export class App {
 
     window.addEventListener('keydown', (e) => this.onKeyDown(e));
     if (this.desktop) {
+      this.desktop.onMenuAction?.((action, filePath) =>
+        this.handleDesktopMenuAction(action, filePath),
+      );
       this.desktop.onSaveBeforeClose(() => this.saveProjectFile());
     } else {
       window.addEventListener('beforeunload', (event) => this.handleBeforeUnload(event));
@@ -1447,7 +1508,10 @@ export class App {
       },
       { passive: false, capture: true },
     );
-    window.addEventListener('keyup', (e) => this.activeTool.onKeyUp?.(this, e));
+    window.addEventListener('keyup', (e) => {
+      if (this.openModalDialog() || this.isTextEntryTarget(e.target)) return;
+      this.activeTool.onKeyUp?.(this, e);
+    });
     window.addEventListener('blur', () => {
       this.finishFaceSmoothness();
       this.hideContextMenu();
@@ -1474,7 +1538,6 @@ export class App {
     this.updateAxisWidget();
     this.updateTexturePaletteUI();
     this.updateGroupsUI();
-    this.renderRecentMenu();
     this.syncOverlayLayout();
     if (typeof ResizeObserver !== 'undefined' && this.toolbarEl && this.axisWidget) {
       this.overlayObserver = new ResizeObserver(() => this.syncOverlayLayout());
@@ -2179,7 +2242,7 @@ export class App {
   }
 
   /** Save the scene and palette textures to a JSON project file. */
-  async saveProjectFile(): Promise<boolean> {
+  async saveProjectFile(saveAs = false): Promise<boolean> {
     try {
       const { filename, text } = await createProjectFile(this.scene, this.projectName, this.palette);
       if (this.desktop) {
@@ -2187,6 +2250,7 @@ export class App {
           text,
           suggestedName: filename,
           existingPath: this.currentProjectPath ?? null,
+          saveAs,
         });
         if (!saved) {
           this.showHint('Save cancelled.');
@@ -2328,6 +2392,39 @@ export class App {
     if (changed) this.updateTexturePaletteUI();
   }
 
+  /** Run a command chosen from the desktop application menu. */
+  private handleDesktopMenuAction(action: DesktopMenuAction, filePath?: string): void {
+    switch (action) {
+      case 'new':
+        this.newProject();
+        return;
+      case 'open':
+        void this.openProjectFromDesktop();
+        return;
+      case 'open-recent':
+        if (filePath) void this.openRecentProject(filePath);
+        return;
+      case 'save':
+        void this.saveProjectFile();
+        return;
+      case 'save-as':
+        void this.saveProjectFile(true);
+        return;
+      case 'export':
+        this.openExportDialog();
+        return;
+      case 'import-image':
+        this.openImagePicker();
+        return;
+      case 'import-skp':
+        this.openSkpPicker();
+        return;
+      case 'settings':
+        this.openSettingsDialog();
+        return;
+    }
+  }
+
   /** Start a new empty project after confirming that the current model can be lost. */
   newProject(): void {
     if (!this.confirmReplaceCurrent('Start a new project? The current model will be lost. This cannot be undone.')) {
@@ -2393,47 +2490,6 @@ export class App {
     }
   }
 
-  private openRecentMenu(): void {
-    this.renderRecentMenu();
-    this.recentMenuEl.classList.remove('hidden');
-    this.openRecentBtn.setAttribute('aria-expanded', 'true');
-  }
-
-  private closeRecentMenu(): void {
-    this.recentMenuEl.classList.add('hidden');
-    this.openRecentBtn.setAttribute('aria-expanded', 'false');
-  }
-
-  private renderRecentMenu(): void {
-    this.recentMenuEl.replaceChildren();
-    if (this.recentProjects.length === 0) {
-      const empty = document.createElement('p');
-      empty.className = 'recent-empty';
-      empty.textContent = 'No recent projects.';
-      this.recentMenuEl.appendChild(empty);
-      return;
-    }
-    for (const filePath of this.recentProjects) {
-      const item = document.createElement('button');
-      item.type = 'button';
-      item.className = 'recent-item';
-      item.setAttribute('role', 'menuitem');
-      item.title = filePath;
-      const name = document.createElement('span');
-      name.className = 'recent-item-name';
-      name.textContent = recentProjectLabel(filePath);
-      const path = document.createElement('span');
-      path.className = 'recent-item-path';
-      path.textContent = filePath;
-      item.append(name, path);
-      item.addEventListener('click', () => {
-        this.closeRecentMenu();
-        void this.openRecentProject(filePath);
-      });
-      this.recentMenuEl.appendChild(item);
-    }
-  }
-
   private addRecentProject(filePath: string): void {
     const next = addRecentProject(this.recentProjects, filePath);
     const unchanged =
@@ -2442,7 +2498,6 @@ export class App {
     if (unchanged) return;
     this.recentProjects = next;
     writeStored(RECENT_PROJECTS_KEY, JSON.stringify(this.recentProjects));
-    this.renderRecentMenu();
   }
 
   private removeRecentProject(filePath: string): void {
@@ -2450,7 +2505,6 @@ export class App {
     if (next.length === this.recentProjects.length) return;
     this.recentProjects = next;
     writeStored(RECENT_PROJECTS_KEY, JSON.stringify(this.recentProjects));
-    this.renderRecentMenu();
   }
 
   private async openRecentProject(filePath: string): Promise<void> {
@@ -3358,6 +3412,7 @@ export class App {
     };
     const keepGroupId = this.selectedGroupId;
     const keepGroupIds = [...this.selectedGroupIds];
+    const paintRotation = this.isTextureMaterial(materialId) ? this.paintRotationRadians() : 0;
     // Plain groups own their mesh, so paint their faces directly. Component
     // instances share one mesh with sibling instances, so only set the
     // per-instance default material and keep the shared faces unchanged.
@@ -3369,7 +3424,10 @@ export class App {
       node.defaultMaterial = materialId;
       const shared = sharedMesh || node.definition.isComponent;
       if (!shared) {
-        for (const face of node.mesh.faces.values()) face.materialId = materialId;
+        for (const face of node.mesh.faces.values()) {
+          face.materialId = materialId;
+          this.setFacePaintRotation(face, paintRotation);
+        }
       }
       for (const child of node.children) paintTree(child, shared);
     };
@@ -3571,15 +3629,16 @@ export class App {
     return name;
   }
 
+  private textureCategories(): string[] {
+    return [DEFAULT_TEXTURE_CATEGORY, ...this.customCategories];
+  }
+
   private updateCategoryOptions(): void {
-    const categories = [DEFAULT_TEXTURE_CATEGORY, ...this.customCategories];
-    for (const datalist of [this.importCategoryOptions, this.editCategoryOptions]) {
-      datalist.replaceChildren();
-      for (const category of categories) {
-        const option = document.createElement('option');
-        option.value = category;
-        datalist.appendChild(option);
-      }
+    this.editCategoryOptions.replaceChildren();
+    for (const category of this.textureCategories()) {
+      const option = document.createElement('option');
+      option.value = category;
+      this.editCategoryOptions.appendChild(option);
     }
   }
 
@@ -3814,7 +3873,7 @@ export class App {
       },
       ensureCustomCategory: (raw) => this.ensureCustomCategory(raw),
       persistTextureEntry: (entry) => this.persistTextureEntry(entry),
-      updateCategoryOptions: () => this.updateCategoryOptions(),
+      categories: () => this.textureCategories(),
       updateTexturePaletteUI: () => this.updateTexturePaletteUI(),
       rebuild: () => this.rebuild(),
       setTexturePanelOpen: (open) => this.setTexturePanelOpen(open),
@@ -4067,6 +4126,40 @@ export class App {
     return true;
   }
 
+  /** Texture angle in radians for the next paint stroke. */
+  private paintRotationRadians(): number {
+    const degrees = Number.isFinite(this.paintRotation) ? this.paintRotation : 0;
+    return (degrees * Math.PI) / 180;
+  }
+
+  private isTextureMaterial(materialId: string | null): boolean {
+    return materialId !== null && this.palette.entries.get(materialId)?.kind === 'texture';
+  }
+
+  /** Store or clear the paint-bucket angle used by a face's auto UVs. */
+  private setFacePaintRotation(face: Face, radians: number): void {
+    // Manual and imported projected textures keep their own transform.
+    if (face.uvProjected === true || (face.uvTransform && face.uvAuto !== true)) {
+      delete face.uvAutoRotation;
+      return;
+    }
+    if (Number.isFinite(radians) && Math.abs(normalizeRadians(radians)) > 1e-9) {
+      face.uvAutoRotation = radians;
+    } else {
+      delete face.uvAutoRotation;
+    }
+  }
+
+  private setPaintRotation(rawDegrees: number, normalizeInput: boolean): void {
+    if (!Number.isFinite(rawDegrees)) return;
+    const clamped = Math.max(-360, Math.min(360, rawDegrees));
+    this.paintRotation = clamped === 0 ? 0 : clamped;
+    writeStored(PAINT_ROTATION_KEY, String(this.paintRotation));
+    if (normalizeInput && this.paintRotationInput) {
+      this.paintRotationInput.value = String(Number(this.paintRotation.toFixed(4)));
+    }
+  }
+
   /** Paint one face. All faces painted during one drag share one undo step. */
   paintFace(faceId: number, materialId: string | null): void {
     this.paintFaces([faceId], materialId);
@@ -4075,14 +4168,27 @@ export class App {
   /** Paint several faces in one step. All faces painted during one drag share one undo step. */
   paintFaces(faceIds: readonly number[], materialId: string | null): void {
     let changed = false;
+    const texture = this.isTextureMaterial(materialId);
+    const strokeRotation =
+      this.paintStroke && Number.isFinite(this.paintStroke.rotation)
+        ? this.paintStroke.rotation
+        : this.paintRotationRadians();
+    const desiredRotation = texture ? normalizeRadians(strokeRotation) : 0;
     for (const faceId of new Set(faceIds)) {
       const face = this.model.faces.get(faceId);
-      if (!face || face.materialId === materialId) continue;
+      if (!face) continue;
+      const materialChanged = face.materialId !== materialId;
+      const manual = face.uvProjected === true || (!!face.uvTransform && face.uvAuto !== true);
+      const rotationChanged =
+        !manual && !sameRadians(normalizeRadians(face.uvAutoRotation ?? 0), desiredRotation);
+      if (!materialChanged && !rotationChanged) continue;
       if (!this.paintStroke) {
-        this.paintStroke = { before: this.scene.serialize() };
+        this.paintStroke = { before: this.scene.serialize(), rotation: this.paintRotationRadians() };
         this.paintStrokeFaces.clear();
       }
+      const faceRotation = texture ? normalizeRadians(this.paintStroke.rotation) : 0;
       face.materialId = materialId;
+      this.setFacePaintRotation(face, faceRotation);
       this.paintStrokeFaces.add(faceId);
       changed = true;
     }
@@ -4629,6 +4735,67 @@ export class App {
     );
   }
 
+  private intersectionSelectionCounts(): { rawFaces: number[]; groups: GroupNode[] } {
+    const rawFaces = [...new Set(this.selection.faces)].filter((id) => this.model.faces.has(id));
+    const groups: GroupNode[] = [];
+    for (const id of new Set(this.selectedChildGroupIds())) {
+      const group = this.scene.findGroup(id);
+      if (group && group !== this.scene.root && group.mesh.faces.size > 0) groups.push(group);
+    }
+    return { rawFaces, groups };
+  }
+
+  private hasIntersectSelection(): boolean {
+    const { rawFaces, groups } = this.intersectionSelectionCounts();
+    return rawFaces.length + groups.length >= 2;
+  }
+
+  /** Split selected faces where they cross. Selected groups merge into the active mesh first. */
+  intersectSelection(): boolean {
+    this.hideContextMenu();
+    const active = this.scene.activeGroup;
+    if (active.isLocked) {
+      this.flash('This group is locked. Unlock it in the Groups panel.');
+      return false;
+    }
+    const { rawFaces, groups } = this.intersectionSelectionCounts();
+    if (rawFaces.length + groups.length < 2) {
+      this.flash('Select two or more faces or groups first.');
+      return false;
+    }
+    if (groups.some((group) => group.isLocked)) {
+      this.flash('This group is locked. Unlock it in the Groups panel.');
+      return false;
+    }
+    const activeId = active.id;
+    const groupIds = groups.map((group) => group.id);
+    this.endPaintStroke();
+    const before = this.scene.serialize();
+    const next = this.scene.clone();
+    const nextActive = next.findGroup(activeId) ?? next.root;
+    const pieces: number[][] = rawFaces.map((id) => [id]);
+    for (const groupId of groupIds) {
+      const group = next.findGroup(groupId);
+      if (!group || !group.parent) continue;
+      const parentMesh = group.parent.mesh;
+      const existing = new Set(parentMesh.faces.keys());
+      if (!next.explodeGroup(group, { autoMerge: false })) continue;
+      const added = [...parentMesh.faces.keys()].filter((id) => !existing.has(id));
+      if (added.length > 0) pieces.push(added);
+    }
+    if (pieces.length < 2) {
+      this.flash('Select two or more faces or groups first.');
+      return false;
+    }
+    if (!intersectFaceSets(nextActive.mesh, pieces)) {
+      this.flash('No intersecting faces found.');
+      return false;
+    }
+    this.applySceneChange(next, before);
+    this.flash('Intersected faces.');
+    return true;
+  }
+
   private textureFaceAt(faceId: number): TextureEntry | null {
     const face = this.model.faces.get(faceId);
     if (!face) return null;
@@ -4669,6 +4836,7 @@ export class App {
       const center = faceUvCenter(model, face, normal);
       face.uvTransform = rotateUvTransform(transform, angle, center.x, center.y);
       face.uvAuto = false;
+      delete face.uvAutoRotation;
     });
   }
 
@@ -4685,6 +4853,7 @@ export class App {
       delete face.uvTransform;
       delete face.uvProjected;
       delete face.uvAuto;
+      delete face.uvAutoRotation;
       this.ensureAutoUvs(model, this.scene.activeGroup, new Set([faceId]));
     });
   }
@@ -4715,6 +4884,7 @@ export class App {
     }
     this.contextFaceId = textureFaceId;
     this.contextFlipSubmenuEl.parentElement?.classList.toggle('hidden', !hasFlip);
+    this.contextIntersectBtn.classList.toggle('hidden', !this.hasIntersectSelection());
     this.contextTexturePositionBtn.classList.toggle('hidden', textureFaceId === null);
     this.contextTextureRotateBtn.classList.toggle('hidden', textureFaceId === null);
     this.contextTextureResetBtn.classList.toggle('hidden', textureFaceId === null);
@@ -4780,6 +4950,12 @@ export class App {
         btn.blur();
       });
     }
+    this.contextIntersectBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.hideContextMenu();
+      this.contextIntersectBtn.blur();
+      this.intersectSelection();
+    });
     this.bindContextTextureAction(this.contextTexturePositionBtn, (faceId) =>
       this.beginTexturePosition(faceId),
     );
@@ -5112,6 +5288,12 @@ export class App {
   }
 
   /* -------------------------- Reference images -------------------------- */
+
+  /** Open the SketchUp file picker for a new import. */
+  private openSkpPicker(): void {
+    this.skpFileInput.value = '';
+    this.skpFileInput.click();
+  }
 
   /** Open the image file picker for a new reference plane. */
   openImagePicker(): void {
@@ -5625,8 +5807,29 @@ export class App {
     this.updatePivotMarker();
   }
 
+  private bindSegmentsInput(
+    input: HTMLInputElement,
+    key: string,
+    clamp: (segments: number) => number,
+    toolId: 'circle' | 'arc',
+  ): void {
+    const field = toolId === 'circle' ? 'circleSegments' : 'arcSegments';
+    const sync = (normalizeInput: boolean) => {
+      const value = input.valueAsNumber;
+      if (Number.isFinite(value)) this[field] = clamp(value);
+      if (normalizeInput) input.value = String(this[field]);
+      writeStored(key, String(this[field]));
+      this.updateToolOptionsUI();
+      if (this.activeTool.id === toolId) this.activeTool.onMove?.(this);
+    };
+    input.addEventListener('input', () => sync(false));
+    input.addEventListener('change', () => sync(true));
+  }
+
   private updateToolOptionsUI(): void {
     const bevelActive = this.activeTool.id === 'bevel';
+    const circleActive = this.activeTool.id === 'circle';
+    const arcActive = this.activeTool.id === 'arc';
     const lineActive = this.activeTool.id === 'line';
     const selectActive = this.activeTool.id === 'select';
     const hideActive = this.activeTool.id === 'hide';
@@ -5637,6 +5840,8 @@ export class App {
     const paintActive = this.activeTool.id === 'paint';
     const imageActive = this.activeTool.id === 'image';
     this.bevelOptionsEl.classList.toggle('hidden', !bevelActive);
+    this.circleOptionsEl.classList.toggle('hidden', !circleActive);
+    this.arcOptionsEl.classList.toggle('hidden', !arcActive);
     this.lineOptionsEl.classList.toggle('hidden', !lineActive);
     this.selectOptionsEl.classList.toggle('hidden', !selectActive);
     this.hideOptionsEl.classList.toggle('hidden', !hideActive);
@@ -5648,7 +5853,7 @@ export class App {
     this.imageOptionsEl.classList.toggle('hidden', !imageActive);
     document.body.classList.toggle(
       'tool-options-open',
-      bevelActive || lineActive || selectActive || hideActive || flipActive || rotateActive || arrayActive || scaleActive || paintActive || imageActive,
+      bevelActive || circleActive || arcActive || lineActive || selectActive || hideActive || flipActive || rotateActive || arrayActive || scaleActive || paintActive || imageActive,
     );
     if (imageActive) this.updateImageOpacityLabel();
     if (hideActive) {
@@ -5686,6 +5891,9 @@ export class App {
     if (bevelActive) this.measureLabel.textContent = this.bevelRound ? 'Radius' : 'Distance';
     const activeMaterial = this.activeMaterialId ? this.palette.entries.get(this.activeMaterialId) : null;
     this.paintTextureLabel.textContent = activeMaterial ? `Paint: ${activeMaterial.name}` : 'Paint: Default';
+    if (paintActive && document.activeElement !== this.paintRotationInput) {
+      this.paintRotationInput.value = String(Number(this.paintRotation.toFixed(4)));
+    }
     this.syncOverlayLayout();
   }
 
@@ -5722,7 +5930,65 @@ export class App {
     }
   }
 
+  private openModalDialog(): HTMLElement | null {
+    const dialogs = [
+      this.importDialog,
+      this.editDialog,
+      this.categoryDialog,
+      this.componentDialog,
+      this.replaceDialog,
+      this.settingsDialog,
+      this.exportDialog,
+    ];
+    for (const dialog of dialogs) {
+      if (dialog && !dialog.classList.contains('hidden')) return dialog;
+    }
+    return null;
+  }
+
+  private trapModalFocus(e: KeyboardEvent, modal: HTMLElement): void {
+    if (e.key !== 'Tab' || typeof modal.querySelectorAll !== 'function') return;
+    const focusables = [
+      ...modal.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+      ),
+    ].filter(
+      (el) =>
+        !el.classList.contains('hidden') &&
+        (typeof el.getClientRects !== 'function' || el.getClientRects().length > 0),
+    );
+    if (focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    const inside = !!active && typeof modal.contains === 'function' && modal.contains(active);
+    if (e.shiftKey) {
+      if (!inside || active === first) {
+        e.preventDefault();
+        last.focus();
+      }
+    } else if (!inside || active === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+
+  private isTextEntryTarget(target: EventTarget | null): boolean {
+    if (typeof HTMLElement === 'undefined' || !(target instanceof HTMLElement)) return false;
+    if (target.isContentEditable) return true;
+    const tag = target.tagName;
+    if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    if (tag !== 'INPUT') return false;
+    const type = (target as HTMLInputElement).type.toLowerCase();
+    return !['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'range', 'color'].includes(type);
+  }
+
   private onKeyDown(e: KeyboardEvent): void {
+    const modalDialog = this.openModalDialog();
+    if (modalDialog) {
+      if (e.key === 'Tab') this.trapModalFocus(e, modalDialog);
+      return;
+    }
     if (e.target === this.measureInput) return;
     if (typeof HTMLElement !== 'undefined' && e.target instanceof HTMLElement) {
       if (e.target.closest('#windowPanel')) {
@@ -5732,6 +5998,7 @@ export class App {
         }
         return;
       }
+      if (this.isTextEntryTarget(e.target)) return;
       if (e.target.closest('.tool-options')) return;
     }
     const key = e.key;

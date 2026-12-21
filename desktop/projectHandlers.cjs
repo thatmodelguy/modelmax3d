@@ -57,17 +57,20 @@ async function saveProjectFile(win, dialog, fs, request) {
   if (!request || typeof request.text !== 'string') {
     throw new Error('The save request is not valid.');
   }
-  let target =
+  const saveAs = request.saveAs === true;
+  const existingPath =
     typeof request.existingPath === 'string' && request.existingPath
       ? request.existingPath
       : null;
+  let target = saveAs ? null : existingPath;
   if (!target) {
+    const suggestedName =
+      typeof request.suggestedName === 'string' && request.suggestedName
+        ? request.suggestedName
+        : 'model.modelmax.json';
     const result = await dialog.showSaveDialog(win, {
-      title: 'Save Project',
-      defaultPath:
-        typeof request.suggestedName === 'string' && request.suggestedName
-          ? request.suggestedName
-          : 'model.modelmax.json',
+      title: saveAs ? 'Save Project As' : 'Save Project',
+      defaultPath: saveAs ? (existingPath ?? suggestedName) : suggestedName,
       filters: projectFilters(),
     });
     if (result.canceled || !result.filePath) return null;

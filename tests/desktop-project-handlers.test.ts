@@ -104,6 +104,109 @@ describe('desktop main-process project handlers', () => {
     );
   });
 
+  it('asks for a new path for Save As and keeps the original project unchanged', async () => {
+    const { fs, files } = createFs();
+    files.set('C:\\Work\\Room.modelmax.json', 'original project text');
+    const dialog: ProjectFileDialog = {
+      showOpenDialog: vi.fn(),
+      showSaveDialog: vi.fn(async () => ({ canceled: false, filePath: 'C:\\Work\\Room Copy' })),
+    };
+
+    await expect(
+      saveProjectFile('window', dialog, fs, {
+        text: 'changed project text',
+        suggestedName: 'Room.modelmax.json',
+        existingPath: 'C:\\Work\\Room.modelmax.json',
+        saveAs: true,
+      }),
+    ).resolves.toEqual({ path: 'C:\\Work\\Room Copy.modelmax.json' });
+    expect(dialog.showSaveDialog).toHaveBeenCalledWith(
+      'window',
+      expect.objectContaining({
+        title: 'Save Project As',
+        defaultPath: 'C:\\Work\\Room.modelmax.json',
+        filters: [{ name: 'Model Max 3-D Project', extensions: ['json'] }],
+      }),
+    );
+    expect(files.get('C:\\Work\\Room.modelmax.json')).toBe('original project text');
+    expect(files.get('C:\\Work\\Room Copy.modelmax.json')).toBe('changed project text');
+  });
+
+  it('keeps the original project path when Save As is cancelled', async () => {
+    const { fs, files } = createFs();
+    files.set('C:\\Work\\Room.modelmax.json', 'original project text');
+    const dialog: ProjectFileDialog = {
+      showOpenDialog: vi.fn(),
+      showSaveDialog: vi.fn(async () => ({ canceled: true })),
+    };
+
+    await expect(
+      saveProjectFile('window', dialog, fs, {
+        text: 'changed project text',
+        existingPath: 'C:\\Work\\Room.modelmax.json',
+        saveAs: true,
+      }),
+    ).resolves.toBeNull();
+    expect(fs.writeFile).not.toHaveBeenCalled();
+    expect(files.get('C:\\Work\\Room.modelmax.json')).toBe('original project text');
+  });
+
+  it('keeps the original project unchanged when Save As cannot write the new file', async () => {
+    const { fs, files } = createFs();
+    files.set('C:\\Work\\Room.modelmax.json', 'original project text');
+    const writeFile = vi.fn(async () => {
+      throw new Error('Disk full');
+    });
+    const failingFs: ProjectFileFs = { readFile: fs.readFile, writeFile };
+    const dialog: ProjectFileDialog = {
+      showOpenDialog: vi.fn(),
+      showSaveDialog: vi.fn(async () => ({
+        canceled: false,
+        filePath: 'C:\\Work\\Room Copy.modelmax.json',
+      })),
+    };
+
+    await expect(
+      saveProjectFile('window', dialog, failingFs, {
+        text: 'changed project text',
+        existingPath: 'C:\\Work\\Room.modelmax.json',
+        saveAs: true,
+      }),
+    ).rejects.toThrow('Disk full');
+    expect(writeFile).toHaveBeenCalledTimes(1);
+    expect(writeFile).toHaveBeenCalledWith(
+      'C:\\Work\\Room Copy.modelmax.json',
+      'changed project text',
+      'utf8',
+    );
+    expect(files.get('C:\\Work\\Room.modelmax.json')).toBe('original project text');
+  });
+
+  it('asks for a path on Save As when the project has no saved path yet', async () => {
+    const { fs, files } = createFs();
+    const dialog: ProjectFileDialog = {
+      showOpenDialog: vi.fn(),
+      showSaveDialog: vi.fn(async () => ({ canceled: false, filePath: 'C:\\Work\\Fresh' })),
+    };
+
+    await expect(
+      saveProjectFile('window', dialog, fs, {
+        text: 'fresh project text',
+        suggestedName: 'model.modelmax.json',
+        existingPath: null,
+        saveAs: true,
+      }),
+    ).resolves.toEqual({ path: 'C:\\Work\\Fresh.modelmax.json' });
+    expect(dialog.showSaveDialog).toHaveBeenCalledWith(
+      'window',
+      expect.objectContaining({
+        title: 'Save Project As',
+        defaultPath: 'model.modelmax.json',
+      }),
+    );
+    expect(files.get('C:\\Work\\Fresh.modelmax.json')).toBe('fresh project text');
+  });
+
   it('asks for a path on first save and adds the project extension when missing', async () => {
     const { fs, files } = createFs();
     const dialog: ProjectFileDialog = {

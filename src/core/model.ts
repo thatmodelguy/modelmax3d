@@ -30,6 +30,8 @@ export interface Face {
   uvProjected?: boolean;
   /** True when uvTransform was generated to wrap a painted curved patch. */
   uvAuto?: boolean;
+  /** Paint-bucket texture angle in radians applied to auto-generated UVs. */
+  uvAutoRotation?: number;
 }
 
 /** Keep a smoothness value in the 0..1 range. Missing or bad values become 1. */
@@ -152,6 +154,9 @@ export class Model {
       }
       if (f.uvProjected === true) face.uvProjected = true;
       if (f.uvAuto === true) face.uvAuto = true;
+      if (typeof f.uvAutoRotation === 'number' && Number.isFinite(f.uvAutoRotation)) {
+        face.uvAutoRotation = f.uvAutoRotation;
+      }
       m.faces.set(f.id, face);
     }
     m.looseEdges = data.looseEdges.map((e) => [e[0], e[1]] as LooseEdge);

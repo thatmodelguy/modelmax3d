@@ -10,6 +10,8 @@ import {
 import { acceptsAlignmentSnap, findAlignmentSnap, type AxisDirections } from '../src/core/inference';
 import { ModelIndex } from '../src/core/indexing';
 import { Model } from '../src/core/model';
+import { ARC_SEGMENTS } from '../src/core/arc';
+import { CIRCLE_SEGMENTS } from '../src/core/ops';
 import { emptySelection, type SelectionView } from '../src/view/view';
 
 const V = (x: number, y: number, z: number) => new Vector3(x, y, z);
@@ -30,6 +32,8 @@ export interface ToolHarnessOptions {
   bevelAngle?: number;
   bevelRound?: boolean;
   bevelSegments?: number;
+  circleSegments?: number;
+  arcSegments?: number;
 }
 
 /**
@@ -122,6 +126,8 @@ export function makeToolHarness(model: Model, options: ToolHarnessOptions = {}) 
     bevelAngle: options.bevelAngle ?? 45,
     bevelRound: options.bevelRound ?? false,
     bevelSegments: options.bevelSegments ?? 6,
+    circleSegments: options.circleSegments ?? CIRCLE_SEGMENTS,
+    arcSegments: options.arcSegments ?? ARC_SEGMENTS,
     localCamera: camera,
     mouse,
     ray,

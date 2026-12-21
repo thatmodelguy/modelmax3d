@@ -2321,14 +2321,6 @@ export function bevelEdges(
       }
     } else {
       ok = bevelGeneralEdges(sub, groupEdges, distance, settings);
-      if (!ok && !fullSolid) {
-        // Partial selections keep the edges that can be beveled on their own.
-        let changedSub = false;
-        for (const [a, b] of groupEdges) {
-          if (bevelGeneralEdges(sub, [[a, b]], distance, settings)) changedSub = true;
-        }
-        ok = changedSub;
-      }
     }
     if (ok) {
       mergeComponent(combined, sub, comp);

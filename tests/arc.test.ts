@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { PerspectiveCamera, Ray, Vector3 } from 'three';
 import type { App } from '../src/app';
-import { ARC_SEGMENTS, addArcEdges, arcPoints, drawArcOnFace } from '../src/core/arc';
+import {
+  ARC_MAX_SEGMENTS,
+  ARC_MIN_SEGMENTS,
+  ARC_SEGMENTS,
+  addArcEdges,
+  arcPoints,
+  clampArcSegments,
+  drawArcOnFace,
+} from '../src/core/arc';
 import { inferSnap, rayFromClient, type SnapResult, type Viewport } from '../src/core/infer';
 import { ModelIndex } from '../src/core/indexing';
 import { Model } from '../src/core/model';
@@ -69,6 +77,13 @@ describe('arc geometry', () => {
   it('rejects a zero bulge or a zero chord', () => {
     expect(arcPoints(V(0, 0, 0), V(24, 0, 0), 0, V(0, 0, 1))).toEqual([]);
     expect(arcPoints(V(0, 0, 0), V(0, 0, 0), 6, V(0, 0, 1))).toEqual([]);
+  });
+
+  it('clamps arc segment counts to a valid range', () => {
+    expect(clampArcSegments(Number.NaN)).toBe(ARC_SEGMENTS);
+    expect(clampArcSegments(1)).toBe(ARC_MIN_SEGMENTS);
+    expect(clampArcSegments(8.4)).toBe(8);
+    expect(clampArcSegments(999)).toBe(ARC_MAX_SEGMENTS);
   });
 
   it('splits a face when the arc runs between two boundary points', () => {
@@ -153,7 +168,7 @@ describe('arc geometry', () => {
   });
 });
 
-function makeMockApp(model: Model, gridSnap = false) {
+function makeMockApp(model: Model, gridSnap = false, arcSegments = ARC_SEGMENTS) {
   const camera = new PerspectiveCamera(45, 800 / 600, 0.1, 10000);
   camera.up.set(0, 0, 1);
   camera.position.set(130, -170, 130);
@@ -190,6 +205,7 @@ function makeMockApp(model: Model, gridSnap = false) {
     mouse: state.mouse,
     gridSnap,
     gridStep: 12,
+    arcSegments,
     view: {
       camera,
       setPreviewLines(lines: number[] | null) {
@@ -271,6 +287,78 @@ describe('2 Point Arc tool', () => {
     expect(areas[0] + areas[1]).toBeCloseTo(48 * 48, 4);
     expect(areas[0]).toBeCloseTo(48 * 24 - arcSegmentArea(48, 12), 3);
     expect(hasVertex(state.model, 24, 36, 0)).toBe(true);
+  });
+
+  it('uses the chosen segment count for the arc preview and commit', () => {
+    const { app, state, setCursor } = makeMockApp(groundFace(), false, 6);
+    const tool = new ArcTool();
+    tool.activate();
+
+    setCursor(V(0, 24, 0));
+    tool.onMove(app);
+    tool.onPointerDown(app);
+    setCursor(V(48, 24, 0));
+    tool.onMove(app);
+    tool.onPointerDown(app);
+    setCursor(V(24, 36, 0));
+    tool.onMove(app);
+    expect(state.previewLines).toHaveLength(6 * 6);
+    tool.onPointerDown(app);
+
+    expect(state.commits).toEqual(['Arc']);
+    expect(state.model.faces.size).toBe(2);
+    expect(state.model.looseEdges).toHaveLength(0);
+    const areas = [...new ModelIndex(state.model).faces.values()]
+      .map((fi) => fi.area)
+      .sort((a, b) => a - b);
+    expect(areas[0]).toBeCloseTo(48 * 24 - arcSegmentArea(48, 12, 6), 3);
+    expect(hasVertex(state.model, 24, 36, 0)).toBe(true);
+  });
+
+  it('uses the chosen segment count for free-space arc edges and a typed bulge', () => {
+    const { app, state, setCursor } = makeMockApp(new Model(), false, 6);
+    const tool = new ArcTool();
+    tool.activate();
+
+    setCursor(V(0, 24, 0));
+    tool.onMove(app);
+    tool.onPointerDown(app);
+    setCursor(V(48, 24, 0));
+    tool.onMove(app);
+    tool.onPointerDown(app);
+    setCursor(V(24, 36, 0));
+    tool.onMove(app);
+    expect(state.previewLines).toHaveLength(6 * 6);
+    tool.onSubmit(app, "1'");
+
+    expect(state.commits).toEqual(['Arc']);
+    expect(state.model.faces.size).toBe(0);
+    expect(state.model.looseEdges).toHaveLength(6);
+    expect(state.model.vertices.size).toBe(7);
+    expect(hasVertex(state.model, 24, 36, 0)).toBe(true);
+  });
+
+  it('updates the arc preview when the segment count changes mid-draw', () => {
+    const { app, state, setCursor } = makeMockApp(groundFace());
+    const tool = new ArcTool();
+    tool.activate();
+
+    setCursor(V(0, 24, 0));
+    tool.onMove(app);
+    tool.onPointerDown(app);
+    setCursor(V(48, 24, 0));
+    tool.onMove(app);
+    tool.onPointerDown(app);
+    setCursor(V(24, 36, 0));
+    tool.onMove(app);
+    expect(state.previewLines).toHaveLength(ARC_SEGMENTS * 6);
+
+    app.arcSegments = 8;
+    tool.onMove(app);
+    expect(state.previewLines).toHaveLength(8 * 6);
+    for (let i = 2; i < state.previewLines!.length; i += 3) {
+      expect(state.previewLines![i]).toBeCloseTo(0, 6);
+    }
   });
 
   it('accepts a typed bulge, including a negative value that flips the arc', () => {

@@ -1,6 +1,14 @@
 import { Vector3 } from 'three';
 import type { ModelIndex } from './indexing';
-import { skpUvBasis, tryInvert3, type Vec2 } from './meshGeometry';
+import {
+  faceUvCenter,
+  initialUvTransform,
+  rotateTextureSpaceUvTransform,
+  skpUvBasis,
+  tryInvert3,
+  unmapPlanePoint,
+  type Vec2,
+} from './meshGeometry';
 import { edgeKey, frameFromNormal, type Face, type Model } from './model';
 
 /** Faces up to this angle apart belong to the same painted unwrap patch. */
@@ -46,8 +54,9 @@ function connect(map: Map<number, number[]>, a: number, b: number): void {
  * Generate continuous UV transforms for painted texture patches. Flat patches
  * keep the default projection. Curved patches with open borders are flattened
  * with a boundary-pinned harmonic map; tubes are first cut between their border
- * loops. Closed rounded boxes use one perspective projection. Returns the face
- * ids that changed.
+ * loops. Closed rounded surfaces of revolution get a cylindrical wrap, closed
+ * rounded boxes use upright box-face projection, and other closed patches keep
+ * an up-aligned projection. Returns the face ids that changed.
  */
 export function assignAutoPaintedUvs(
   model: Model,
@@ -128,7 +137,65 @@ export function assignAutoPaintedUvs(
     components.push(comp);
   }
 
+  // Closed curved solids wrap as one shape, even when a sharp edge splits
+  // smooth patches (a cone base, cylinder caps, or sphere poles).
+  const handled = new Set<number>();
+  const solidAdj = new Map<number, number[]>();
+  for (const id of eligible) solidAdj.set(id, []);
+  for (const rec of edgeMap.values()) {
+    if (rec.faces.length !== 2) continue;
+    const fa = rec.faces[0];
+    const fb = rec.faces[1];
+    if (materialByFace.get(fa) !== materialByFace.get(fb)) continue;
+    solidAdj.get(fa)!.push(fb);
+    solidAdj.get(fb)!.push(fa);
+  }
+  const seenSolid = new Set<number>();
+  for (const start of eligible) {
+    if (seenSolid.has(start)) continue;
+    const solid: number[] = [];
+    const stack = [start];
+    seenSolid.add(start);
+    while (stack.length > 0) {
+      const id = stack.pop()!;
+      solid.push(id);
+      for (const next of solidAdj.get(id) ?? []) {
+        if (seenSolid.has(next)) continue;
+        seenSolid.add(next);
+        stack.push(next);
+      }
+    }
+    if (options.onlyFaces && !solid.some((id) => options.onlyFaces!.has(id))) continue;
+    if (solid.length < 4) continue;
+    // A flat-sided box has no curved smooth pairs and keeps its default
+    // face projection. Sharp edges alone do not count as a curve.
+    let curved = false;
+    for (const id of solid) {
+      const info = index.faces.get(id);
+      if (!info) continue;
+      for (const nb of solidAdj.get(id) ?? []) {
+        if (nb <= id) continue;
+        const other = index.faces.get(nb);
+        if (!other) continue;
+        const dot = info.normal.dot(other.normal);
+        if (dot < 1 - 1e-9 && dot >= AUTO_UV_MIN_DOT) {
+          curved = true;
+          break;
+        }
+      }
+      if (curved) break;
+    }
+    if (!curved) continue;
+    const solidTransforms = closedWrapTransforms(model, index, solid);
+    if (!solidTransforms || solidTransforms.length !== solid.length) continue;
+    for (const id of applyAutoTransforms(model, index, solidTransforms)) {
+      handled.add(id);
+      changed.push(id);
+    }
+  }
+
   for (const comp of components) {
+    if (handled.has(comp[0])) continue;
     if (options.onlyFaces && !comp.some((id) => options.onlyFaces!.has(id))) continue;
     const compSet = new Set(comp);
     const firstInfo = index.faces.get(comp[0]);
@@ -141,27 +208,183 @@ export function assignAutoPaintedUvs(
         break;
       }
     }
-    if (planar) continue;
+    if (planar) {
+      changed.push(...applyPlanarAutoTransforms(model, index, comp));
+      continue;
+    }
 
     const patch = unwrapComponent(model, index, comp, compSet, edgeMap, internalEdges);
     let transforms: Array<{ id: number; transform: number[] }> | null = patch
       ? transformsFromPatch(model, index, comp, patch)
       : null;
     if (!transforms) {
+      transforms = closedWrapTransforms(model, index, comp);
+    }
+    if (!transforms) {
       transforms = boxProjectionTransforms(model, index, comp);
     }
-    for (const item of transforms) {
-      const face = model.faces.get(item.id);
-      if (!face) continue;
-      face.uvTransform = item.transform;
-      face.uvAuto = true;
-      changed.push(item.id);
-    }
+    if (transforms) changed.push(...applyAutoTransforms(model, index, transforms));
   }
   return changed;
 }
 
 type FaceTransform = { id: number; transform: number[] };
+
+function autoRotationAngle(face: Face): number {
+  const angle = face.uvAutoRotation;
+  return typeof angle === 'number' && Number.isFinite(angle) ? angle : 0;
+}
+
+/** Texture-space point that stays fixed while a paint angle is applied. */
+function autoRotationPivot(
+  model: Model,
+  index: ModelIndex,
+  faceId: number,
+  transform: readonly number[],
+): Vec2 | null {
+  const face = model.faces.get(faceId);
+  const info = index.faces.get(faceId);
+  if (!face || !info) return null;
+  const center = faceUvCenter(model, face, info.normal);
+  return unmapPlanePoint(transform, center.x, center.y);
+}
+
+/**
+ * Store one component's auto transforms, rotating the whole texture sheet
+ * around one shared texture-space point. Faces painted with the same paint
+ * angle stay edge-connected; a single face turns around its own center.
+ */
+function applyAutoTransforms(
+  model: Model,
+  index: ModelIndex,
+  transforms: readonly FaceTransform[],
+): number[] {
+  if (transforms.length === 0) return [];
+  const pivot = autoRotationPivot(model, index, transforms[0].id, transforms[0].transform);
+  const changed: number[] = [];
+  for (const item of transforms) {
+    const face = model.faces.get(item.id);
+    if (!face) continue;
+    const angle = autoRotationAngle(face);
+    face.uvTransform = angle !== 0 && pivot
+      ? rotateTextureSpaceUvTransform(item.transform, angle, pivot.x, pivot.y)
+      : item.transform;
+    face.uvAuto = true;
+    changed.push(item.id);
+  }
+  return changed;
+}
+
+/** Flat patches keep the default projection unless a paint angle is set. */
+function applyPlanarAutoTransforms(
+  model: Model,
+  index: ModelIndex,
+  comp: readonly number[],
+): number[] {
+  const bases = new Map<number, number[]>();
+  let pivot: Vec2 | null = null;
+  let hasWork = false;
+  for (const id of comp) {
+    const face = model.faces.get(id);
+    const info = index.faces.get(id);
+    if (!face || !info) continue;
+    const angle = autoRotationAngle(face);
+    if (angle !== 0 || face.uvAuto === true) hasWork = true;
+    const base = initialUvTransform(
+      { uvTransform: null, uvProjected: face.uvProjected },
+      info.normal,
+    );
+    bases.set(id, base);
+    if (!pivot) pivot = autoRotationPivot(model, index, id, base);
+  }
+  if (!hasWork) return [];
+  const changed: number[] = [];
+  for (const id of comp) {
+    const face = model.faces.get(id);
+    const base = bases.get(id);
+    if (!face || !base) continue;
+    const angle = autoRotationAngle(face);
+    if (angle !== 0 && pivot) {
+      face.uvTransform = rotateTextureSpaceUvTransform(base, angle, pivot.x, pivot.y);
+      face.uvAuto = true;
+      changed.push(id);
+    } else if (face.uvAuto === true) {
+      delete face.uvTransform;
+      delete face.uvAuto;
+      changed.push(id);
+    }
+  }
+  return changed;
+}
+
+/** Fit one face transform from target texture coordinates at its vertices. */
+function fitFaceTransform(
+  model: Model,
+  face: Face,
+  normal: Vector3,
+  targetAt: (vid: number, p: Vector3) => Vec2 | null,
+): number[] | null {
+  const outer = face.loops[0] ?? [];
+  const seen = new Set<number>();
+  const pts: Array<{ p: Vec2; t: Vec2 }> = [];
+  const basis = skpUvBasis(normal);
+  for (const vid of outer) {
+    if (seen.has(vid)) continue;
+    seen.add(vid);
+    const p = model.position(vid);
+    const t = targetAt(vid, p);
+    if (!t) return null;
+    pts.push({ p: { x: p.dot(basis.xr), y: p.dot(basis.yr) }, t });
+  }
+  if (pts.length < 3) return null;
+  let mpx = 0;
+  let mpy = 0;
+  let mtx = 0;
+  let mty = 0;
+  for (const item of pts) {
+    mpx += item.p.x;
+    mpy += item.p.y;
+    mtx += item.t.x;
+    mty += item.t.y;
+  }
+  mpx /= pts.length;
+  mpy /= pts.length;
+  mtx /= pts.length;
+  mty /= pts.length;
+  let sxx = 0;
+  let sxy = 0;
+  let syy = 0;
+  let tux = 0;
+  let tuy = 0;
+  let tvx = 0;
+  let tvy = 0;
+  for (const item of pts) {
+    const dx = item.p.x - mpx;
+    const dy = item.p.y - mpy;
+    const du = item.t.x - mtx;
+    const dv = item.t.y - mty;
+    sxx += dx * dx;
+    sxy += dx * dy;
+    syy += dy * dy;
+    tux += dx * du;
+    tuy += dy * du;
+    tvx += dx * dv;
+    tvy += dy * dv;
+  }
+  const det = sxx * syy - sxy * sxy;
+  if (!Number.isFinite(det) || det < 1e-12) return null;
+  const a00 = (tux * syy - tuy * sxy) / det;
+  const a10 = (tuy * sxx - tux * sxy) / det;
+  const a01 = (tvx * syy - tvy * sxy) / det;
+  const a11 = (tvy * sxx - tvx * sxy) / det;
+  const bx = mtx - (a00 * mpx + a10 * mpy);
+  const by = mty - (a01 * mpx + a11 * mpy);
+  // Row-vector map from face-plane coordinates to texture coordinates.
+  const toTexture = [a00, a01, 0, a10, a11, 0, bx, by, 1];
+  const transform = tryInvert3(toTexture);
+  if (!transform || transform.some((value) => !Number.isFinite(value))) return null;
+  return transform;
+}
 
 /** Fit each face transform from one harmonic patch solution. */
 function transformsFromPatch(
@@ -175,89 +398,444 @@ function transformsFromPatch(
     const info = index.faces.get(id);
     const face = model.faces.get(id);
     if (!info || !face) return null;
-    const outer = face.loops[0] ?? [];
-    const seen = new Set<number>();
-    const pts: Array<{ p: Vec2; t: Vec2 }> = [];
-    const basis = skpUvBasis(info.normal);
-    for (const vid of outer) {
-      if (seen.has(vid)) continue;
-      seen.add(vid);
+    const transform = fitFaceTransform(model, face, info.normal, (vid) => {
       const cut = patch.cornerCut.get(`${id}|${vid}`);
-      const t = cut === undefined ? undefined : patch.uv.get(cut);
-      if (cut === undefined || !t) return null;
-      const p = model.position(vid);
-      pts.push({ p: { x: p.dot(basis.xr), y: p.dot(basis.yr) }, t });
-    }
-    if (pts.length < 3) return null;
-    let mpx = 0;
-    let mpy = 0;
-    let mtx = 0;
-    let mty = 0;
-    for (const item of pts) {
-      mpx += item.p.x;
-      mpy += item.p.y;
-      mtx += item.t.x;
-      mty += item.t.y;
-    }
-    mpx /= pts.length;
-    mpy /= pts.length;
-    mtx /= pts.length;
-    mty /= pts.length;
-    let sxx = 0;
-    let sxy = 0;
-    let syy = 0;
-    let tux = 0;
-    let tuy = 0;
-    let tvx = 0;
-    let tvy = 0;
-    for (const item of pts) {
-      const dx = item.p.x - mpx;
-      const dy = item.p.y - mpy;
-      const du = item.t.x - mtx;
-      const dv = item.t.y - mty;
-      sxx += dx * dx;
-      sxy += dx * dy;
-      syy += dy * dy;
-      tux += dx * du;
-      tuy += dy * du;
-      tvx += dx * dv;
-      tvy += dy * dv;
-    }
-    const det = sxx * syy - sxy * sxy;
-    if (!Number.isFinite(det) || det < 1e-12) return null;
-    const a00 = (tux * syy - tuy * sxy) / det;
-    const a10 = (tuy * sxx - tux * sxy) / det;
-    const a01 = (tvx * syy - tvy * sxy) / det;
-    const a11 = (tvy * sxx - tvx * sxy) / det;
-    const bx = mtx - (a00 * mpx + a10 * mpy);
-    const by = mty - (a01 * mpx + a11 * mpy);
-    // Row-vector map from face-plane coordinates to texture coordinates.
-    const toTexture = [a00, a01, 0, a10, a11, 0, bx, by, 1];
-    const transform = tryInvert3(toTexture);
-    if (!transform || transform.some((value) => !Number.isFinite(value))) return null;
+      if (cut === undefined) return null;
+      return patch.uv.get(cut) ?? null;
+    });
+    if (!transform) return null;
     transforms.push({ id, transform });
   }
   return transforms;
 }
 
-/** World-axis box projection transform for a closed or complex painted patch. */
-function boxUvTransform(model: Model, face: Face, normal: Vector3): number[] | null {
-  const ax = Math.abs(normal.x);
-  const ay = Math.abs(normal.y);
-  const az = Math.abs(normal.z);
-  let u: Vector3;
-  let v: Vector3;
-  if (ax >= ay && ax >= az) {
-    u = new Vector3(0, normal.x >= 0 ? 1 : -1, 0);
-    v = new Vector3(0, 0, 1);
-  } else if (ay >= ax && ay >= az) {
-    u = new Vector3(0, 0, normal.y >= 0 ? 1 : -1);
-    v = new Vector3(1, 0, 0);
-  } else {
-    u = new Vector3(normal.z >= 0 ? 1 : -1, 0, 0);
-    v = new Vector3(0, 1, 0);
+/** Axis with the least normal variation, used as a tube or revolution axis. */
+function normalAxis(index: ModelIndex, comp: number[]): Vector3 {
+  const normals: Vector3[] = [];
+  for (const id of comp) {
+    const info = index.faces.get(id);
+    if (info) normals.push(info.normal);
   }
-  return projectedUvTransform(model, face, normal, u, v);
+  const meanNormal = new Vector3();
+  for (const normal of normals) meanNormal.add(normal);
+  if (normals.length > 0) meanNormal.multiplyScalar(1 / normals.length);
+  const cov = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+  for (const normal of normals) {
+    const dx = normal.x - meanNormal.x;
+    const dy = normal.y - meanNormal.y;
+    const dz = normal.z - meanNormal.z;
+    cov[0] += dx * dx;
+    cov[1] += dx * dy;
+    cov[2] += dx * dz;
+    cov[3] += dy * dx;
+    cov[4] += dy * dy;
+    cov[5] += dy * dz;
+    cov[6] += dz * dx;
+    cov[7] += dz * dy;
+    cov[8] += dz * dz;
+  }
+  return smallestEigenvector(cov);
+}
+
+/** True when every edge of comp is shared by exactly two faces in comp. */
+function componentIsClosed(model: Model, comp: number[]): boolean {
+  const counts = new Map<string, number>();
+  for (const id of comp) {
+    const face = model.faces.get(id);
+    if (!face) return false;
+    for (const loop of face.loops) {
+      for (let i = 0; i < loop.length; i++) {
+        const key = edgeKey(loop[i], loop[(i + 1) % loop.length]);
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+      }
+    }
+  }
+  if (counts.size === 0) return false;
+  for (const count of counts.values()) if (count !== 2) return false;
+  return true;
+}
+
+/**
+ * Wrap a closed curved solid around one axis. Upright shapes use U around
+ * the axis and V up the profile. A straight cone unwraps as an exact sector,
+ * so cells keep their shape up to the tip. Sphere poles become flat cap
+ * islands so the tips do not smear. A horizontal cylinder runs U along its
+ * length and V around the tube from a bottom seam, keeping text upright on
+ * the front and top. Flat caps get a planar map.
+ */
+function closedWrapTransforms(
+  model: Model,
+  index: ModelIndex,
+  comp: number[],
+): FaceTransform[] | null {
+  if (comp.length < 4) return null;
+  if (!componentIsClosed(model, comp)) return null;
+  const zAxis = new Vector3(0, 0, 1);
+  const upright = wrapAroundAxis(model, index, comp, zAxis, false);
+  if (upright) return upright;
+  const axis = normalAxis(index, comp);
+  if (axis.lengthSq() < 0.25) return null;
+  axis.normalize();
+  if (axis.z < 0) axis.negate();
+  if (Math.abs(axis.z) >= 0.7) {
+    if (axis.distanceToSquared(zAxis) < 1e-6) return null;
+    return wrapAroundAxis(model, index, comp, axis, false);
+  }
+  // Point a horizontal axis toward +X (or +Y) so texture U reads to the right.
+  if (Math.abs(axis.x) >= Math.abs(axis.y)) {
+    if (axis.x < 0) axis.negate();
+  } else if (axis.y < 0) {
+    axis.negate();
+  }
+  return wrapAroundAxis(model, index, comp, axis, true);
+}
+
+function wrapAroundAxis(
+  model: Model,
+  index: ModelIndex,
+  comp: number[],
+  axis: Vector3,
+  horizontal: boolean,
+): FaceTransform[] | null {
+  const verts = new Map<number, Vector3>();
+  for (const id of comp) {
+    const face = model.faces.get(id);
+    if (!face) return null;
+    for (const loop of face.loops) {
+      for (const vid of loop) {
+        if (!verts.has(vid)) verts.set(vid, model.position(vid));
+      }
+    }
+  }
+  if (verts.size < 6) return null;
+  const center = new Vector3();
+  for (const p of verts.values()) center.add(p);
+  center.multiplyScalar(1 / verts.size);
+
+  const capDot = 0.999;
+  const sideDot = 0.05;
+  const isCapNormal = (normal: Vector3): boolean => Math.abs(normal.dot(axis)) > capDot;
+  const helper = Math.abs(axis.x) < 0.9 ? new Vector3(1, 0, 0) : new Vector3(0, 1, 0);
+  let basisU: Vector3;
+  let basisV: Vector3;
+  if (horizontal) {
+    // Angle zero is the bottom seam; positive angles pass the front and rise.
+    const down = new Vector3(0, 0, -1);
+    down.addScaledVector(axis, -down.dot(axis));
+    if (down.lengthSq() < 1e-8) return null;
+    down.normalize();
+    basisU = down;
+    basisV = new Vector3().crossVectors(down, axis).normalize();
+  } else {
+    basisU = new Vector3().crossVectors(axis, helper).normalize();
+    basisV = new Vector3().crossVectors(axis, basisU).normalize();
+  }
+
+  // On a surface of revolution every normal lies in the meridian plane, so it
+  // has no component around the axis. A rounded box fails this too. An upright
+  // prism (an octagon) has some azimuthal normal on its rounded corners, but
+  // it has more than four large side directions, so it can also wrap.
+  let azSum = 0;
+  let azMax = 0;
+  let azCount = 0;
+  let capCount = 0;
+  const sideFaces: Array<{ normal: Vector3; area: number }> = [];
+  for (const id of comp) {
+    const info = index.faces.get(id);
+    const face = model.faces.get(id);
+    if (!info || !face) return null;
+    const normal = info.normal;
+    const axisDot = Math.abs(normal.dot(axis));
+    if (axisDot > capDot) capCount++;
+    // Quads near horizontal are the large flat sides of a prism (an octagon).
+    if (axisDot < sideDot && (face.loops[0]?.length ?? 0) >= 4) {
+      sideFaces.push({ normal, area: info.area });
+    }
+    const seen = new Set<number>();
+    const c = new Vector3();
+    for (const loop of face.loops) {
+      for (const vid of loop) {
+        if (seen.has(vid)) continue;
+        seen.add(vid);
+        c.add(model.position(vid));
+      }
+    }
+    if (seen.size === 0) continue;
+    c.multiplyScalar(1 / seen.size).sub(center);
+    const radial = c.addScaledVector(axis, -c.dot(axis));
+    if (radial.lengthSq() < 1e-12) continue;
+    const tangent = new Vector3().crossVectors(axis, radial).normalize();
+    const az = Math.abs(normal.dot(tangent));
+    azSum += az;
+    if (az > azMax) azMax = az;
+    azCount++;
+  }
+
+  const ringKey = (rho: number, h: number): string =>
+    `${Math.round(rho * 1e4)}|${Math.round(h * 1e4)}`;
+  const vertData = new Map<number, { rho: number; h: number; theta: number; key: string }>();
+  const rings = new Map<string, { rho: number; h: number }>();
+  let maxRadius = 0;
+  let minH = Infinity;
+  let maxH = -Infinity;
+  for (const [vid, p] of verts) {
+    const rel = p.clone().sub(center);
+    const h = rel.dot(axis);
+    const radial = rel.addScaledVector(axis, -h);
+    const rho = radial.length();
+    let theta = Math.atan2(radial.dot(basisV), radial.dot(basisU));
+    if (theta < 0) theta += Math.PI * 2;
+    const key = ringKey(rho, h);
+    vertData.set(vid, { rho, h, theta, key });
+    rings.set(key, { rho, h });
+    if (rho > maxRadius) maxRadius = rho;
+    if (h < minH) minH = h;
+    if (h > maxH) maxH = h;
+  }
+  const spanH = maxH - minH;
+  if (maxRadius < 1e-6 || spanH < 1e-6) return null;
+
+  // Group rings at the same height into one profile level. Bevel rings and
+  // non-circular cross-sections (an octagon) put several radii at one height;
+  // they share one V coordinate so the grid does not shear inside a ring. An
+  // overhang with two radii at one height is too wide and is rejected.
+  const sortedRings = [...rings.entries()]
+    .map(([key, ring]) => ({ key, rho: ring.rho, h: ring.h }))
+    .sort((a, b) => a.h - b.h || a.rho - b.rho);
+  const hTol = Math.max(1e-4, spanH * 1e-3);
+  const levels: Array<{ h: number; rho: number }> = [];
+  const ringLevel = new Map<string, number>();
+  for (let i = 0; i < sortedRings.length; ) {
+    let j = i + 1;
+    let minR = sortedRings[i].rho;
+    let maxR = sortedRings[i].rho;
+    while (j < sortedRings.length && sortedRings[j].h - sortedRings[i].h <= hTol) {
+      minR = Math.min(minR, sortedRings[j].rho);
+      maxR = Math.max(maxR, sortedRings[j].rho);
+      j++;
+    }
+    if (maxR - minR > maxRadius * 0.05 + 1e-4) return null;
+    const rho = (minR + maxR) / 2;
+    const h = sortedRings[i].h;
+    const levelIndex = levels.length;
+    for (let k = i; k < j; k++) ringLevel.set(sortedRings[k].key, levelIndex);
+    levels.push({ h, rho });
+    i = j;
+  }
+
+  const poleTol = Math.max(1e-4, maxRadius * 0.02);
+  const bottomPole = levels[0].rho <= poleTol;
+  const topPole = levels[levels.length - 1].rho <= poleTol;
+  if (capCount === 0 && !bottomPole && !topPole) return null;
+  if (capCount >= comp.length) return null;
+  const azPass = azCount > 0 && azSum / azCount <= 0.04 && azMax <= 0.12;
+  let maxSideArea = 0;
+  for (const side of sideFaces) maxSideArea = Math.max(maxSideArea, side.area);
+  const sideDirs: Vector3[] = [];
+  if (maxSideArea > 0) {
+    for (const side of sideFaces) {
+      if (side.area < maxSideArea * 0.25) continue;
+      if (sideDirs.some((dir) => dir.dot(side.normal) > 0.995)) continue;
+      sideDirs.push(side.normal);
+    }
+  }
+  // A rounded box has four large side directions; prisms and cylinders have
+  // more. This keeps rounded boxes on their upright box-face projection.
+  if (!azPass && sideDirs.length <= 4) return null;
+
+  // U uses the widest radius. For an upright shape without poles, scale V by
+  // the radius ratio so cells stay square where the profile narrows (a
+  // tapered barrel, vase, or shoulder). Integrating Rmax / radius along a
+  // straight taper between two rings gives the local spacing at each level.
+  const vLevels = [0];
+  for (let i = 1; i < levels.length; i++) {
+    const r0 = levels[i - 1].rho;
+    const r1 = levels[i].rho;
+    const ds = Math.hypot(r1 - r0, levels[i].h - levels[i - 1].h);
+    let step = ds;
+    if (!horizontal && !bottomPole && !topPole) {
+      const ratio = r0 > 1e-6 && r1 > 1e-6 && Math.abs(r1 - r0) > 1e-6
+        ? Math.log(r1 / r0) / (r1 - r0)
+        : 1 / Math.max(r1, maxRadius * 1e-3);
+      step = ds * maxRadius * ratio;
+    }
+    vLevels.push(vLevels[i - 1] + step);
+  }
+  const ringV = new Map<string, number>();
+  for (const [key, levelIndex] of ringLevel) ringV.set(key, vLevels[levelIndex] ?? 0);
+
+  const vOf = new Map<number, number>();
+  for (const [vid, data] of vertData) vOf.set(vid, ringV.get(data.key) ?? 0);
+  const totalArc = vLevels[vLevels.length - 1] ?? 0;
+  const poleVertexTol = Math.max(1e-4, maxRadius * 1e-3);
+  const midH = (minH + maxH) * 0.5;
+  // A two-pole closed shape (sphere or ellipsoid) keeps flat pole caps out to
+  // 45 degrees from each pole; closer to the equator the longitude wrap has
+  // less stretch than an overhead projection.
+  const polarCapRadius =
+    !horizontal && bottomPole && topPole && levels.length >= 4
+      ? maxRadius * Math.SQRT1_2
+      : poleVertexTol;
+  const origin = new Vector3();
+  const transforms: FaceTransform[] = [];
+
+  // A straight cone with one pole unwraps as a flat sector around its tip.
+  if (!horizontal) {
+    const poleEnds = (bottomPole ? 1 : 0) + (topPole ? 1 : 0);
+    if (poleEnds === 1 && levels.length >= 2) {
+      const firstLevel = levels[0];
+      const lastLevel = levels[levels.length - 1];
+      let straight = true;
+      for (const level of levels) {
+        const t = (level.h - firstLevel.h) / (lastLevel.h - firstLevel.h);
+        const predicted = firstLevel.rho + (lastLevel.rho - firstLevel.rho) * t;
+        if (Math.abs(level.rho - predicted) > maxRadius * 0.05 + 1e-4) {
+          straight = false;
+          break;
+        }
+      }
+      const baseRho = topPole ? firstLevel.rho : lastLevel.rho;
+      if (straight && baseRho > maxRadius * 0.98) {
+        const coneK = maxRadius / totalArc;
+        const front = new Vector3(0, -1, 0);
+        front.addScaledVector(axis, -front.dot(axis));
+        if (front.lengthSq() < 1e-8) front.copy(basisU);
+        front.normalize();
+        const thetaFront = Math.atan2(front.dot(basisV), front.dot(basisU));
+        for (const id of comp) {
+          const face = model.faces.get(id);
+          const info = index.faces.get(id);
+          if (!face || !info) return null;
+          const normal = info.normal.clone().normalize();
+          let transform: number[] | null;
+          if (isCapNormal(normal)) {
+            const frame = frameFromNormal(origin, normal);
+            transform = fitFaceTransform(model, face, info.normal, (_vid, p) => ({
+              x: p.dot(frame.u),
+              y: p.dot(frame.v),
+            }));
+          } else {
+            const outer = face.loops[0] ?? [];
+            const seen = new Set<number>();
+            const deltas = new Map<number, number>();
+            let minDelta = Infinity;
+            let maxDelta = -Infinity;
+            for (const vid of outer) {
+              if (seen.has(vid)) continue;
+              seen.add(vid);
+              const data = vertData.get(vid);
+              if (!data) return null;
+              if (data.rho <= poleVertexTol) continue;
+              let delta = data.theta - thetaFront;
+              while (delta > Math.PI) delta -= Math.PI * 2;
+              while (delta <= -Math.PI) delta += Math.PI * 2;
+              deltas.set(vid, delta);
+              minDelta = Math.min(minDelta, delta);
+              maxDelta = Math.max(maxDelta, delta);
+            }
+            if (maxDelta - minDelta > Math.PI) {
+              for (const [vid, delta] of deltas) {
+                if (delta < 0) deltas.set(vid, delta + Math.PI * 2);
+              }
+            }
+            transform = fitFaceTransform(model, face, info.normal, (vid) => {
+              const data = vertData.get(vid);
+              if (!data) return null;
+              if (data.rho <= poleVertexTol) return { x: 0, y: 0 };
+              const delta = deltas.get(vid);
+              if (delta === undefined) return null;
+              const phi = delta * coneK;
+              const s = topPole ? totalArc - (vOf.get(vid) ?? 0) : (vOf.get(vid) ?? 0);
+              return {
+                x: s * Math.sin(phi),
+                y: (topPole ? -1 : 1) * s * Math.cos(phi),
+              };
+            });
+          }
+          if (!transform) return null;
+          transforms.push({ id, transform });
+        }
+        return transforms.length === comp.length ? transforms : null;
+      }
+    }
+  }
+  if (horizontal && (bottomPole || topPole)) return null;
+
+  for (const id of comp) {
+    const face = model.faces.get(id);
+    const info = index.faces.get(id);
+    if (!face || !info) return null;
+    const normal = info.normal.clone().normalize();
+    let transform: number[] | null;
+    if (isCapNormal(normal)) {
+      const frame = frameFromNormal(origin, normal);
+      transform = fitFaceTransform(model, face, info.normal, (_vid, p) => ({
+        x: p.dot(frame.u),
+        y: p.dot(frame.v),
+      }));
+    } else {
+      const outer = face.loops[0] ?? [];
+      const seen = new Set<number>();
+      let minTheta = Infinity;
+      let maxTheta = -Infinity;
+      let faceMaxRho = 0;
+      let sumH = 0;
+      let vertexCount = 0;
+      for (const vid of outer) {
+        if (seen.has(vid)) continue;
+        seen.add(vid);
+        const data = vertData.get(vid);
+        if (!data) return null;
+        if (!horizontal) {
+          faceMaxRho = Math.max(faceMaxRho, data.rho);
+          sumH += data.h;
+          vertexCount++;
+        }
+        minTheta = Math.min(minTheta, data.theta);
+        maxTheta = Math.max(maxTheta, data.theta);
+      }
+      if (!horizontal && faceMaxRho <= polarCapRadius + 1e-4) {
+        // Flat cap island at a sphere pole: horizontal projection, no smear.
+        const isTop = sumH / Math.max(1, vertexCount) > midH;
+        const capNormal = axis.clone().multiplyScalar(isTop ? 1 : -1);
+        const frame = frameFromNormal(center, capNormal);
+        transform = fitFaceTransform(model, face, info.normal, (_vid, p) => {
+          const offset = p.clone().sub(center);
+          return { x: offset.dot(frame.u), y: offset.dot(frame.v) };
+        });
+      } else {
+        const crossesSeam = maxTheta - minTheta > Math.PI;
+        transform = fitFaceTransform(model, face, info.normal, (vid) => {
+          const data = vertData.get(vid);
+          if (!data) return null;
+          const theta =
+            crossesSeam && data.theta < Math.PI ? data.theta + Math.PI * 2 : data.theta;
+          if (horizontal) {
+            return { x: vOf.get(vid) ?? 0, y: theta * maxRadius };
+          }
+          return { x: theta * maxRadius, y: vOf.get(vid) ?? 0 };
+        });
+      }
+    }
+    if (!transform) return null;
+    transforms.push({ id, transform });
+  }
+  return transforms.length === comp.length ? transforms : null;
+}
+
+/**
+ * Up-aligned projection for a closed patch that is not a rounded box. Each
+ * face keeps texture V pointing up the face and U across it, so angled bevel
+ * faces do not swap axes or turn sideways like a world-axis box projection.
+ */
+function upAlignedUvTransform(model: Model, face: Face, normal: Vector3): number[] | null {
+  const n = normal.clone().normalize();
+  if (Math.abs(n.z) > 0.999) {
+    const frame = frameFromNormal(new Vector3(0, 0, 0), n);
+    return projectedUvTransform(model, face, n, frame.u, frame.v);
+  }
+  const basis = skpUvBasis(n);
+  return projectedUvTransform(model, face, n, basis.xr, basis.yr);
 }
 
 /** Orthographic projection transform from face-plane coordinates to u/v axes. */
@@ -284,123 +862,78 @@ function projectedUvTransform(
   return transform;
 }
 
-/** Closed patch transforms: one perspective view for a rounded box, else box projection. */
+/** Closed patch transforms: upright box-face projection for a rounded box, else up-aligned projection. */
 function boxProjectionTransforms(
   model: Model,
   index: ModelIndex,
   comp: number[],
 ): FaceTransform[] {
   const cornerCounts = new Map<string, number>();
+  const axisFaces = new Set<string>();
   for (const id of comp) {
     const info = index.faces.get(id);
     if (!info) continue;
     const n = info.normal;
+    if (Math.abs(n.x) > 0.999) axisFaces.add(n.x > 0 ? '+x' : '-x');
+    else if (Math.abs(n.y) > 0.999) axisFaces.add(n.y > 0 ? '+y' : '-y');
+    else if (Math.abs(n.z) > 0.999) axisFaces.add(n.z > 0 ? '+z' : '-z');
     if (Math.abs(n.x) > 1e-4 && Math.abs(n.y) > 1e-4 && Math.abs(n.z) > 1e-4) {
       const key = `${n.x > 0 ? '+' : '-'}${n.y > 0 ? '+' : '-'}${n.z > 0 ? '+' : '-'}`;
       cornerCounts.set(key, (cornerCounts.get(key) ?? 0) + 1);
     }
   }
+  // Box-face projection assumes the six flat faces of a box. A beveled prism
+  // or cylinder can fill all eight corner octants without being a box.
   const roundedBox =
-    cornerCounts.size === 8 && [...cornerCounts.values()].every((count) => count >= 3);
+    axisFaces.size === 6 &&
+    cornerCounts.size === 8 &&
+    [...cornerCounts.values()].every((count) => count >= 3);
   if (roundedBox) {
-    const perspective = roundedBoxPerspectiveTransforms(model, index, comp);
-    if (perspective) return perspective;
+    const boxTransforms = roundedBoxAxisTransforms(model, index, comp);
+    if (boxTransforms) return boxTransforms;
   }
   const transforms: FaceTransform[] = [];
   for (const id of comp) {
     const info = index.faces.get(id);
     if (!info) continue;
-    const transform = boxUvTransform(model, info.face, info.normal);
+    const transform = upAlignedUvTransform(model, info.face, info.normal);
     if (transform) transforms.push({ id, transform });
   }
   return transforms;
 }
 
 /**
- * One perspective projection for a closed rounded box. A single center keeps
- * every shared edge continuous, so corner patches meet edge strips with no
- * seam. All faces share it, so flat faces use the same oblique view.
+ * Box projection for a closed rounded box. Each face projects along the box
+ * axis nearest its normal, so flat faces and rounded bevels stay upright and
+ * square without a skewed perspective view. Faces in the same axis region
+ * share one projection and meet without seams.
  */
-function roundedBoxPerspectiveTransforms(
+function roundedBoxAxisTransforms(
   model: Model,
   index: ModelIndex,
   comp: number[],
 ): FaceTransform[] | null {
-  const min = new Vector3(Infinity, Infinity, Infinity);
-  const max = new Vector3(-Infinity, -Infinity, -Infinity);
-  for (const id of comp) {
-    const face = model.faces.get(id);
-    if (!face) return null;
-    for (const loop of face.loops) {
-      for (const vid of loop) {
-        const p = model.position(vid);
-        min.min(p);
-        max.max(p);
-      }
-    }
-  }
-  const center = min.clone().add(max).multiplyScalar(0.5);
-  const half = max.clone().sub(min).multiplyScalar(0.5);
-  if (half.x < 1e-6 || half.y < 1e-6 || half.z < 1e-6) return null;
-
-  const direction = new Vector3(1, -1, 1).normalize();
-  const planeBasis = skpUvBasis(direction);
-  const u = planeBasis.xr;
-  const v = planeBasis.yr;
-  const visibleCorner = new Vector3(center.x + half.x, center.y - half.y, center.z + half.z);
-  // Keep the eye outside the box so every face denominator stays nonzero.
-  const margin = 3 * Math.max(half.x, half.y, half.z);
-  const eye = visibleCorner.clone().addScaledVector(direction, margin);
-  const planeDistance = direction.dot(center);
-  const rayScale = planeDistance - direction.dot(eye);
-  const uEye = u.dot(eye);
-  const vEye = v.dot(eye);
+  const origin = new Vector3();
   const transforms: FaceTransform[] = [];
   for (const id of comp) {
     const face = model.faces.get(id);
     const info = index.faces.get(id);
     if (!face || !info) return null;
-    const outer = face.loops[0] ?? [];
-    if (outer.length < 3) return null;
-    const normal = info.normal.clone().normalize();
-    const plane = skpUvBasis(normal);
-    const xr = plane.xr;
-    const yr = plane.yr;
-    for (const vid of outer) {
-      if (Math.abs(direction.dot(model.position(vid).sub(eye))) < 1e-6) return null;
-    }
-    const d0 = normal.dot(model.position(outer[0]));
-    const w0 = normal.clone().multiplyScalar(d0).sub(eye);
-    const den0 = direction.dot(w0);
-    const ax = direction.dot(xr);
-    const ay = direction.dot(yr);
-    const ux = u.dot(xr);
-    const uy = u.dot(yr);
-    const vx = v.dot(xr);
-    const vy = v.dot(yr);
-    const toTexture = [
-      rayScale * ux + uEye * ax,
-      rayScale * uy + uEye * ay,
-      rayScale * u.dot(w0) + uEye * den0,
-      rayScale * vx + vEye * ax,
-      rayScale * vy + vEye * ay,
-      rayScale * v.dot(w0) + vEye * den0,
-      ax,
-      ay,
-      den0,
-    ];
-    if (toTexture.some((value) => !Number.isFinite(value))) return null;
-    const inverse = tryInvert3(toTexture);
-    if (!inverse || inverse.some((value) => !Number.isFinite(value))) return null;
-    // Face transforms map texture space to face-plane coordinates.
-    transforms.push({
-      id,
-      transform: [
-        inverse[0], inverse[3], inverse[6],
-        inverse[1], inverse[4], inverse[7],
-        inverse[2], inverse[5], inverse[8],
-      ],
-    });
+    const n = info.normal;
+    const ax = Math.abs(n.x);
+    const ay = Math.abs(n.y);
+    const az = Math.abs(n.z);
+    let direction: Vector3;
+    if (ax >= ay && ax >= az) direction = new Vector3(n.x >= 0 ? 1 : -1, 0, 0);
+    else if (ay >= ax && ay >= az) direction = new Vector3(0, n.y >= 0 ? 1 : -1, 0);
+    else direction = new Vector3(0, 0, n.z >= 0 ? 1 : -1);
+    const frame = frameFromNormal(origin, direction);
+    const transform = fitFaceTransform(model, face, info.normal, (_vid, p) => ({
+      x: p.dot(frame.u),
+      y: p.dot(frame.v),
+    }));
+    if (!transform) return null;
+    transforms.push({ id, transform });
   }
   return transforms.length === comp.length ? transforms : null;
 }
@@ -599,30 +1132,7 @@ function unwrapTubePatch(
   allCutVertices: Set<number>,
   width: number,
 ): Map<number, Vec2> | null {
-  const normals: Vector3[] = [];
-  for (const id of comp) {
-    const info = index.faces.get(id);
-    if (info) normals.push(info.normal);
-  }
-  const meanNormal = new Vector3();
-  for (const normal of normals) meanNormal.add(normal);
-  if (normals.length > 0) meanNormal.multiplyScalar(1 / normals.length);
-  const cov = [0, 0, 0, 0, 0, 0, 0, 0, 0];
-  for (const normal of normals) {
-    const dx = normal.x - meanNormal.x;
-    const dy = normal.y - meanNormal.y;
-    const dz = normal.z - meanNormal.z;
-    cov[0] += dx * dx;
-    cov[1] += dx * dy;
-    cov[2] += dx * dz;
-    cov[3] += dy * dx;
-    cov[4] += dy * dy;
-    cov[5] += dy * dz;
-    cov[6] += dz * dx;
-    cov[7] += dz * dy;
-    cov[8] += dz * dz;
-  }
-  const axis = smallestEigenvector(cov);
+  const axis = normalAxis(index, comp);
   const helper =
     Math.abs(axis.x) < 0.9 ? new Vector3(1, 0, 0) : new Vector3(0, 1, 0);
   const basisU = new Vector3().crossVectors(axis, helper).normalize();

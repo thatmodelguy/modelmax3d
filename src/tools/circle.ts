@@ -2,9 +2,9 @@ import { Vector3 } from 'three';
 import type { App } from '../app';
 import type { SnapResult } from '../core/infer';
 import {
-  CIRCLE_SEGMENTS,
   addCircleFace,
   circlePoints,
+  clampCircleSegments,
   drawCircleOnFace,
 } from '../core/ops';
 import { formatLength, parseLength } from '../core/units';
@@ -41,6 +41,10 @@ export class CircleTool implements Tool {
     this.anchor = null;
     app.view.setPreviewPolygon(null);
     app.hideTip();
+  }
+
+  private segments(app: App): number {
+    return clampCircleSegments(app.circleSegments);
   }
 
   /** Radius and start angle from the cursor point on the circle plane. */
@@ -83,7 +87,7 @@ export class CircleTool implements Tool {
       anchor.u,
       anchor.v,
       circle.radius,
-      CIRCLE_SEGMENTS,
+      this.segments(app),
       circle.angle,
     );
     app.view.setPreviewPolygon(points);
@@ -109,11 +113,12 @@ export class CircleTool implements Tool {
   private commitCircle(app: App, anchor: PlaneAnchor, radius: number, angle: number): void {
     const viewDir = app.localCamera.getWorldDirection(new Vector3());
     const localFaceId = anchor.faceId !== null ? app.activeFaceIdForSnap(anchor.faceId) : null;
+    const segments = this.segments(app);
     app.commit('Circle', (m) => {
       if (localFaceId !== null && m.faces.has(localFaceId)) {
-        drawCircleOnFace(m, localFaceId, anchor.point, anchor.u, anchor.v, radius, CIRCLE_SEGMENTS, angle);
+        drawCircleOnFace(m, localFaceId, anchor.point, anchor.u, anchor.v, radius, segments, angle);
       } else {
-        addCircleFace(m, anchor.point, anchor.u, anchor.v, radius, viewDir, CIRCLE_SEGMENTS, angle);
+        addCircleFace(m, anchor.point, anchor.u, anchor.v, radius, viewDir, segments, angle);
       }
     });
     this.reset(app);

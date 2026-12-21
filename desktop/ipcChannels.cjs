@@ -11,4 +11,5 @@ module.exports = Object.freeze({
   deleteTexture: 'modelmax:delete-texture',
   requestSaveBeforeClose: 'modelmax:request-save-before-close',
   saveBeforeCloseResult: 'modelmax:save-before-close-result',
+  menuAction: 'modelmax:menu-action',
 });

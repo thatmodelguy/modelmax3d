@@ -1305,7 +1305,7 @@ export class Scene {
    * transformed into parent space, then welded and merged with parent geometry.
    * Exploding a component instance never changes its definition.
    */
-  explodeGroup(group: SceneNode): boolean {
+  explodeGroup(group: SceneNode, options: { autoMerge?: boolean } = {}): boolean {
     const parent = group.parent;
     if (!parent || group === this.root) return false;
     const transform = group.localTransform.clone();
@@ -1355,9 +1355,11 @@ export class Scene {
 
     // Auto-merge/split pass so exploded geometry sticks to the parent mesh.
     parentMesh.prune();
-    splitEdgesAtVertices(parentMesh);
-    autoMergeCoplanar(parentMesh, newFaceIds);
-    parentMesh.prune();
+    if (options.autoMerge !== false) {
+      splitEdgesAtVertices(parentMesh);
+      autoMergeCoplanar(parentMesh, newFaceIds);
+      parentMesh.prune();
+    }
     this.syncDefinitionStructure(parent);
 
     return true;

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, Menu } = require('electron');
 const { autoUpdater } = require('electron-updater');
 const fs = require('node:fs/promises');
 const path = require('node:path');
@@ -12,6 +12,8 @@ const {
   saveExportFiles,
 } = require('./projectHandlers.cjs');
 const { appDataPaths, createAppStorage } = require('./appStorage.cjs');
+const { buildAppMenuTemplate } = require('./appMenu.cjs');
+const { RECENT_PROJECTS_KEY, parseRecentProjects } = require('./recentProjects.cjs');
 
 const CLOSE_SAVE_TIMEOUT_MS = 120000;
 
@@ -27,6 +29,17 @@ let pendingCloseSave = null;
 
 function senderWindow(event) {
   return BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
+}
+
+function sendMenuAction(action, filePath) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send(channels.menuAction, action, filePath);
+}
+
+function refreshAppMenu() {
+  const recentProjects = parseRecentProjects(storage.getSettings()[RECENT_PROJECTS_KEY]);
+  const template = buildAppMenuTemplate({ recentProjects, onAction: sendMenuAction });
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
 function registerIpc() {
@@ -56,9 +69,14 @@ function registerIpc() {
   });
 
   ipcMain.on(channels.setSetting, (_event, key, value) => {
-    storage.setSetting(key, value).catch((error) => {
-      console.error('Could not save a setting:', error);
-    });
+    storage
+      .setSetting(key, value)
+      .then(() => {
+        if (key === RECENT_PROJECTS_KEY) refreshAppMenu();
+      })
+      .catch((error) => {
+        console.error('Could not save a setting:', error);
+      });
   });
 
   ipcMain.handle(channels.loadTextures, () => storage.loadTextures());
@@ -165,6 +183,7 @@ app.whenReady().then(async () => {
     return;
   }
   registerIpc();
+  refreshAppMenu();
   createWindow();
   setupAutoUpdater({
     isPackaged: app.isPackaged,

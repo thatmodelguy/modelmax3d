@@ -28,10 +28,12 @@ function collectEdgeFaces(model: Model): Map<string, number[]> {
  * Erase faces and edges cleanly.
  *
  * - A loose edge is removed.
- * - An edge shared by two coplanar, same-facing faces removes that seam and
- *   merges the faces into one.
- * - Any other edge removes every face that uses it. If only one removed face
- *   used an edge, that edge stays as a loose edge; shared edges are cleaned up.
+ * - An edge shared by coplanar, same-facing faces removes that seam and merges
+ *   each coplanar group into one face. This also handles an intersection edge
+ *   shared by split faces on two different surfaces.
+ * - Any remaining single face that uses an erased edge is removed. If only one
+ *   removed face used another edge, that edge stays as a loose edge; shared
+ *   edges are cleaned up.
  * - A clicked face is removed on its own.
  * - Faces that can no longer exist are removed whole; unused vertices are pruned.
  */
@@ -48,38 +50,33 @@ export function eraseGeometry(model: Model, targets: EraseTargets): void {
 
   const edgeFaces = collectEdgeFaces(model);
   const doomed = new Set<number>(explicitFaces);
-  const healing: Array<{ f1: number; f2: number }> = [];
+  const healing: number[][] = [];
 
   for (const key of edges.keys()) {
     const incident = edgeFaces.get(key) ?? [];
     if (incident.length === 0) continue;
-    if (
-      incident.length === 2 &&
-      !explicitFaces.has(incident[0]) &&
-      !explicitFaces.has(incident[1])
-    ) {
-      const f1 = model.faces.get(incident[0])!;
-      const f2 = model.faces.get(incident[1])!;
-      if (coplanarSameFacing(model, f1, f2)) {
-        healing.push({ f1: f1.id, f2: f2.id });
-        continue;
-      }
+    if (incident.some((id) => explicitFaces.has(id))) {
+      for (const id of incident) doomed.add(id);
+      continue;
     }
-    for (const id of incident) doomed.add(id);
-  }
-
-  // A seam that touches a face that is already doomed cannot merge; remove both sides.
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (let i = healing.length - 1; i >= 0; i--) {
-      const h = healing[i];
-      if (doomed.has(h.f1) || doomed.has(h.f2)) {
-        doomed.add(h.f1);
-        doomed.add(h.f2);
-        healing.splice(i, 1);
-        changed = true;
+    const coplanarGroups: number[][] = [];
+    for (const id of incident) {
+      const face = model.faces.get(id);
+      if (!face) continue;
+      let group: number[] | null = null;
+      for (const candidate of coplanarGroups) {
+        const rep = model.faces.get(candidate[0]);
+        if (rep && coplanarSameFacing(model, face, rep)) {
+          group = candidate;
+          break;
+        }
       }
+      if (group) group.push(id);
+      else coplanarGroups.push([id]);
+    }
+    for (const group of coplanarGroups) {
+      if (group.length >= 2) healing.push(group);
+      else for (const id of group) doomed.add(id);
     }
   }
 
@@ -98,12 +95,13 @@ export function eraseGeometry(model: Model, targets: EraseTargets): void {
   const add = (id: number) => {
     if (!parent.has(id)) parent.set(id, id);
   };
-  for (const h of healing) {
-    add(h.f1);
-    add(h.f2);
-    const r1 = find(h.f1);
-    const r2 = find(h.f2);
-    if (r1 !== r2) parent.set(r2, r1);
+  for (const group of healing) {
+    for (const id of group) add(id);
+    for (let i = 1; i < group.length; i++) {
+      const r1 = find(group[0]);
+      const r2 = find(group[i]);
+      if (r1 !== r2) parent.set(r2, r1);
+    }
   }
   const groups = new Map<number, number[]>();
   for (const id of parent.keys()) {
@@ -111,6 +109,11 @@ export function eraseGeometry(model: Model, targets: EraseTargets): void {
     const list = groups.get(root);
     if (list) list.push(id);
     else groups.set(root, [id]);
+  }
+  // A seam group that touches a face that is already doomed cannot merge; remove every face in it.
+  for (const group of groups.values()) {
+    if (!group.some((id) => doomed.has(id))) continue;
+    for (const id of group) doomed.add(id);
   }
 
   // When an erased edge removes a face, keep that face's other edges as loose
@@ -141,7 +144,9 @@ export function eraseGeometry(model: Model, targets: EraseTargets): void {
 
   for (const id of doomed) model.removeFace(id);
   for (const group of groups.values()) {
-    if (group.length >= 2) mergeCoplanarFaces(model, group);
+    if (group.length >= 2 && !group.some((id) => doomed.has(id))) {
+      mergeCoplanarFaces(model, group);
+    }
   }
   const usedKeys = new Set<string>();
   for (const face of model.faces.values()) {

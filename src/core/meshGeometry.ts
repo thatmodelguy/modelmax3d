@@ -241,6 +241,19 @@ export function rotateUvTransform(
   return composeAround(transform, [c, s, 0, -s, c, 0, 0, 0, 1], pivotX, pivotY);
 }
 
+/** Rotate the texture pattern in texture space around a texture-space point. */
+export function rotateTextureSpaceUvTransform(
+  transform: readonly number[],
+  angle: number,
+  pivotX: number,
+  pivotY: number,
+): number[] {
+  const c = Math.cos(angle);
+  const s = Math.sin(angle);
+  const rotation = affineAround([c, s, 0, -s, c, 0], pivotX, pivotY);
+  return multiply3(rotation, transform.slice(0, 9));
+}
+
 /** Scale the texture pattern around a texture-space point. */
 export function scaleUvTransform(
   transform: readonly number[],

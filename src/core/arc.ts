@@ -4,6 +4,14 @@ import { addLooseEdge, drawSegmentsOnFace, tryCloseLooseFace, vertexNearOrAdd } 
 
 /** Number of straight segments used for an arc. */
 export const ARC_SEGMENTS = 24;
+export const ARC_MIN_SEGMENTS = 2;
+export const ARC_MAX_SEGMENTS = 128;
+
+/** Keep an arc segment count in the range that makes a segmented arc. */
+export function clampArcSegments(segments: number): number {
+  if (!Number.isFinite(segments)) return ARC_SEGMENTS;
+  return Math.max(ARC_MIN_SEGMENTS, Math.min(ARC_MAX_SEGMENTS, Math.round(segments)));
+}
 
 /**
  * Points along an arc from start to end. The arc bulges toward

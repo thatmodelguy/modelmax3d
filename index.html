@@ -75,9 +75,12 @@
         </button>
         <button type="button" data-tool="paint" data-tooltip="Paint Bucket (B)" aria-label="Paint Bucket (B)">
           <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M5 9h11l-1.5 9h-8z" />
-            <path d="M8 9V7a2.5 2.5 0 0 1 5 0v2" />
-            <path d="M19 13c1 1.5 1.5 2.5 1.5 3.5a1.5 1.5 0 0 1-3 0c0-1 .5-2 1.5-3.5Z" />
+            <g transform="translate(-1.2 -1) rotate(32 11.5 12)">
+              <path d="M7.5 7.5V5.8a4.5 4.5 0 0 1 9 0v1.7" />
+              <path d="M5.5 7.5h13l-1.6 9.5a2 2 0 0 1-2 1.8H9.1a2 2 0 0 1-2-1.8Z" />
+              <path d="M6.8 10.7h10.4" />
+            </g>
+            <path d="M19.6 14c1.5 1.9 2.3 3.2 2.3 4.4a2.3 2.3 0 0 1-4.6 0c0-1.2.8-2.5 2.3-4.4Z" />
           </svg>
         </button>
         <button type="button" data-tool="flip" data-tooltip="Flip Faces" aria-label="Flip Faces">
@@ -170,6 +173,18 @@
             <input id="bevelSegments" type="number" min="2" max="32" step="1" value="6" aria-label="Rounded edge segments" />
           </label>
         </div>
+        <div class="tool-group tool-options hidden" id="circleOptions">
+          <label class="tool-field" title="Number of sides used to make the circle. Use 8 for an octagon.">
+            Segments
+            <input id="circleSegments" type="number" min="3" max="128" step="1" value="48" aria-label="Circle segments" />
+          </label>
+        </div>
+        <div class="tool-group tool-options hidden" id="arcOptions">
+          <label class="tool-field" title="Number of straight segments used to make the arc.">
+            Segments
+            <input id="arcSegments" type="number" min="2" max="128" step="1" value="24" aria-label="Arc segments" />
+          </label>
+        </div>
         <div class="tool-group tool-options hidden" id="lineOptions">
           <label class="tool-check" title="Keep drawing the next line from the end point of the last line">
             <input id="lineChain" type="checkbox" checked /> Continue Lines
@@ -192,6 +207,12 @@
         </div>
         <div class="tool-group tool-options hidden" id="paintOptions">
           <span class="tool-field" id="paintTextureLabel">Paint: Default</span>
+          <label class="tool-field" title="Rotate newly painted textures by this angle around the center of each face">
+            Texture angle
+            <input id="paintRotation" type="number" min="-360" max="360" step="15" value="0" aria-label="Paint texture angle in degrees" />
+            <span aria-hidden="true">&deg;</span>
+          </label>
+          <button type="button" class="shade-btn" id="paintRotate90Btn" title="Add 90 degrees to the texture angle">Rotate 90&deg;</button>
           <button type="button" class="shade-btn" id="paintPaletteBtn" title="Open the texture palette">Texture Palette</button>
         </div>
         <div class="tool-group tool-options hidden" id="rotateOptions">
@@ -282,28 +303,24 @@
           <button type="button" id="groupsPanelBtn" title="Open groups panel" aria-pressed="false">Groups</button>
           <button type="button" id="texturePanelBtn" title="Open texture palette" aria-pressed="false">Textures</button>
           <button type="button" id="themeBtn" title="Toggle dark theme" aria-pressed="false">Dark Mode</button>
-          <button type="button" id="settingsBtn" title="Open settings for units, grid, and texture sizes" aria-haspopup="dialog">Settings</button>
+          <button type="button" id="settingsBtn" class="desktop-toolbar-hidden" title="Open settings for units, grid, and texture sizes" aria-haspopup="dialog">Settings</button>
         </div>
-        <div class="divider"></div>
-        <div class="tool-group">
+        <div class="divider desktop-toolbar-hidden"></div>
+        <div class="tool-group desktop-toolbar-hidden">
           <button type="button" id="newProjectBtn" title="Start a new empty project">New</button>
           <button type="button" id="openProjectBtn" title="Open a saved Model Max 3-D project">Open</button>
-          <div class="recent-menu-wrap">
-            <button type="button" id="openRecentBtn" title="Open a recently used project" aria-haspopup="menu" aria-expanded="false">Open Recent</button>
-            <div id="recentProjectsMenu" class="recent-menu hidden" role="menu" aria-label="Recent projects"></div>
-          </div>
           <input id="openProjectInput" class="hidden" type="file" accept=".json,.modelmax.json" />
           <button type="button" id="saveProjectBtn" title="Save the model and textures as a project file">Save</button>
           <button type="button" id="exportBtn" title="Export the model as OBJ or FBX">Export</button>
         </div>
-        <div class="divider"></div>
-        <div class="tool-group">
+        <div class="divider desktop-toolbar-hidden"></div>
+        <div class="tool-group desktop-toolbar-hidden">
           <button type="button" id="importImageBtn" title="Import an image onto a flat reference plane">Import Image</button>
           <input id="imageFileInput" class="hidden" type="file" accept="image/*" />
           <button type="button" id="importSkpBtn" title="Import a SketchUp model (.skp or .skb)">Import SKP</button>
           <input id="skpFileInput" class="hidden" type="file" accept=".skp,.skb" />
         </div>
-        <div class="divider"></div>
+        <div class="divider desktop-toolbar-hidden"></div>
         <div class="tool-group">
           <button type="button" id="undoBtn" title="Undo (Ctrl+Z)">Undo</button>
           <button type="button" id="redoBtn" title="Redo (Ctrl+Y)">Redo</button>
@@ -448,11 +465,10 @@
           <p class="import-help">
             Pick all map files for one or more textures. Map types are guessed from names like
             brick_color.png, brick_normal.png, brick_roughness.png, brick_metalness.png,
-            brick_ao.png, and brick_height.png. You can correct them below. Type a category name
-            such as Wood, Metal, Brick, or Tile. A new name makes a new category. Set the tile size
-            in the current length units.
+            brick_ao.png, and brick_height.png. You can correct them below. Choose a saved category
+            from the list, or type a new name such as Wood, Metal, Brick, or Tile to make a new
+            category. Set the tile size in the current length units.
           </p>
-          <datalist id="importCategoryOptions"></datalist>
           <div id="importSets" class="import-sets"></div>
           <div class="modal-actions">
             <span id="importError" class="texture-error"></span>
@@ -699,6 +715,9 @@
             <button type="button" class="context-menu-item" data-flip-axis="z" role="menuitem">Blue Axis (F4)</button>
           </div>
         </div>
+        <button type="button" class="context-menu-item hidden" id="contextIntersectBtn" role="menuitem">
+          Intersect Faces
+        </button>
         <button type="button" class="context-menu-item hidden" id="contextTexturePositionBtn" role="menuitem">
           Position / Scale Texture...
         </button>

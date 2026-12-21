@@ -57,7 +57,7 @@ export interface ImportDialogHost {
   setActiveMaterialId(id: string): void;
   ensureCustomCategory(raw: string): string;
   persistTextureEntry(entry: TextureEntry): void;
-  updateCategoryOptions(): void;
+  categories(): readonly string[];
   updateTexturePaletteUI(): void;
   rebuild(): void;
   setTexturePanelOpen(open: boolean): void;
@@ -75,11 +75,20 @@ export function openImportDialog(host: ImportDialogHost): void {
   host.importFilesInput.value = '';
   host.importSetsEl.replaceChildren();
   host.importErrorEl.textContent = '';
-  host.updateCategoryOptions();
   host.importDialog.classList.remove('hidden');
+  host.importFilesInput.focus?.();
 }
 
 export function closeImportDialog(host: ImportDialogHost): void {
+  const active = typeof document !== 'undefined' ? document.activeElement : null;
+  if (
+    active &&
+    typeof (active as HTMLElement).blur === 'function' &&
+    typeof host.importDialog.contains === 'function' &&
+    host.importDialog.contains(active)
+  ) {
+    (active as HTMLElement).blur();
+  }
   host.importDialog.classList.add('hidden');
 }
 
@@ -107,6 +116,11 @@ export function previewImportFiles(host: ImportDialogHost): void {
   }));
   host.importErrorEl.textContent = '';
   renderImportSets(host);
+  const firstName = host.importSetsEl.querySelector?.('.import-name') as
+    | HTMLInputElement
+    | null
+    | undefined;
+  firstName?.focus?.();
 }
 
 export function renderImportSets(host: ImportDialogHost): void {
@@ -234,20 +248,88 @@ export function renderImportSets(host: ImportDialogHost): void {
     tileRow.append(widthLabel, heightLabel, unitLabel, lockLabel);
     card.appendChild(tileRow);
 
-    const categoryLabel = document.createElement('label');
-    categoryLabel.className = 'import-category';
-    categoryLabel.textContent = 'Category';
+    const categoryField = document.createElement('div');
+    categoryField.className = 'import-category';
+    const categoryCaption = document.createElement('span');
+    categoryCaption.textContent = 'Category';
+    const categoryControl = document.createElement('div');
+    categoryControl.className = 'import-category-control';
     const categoryInput = document.createElement('input');
     categoryInput.type = 'text';
     categoryInput.className = 'import-category-input';
-    categoryInput.setAttribute('list', 'importCategoryOptions');
+    categoryInput.autocomplete = 'off';
     categoryInput.value = state.category;
     categoryInput.placeholder = DEFAULT_TEXTURE_CATEGORY;
+    categoryInput.setAttribute('role', 'combobox');
+    categoryInput.setAttribute('aria-autocomplete', 'list');
+    categoryInput.setAttribute('aria-expanded', 'false');
+    categoryInput.setAttribute('aria-label', 'Category');
+    const categoryToggle = document.createElement('button');
+    categoryToggle.type = 'button';
+    categoryToggle.className = 'import-category-toggle';
+    categoryToggle.textContent = '▾';
+    categoryToggle.setAttribute('aria-label', 'Show categories');
+    const categoryMenu = document.createElement('div');
+    categoryMenu.className = 'import-category-menu';
+    categoryMenu.classList.add('hidden');
+    categoryMenu.setAttribute('role', 'listbox');
+    const categories = [...new Set(host.categories())];
+    const closeMenu = () => {
+      categoryMenu.classList.add('hidden');
+      categoryInput.setAttribute('aria-expanded', 'false');
+    };
+    const openMenu = (filter = '') => {
+      const query = filter.trim().toLowerCase();
+      const matches = query
+        ? categories.filter((category) => category.toLowerCase().includes(query))
+        : categories;
+      categoryMenu.replaceChildren();
+      for (const category of matches) {
+        const categoryOption = document.createElement('button');
+        categoryOption.type = 'button';
+        categoryOption.className = 'import-category-option';
+        categoryOption.textContent = category;
+        categoryOption.setAttribute('role', 'option');
+        categoryOption.setAttribute(
+          'aria-selected',
+          String(category.toLowerCase() === (state.category ?? '').trim().toLowerCase()),
+        );
+        categoryOption.addEventListener('mousedown', (event) => event.preventDefault());
+        categoryOption.addEventListener('click', () => {
+          state.category = category;
+          categoryInput.value = category;
+          closeMenu();
+        });
+        categoryMenu.appendChild(categoryOption);
+      }
+      if (matches.length === 0) {
+        closeMenu();
+        return;
+      }
+      categoryMenu.classList.remove('hidden');
+      categoryInput.setAttribute('aria-expanded', 'true');
+    };
+    categoryInput.addEventListener('focus', () => openMenu());
+    categoryInput.addEventListener('click', () => openMenu());
     categoryInput.addEventListener('input', () => {
       state.category = categoryInput.value;
+      openMenu(categoryInput.value);
     });
-    categoryLabel.appendChild(categoryInput);
-    card.appendChild(categoryLabel);
+    categoryInput.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      closeMenu();
+    });
+    categoryInput.addEventListener('blur', closeMenu);
+    categoryToggle.addEventListener('mousedown', (event) => event.preventDefault());
+    categoryToggle.addEventListener('click', () => {
+      if (categoryMenu.classList.contains('hidden')) openMenu();
+      else closeMenu();
+    });
+    categoryControl.append(categoryInput, categoryToggle, categoryMenu);
+    categoryField.append(categoryCaption, categoryControl);
+    card.appendChild(categoryField);
 
     const mapsGrid = document.createElement('div');
     mapsGrid.className = 'import-maps';

@@ -400,6 +400,14 @@ export function addRectFace(
 
 /** Number of sides used for circles. */
 export const CIRCLE_SEGMENTS = 48;
+export const CIRCLE_MIN_SEGMENTS = 3;
+export const CIRCLE_MAX_SEGMENTS = 128;
+
+/** Keep a circle segment count in the range that makes a valid polygon. */
+export function clampCircleSegments(segments: number): number {
+  if (!Number.isFinite(segments)) return CIRCLE_SEGMENTS;
+  return Math.max(CIRCLE_MIN_SEGMENTS, Math.min(CIRCLE_MAX_SEGMENTS, Math.round(segments)));
+}
 
 /** Perimeter points of a circle in the plane through `center` with axes u and v. */
 export function circlePoints(

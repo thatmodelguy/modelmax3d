@@ -1,4 +1,7 @@
 import type { TextureMapKey } from '../view/textures';
+import type { DesktopMenuAction } from '../../desktop/appMenu.cjs';
+
+export type { DesktopMenuAction };
 
 export interface DesktopOpenResult {
   path: string;
@@ -9,6 +12,7 @@ export interface DesktopSaveRequest {
   text: string;
   suggestedName: string;
   existingPath: string | null;
+  saveAs?: boolean;
 }
 
 export interface DesktopSaveResult {
@@ -68,6 +72,7 @@ export interface DesktopBridge {
   loadTextureLibrary(): Promise<DesktopTexture[]>;
   saveTexture(request: DesktopTexture): Promise<void>;
   deleteTexture(id: string): Promise<void>;
+  onMenuAction?(callback: (action: DesktopMenuAction, filePath?: string) => void): void;
   onSaveBeforeClose(callback: () => boolean | Promise<boolean>): void;
 }
 

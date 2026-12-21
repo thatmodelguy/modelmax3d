@@ -8,6 +8,22 @@
   --groups-max-height: calc(100vh - 80px);
   --toolbar-bottom: 58px;
   --texture-panel-height: 0px;
+  --btn-bg-top: #ffffff;
+  --btn-bg-bottom: #e4ebf3;
+  --btn-bg-hover-top: #ffffff;
+  --btn-bg-hover-bottom: #eef3f9;
+  --btn-border: #c3cedb;
+  --btn-border-hover: #aebccd;
+  --btn-edge: #aab8c8;
+  --btn-highlight: rgba(255, 255, 255, 0.95);
+  --btn-drop: rgba(15, 23, 42, 0.18);
+  --btn-text: #334155;
+  --btn-active-top: #4b8bf5;
+  --btn-active-bottom: #2563eb;
+  --btn-active-border: #1d4ed8;
+  --btn-active-edge: #1e3a8a;
+  --btn-active-drop: rgba(37, 99, 235, 0.3);
+  --btn-focus: #2563eb;
 }
 
 * {
@@ -57,6 +73,10 @@ body.tool-select #viewport canvas {
   display: none !important;
 }
 
+body.desktop-app .desktop-toolbar-hidden {
+  display: none !important;
+}
+
 /* ---------- Brand ---------- */
 
 #brand {
@@ -88,6 +108,26 @@ body.tool-select #viewport canvas {
   box-shadow: 0 6px 20px rgba(15, 23, 42, 0.1);
 }
 
+/* 3D button look shared by the tool rail and the top bar. */
+#toolButtons button,
+#toolbar button {
+  appearance: none;
+  border: 1px solid var(--btn-border);
+  border-radius: 8px;
+  background: linear-gradient(180deg, var(--btn-bg-top), var(--btn-bg-bottom));
+  box-shadow:
+    inset 0 1px 0 var(--btn-highlight),
+    0 2px 0 var(--btn-edge),
+    0 2px 4px var(--btn-drop);
+  color: var(--btn-text);
+  cursor: pointer;
+  transition:
+    transform 0.12s ease,
+    box-shadow 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease;
+}
+
 #toolButtons button {
   position: relative;
   display: flex;
@@ -97,11 +137,6 @@ body.tool-select #viewport canvas {
   width: var(--rail-btn);
   height: var(--rail-btn);
   padding: 0;
-  border: none;
-  border-radius: 8px;
-  background: transparent;
-  color: #334155;
-  cursor: pointer;
 }
 
 #toolButtons button svg {
@@ -118,20 +153,6 @@ body.tool-select #viewport canvas {
   stroke-linecap: round;
   stroke-linejoin: round;
   pointer-events: none;
-}
-
-#toolButtons button:hover {
-  background: #f1f5f9;
-}
-
-#toolButtons button.active {
-  background: #2563eb;
-  color: #ffffff;
-}
-
-#toolButtons button:focus-visible {
-  outline: 2px solid #2563eb;
-  outline-offset: 1px;
 }
 
 #toolButtons button::after {
@@ -247,6 +268,10 @@ body.tool-options-open #cameraHelp {
   padding-right: 2px;
 }
 
+#toolbar #paintRotation {
+  width: 52px;
+}
+
 #toolbar .tool-field input[type='number']:focus {
   outline: none;
   border-color: #2563eb;
@@ -258,46 +283,17 @@ body.tool-options-open #cameraHelp {
   opacity: 0.45;
 }
 
-#toolbar .pivot-pick-btn {
-  padding: 4px 8px;
-  border: 1px solid #cbd5e1;
-  border-radius: 5px;
-  background: #f8fafc;
-  font-size: 12px;
-}
-
-#toolbar .pivot-pick-btn:hover {
-  background: #f1f5f9;
-}
-
-#toolbar .pivot-pick-btn.active {
-  border-color: #2563eb;
-  background: #2563eb;
-  color: #ffffff;
-}
-
+#toolbar .pivot-pick-btn,
 #toolbar .shade-btn,
 #toolbar .grid-spacing-btn {
   padding: 4px 9px;
-  border: 1px solid #cbd5e1;
-  border-radius: 5px;
-  background: #f8fafc;
+  border-radius: 6px;
   font-size: 12px;
 }
 
 #toolbar .grid-spacing-btn {
   font-variant-numeric: tabular-nums;
   cursor: pointer;
-}
-
-#toolbar .shade-btn:hover {
-  background: #f1f5f9;
-}
-
-#toolbar .shade-btn.active {
-  border-color: #2563eb;
-  background: #2563eb;
-  color: #ffffff;
 }
 
 #toolbar .slider-field {
@@ -334,100 +330,54 @@ body.tool-options-open #cameraHelp {
 }
 
 #toolbar button {
-  appearance: none;
-  border: none;
-  background: transparent;
   padding: 7px 13px;
-  border-radius: 7px;
   font: inherit;
   font-weight: 500;
-  color: #334155;
-  cursor: pointer;
   white-space: nowrap;
 }
 
-#toolbar button:hover {
-  background: #f1f5f9;
+#toolButtons button:not(.active):hover:not(:disabled),
+#toolbar button:not(.active):hover:not(:disabled) {
+  border-color: var(--btn-border-hover);
+  background: linear-gradient(180deg, var(--btn-bg-hover-top), var(--btn-bg-hover-bottom));
+  transform: translateY(-1px);
+  box-shadow:
+    inset 0 1px 0 var(--btn-highlight),
+    0 3px 0 var(--btn-edge),
+    0 4px 6px var(--btn-drop);
 }
 
+#toolButtons button.active,
 #toolbar button.active {
-  background: #2563eb;
+  border-color: var(--btn-active-border);
+  background: linear-gradient(180deg, var(--btn-active-top), var(--btn-active-bottom));
   color: #ffffff;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.35),
+    0 2px 0 var(--btn-active-edge),
+    0 4px 8px var(--btn-active-drop);
 }
 
+#toolButtons button:active:not(:disabled),
+#toolbar button:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.22);
+}
+
+#toolButtons button:disabled,
 #toolbar button:disabled {
-  opacity: 0.38;
+  opacity: 0.42;
   cursor: default;
-  background: transparent;
+  transform: none;
+  border-color: var(--btn-border);
+  background: var(--btn-bg-bottom);
+  box-shadow: inset 0 1px 0 var(--btn-highlight);
 }
 
+#toolButtons button:focus-visible,
 #toolbar button:focus-visible {
-  outline: 2px solid #2563eb;
+  outline: 2px solid var(--btn-focus);
   outline-offset: 1px;
-}
-
-.recent-menu-wrap {
-  position: relative;
-  display: flex;
-}
-
-#toolbar .recent-menu {
-  position: absolute;
-  top: calc(100% + 8px);
-  left: 0;
-  z-index: 40;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 250px;
-  max-width: min(420px, 80vw);
-  padding: 4px;
-  background: #ffffff;
-  border: 1px solid #e2e8f0;
-  border-radius: 9px;
-  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.16);
-}
-
-#toolbar .recent-menu .recent-item {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  width: 100%;
-  padding: 7px 10px;
-  border-radius: 6px;
-  text-align: left;
-}
-
-#toolbar .recent-menu .recent-item:hover,
-#toolbar .recent-menu .recent-item:focus-visible {
-  background: #f1f5f9;
-}
-
-.recent-item-name,
-.recent-item-path {
-  display: block;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.recent-item-name {
-  font-weight: 600;
-}
-
-.recent-item-path {
-  font-size: 11px;
-  font-weight: 400;
-  color: #64748b;
-}
-
-.recent-empty {
-  margin: 0;
-  padding: 8px 10px;
-  font-size: 12px;
-  color: #64748b;
 }
 
 #cameraHelp {
@@ -1515,10 +1465,82 @@ body.texture-panel-open #statusbar {
   max-width: 240px;
 }
 
+.import-category-control {
+  position: relative;
+}
+
 .import-category-input,
 .edit-field input {
   width: 100%;
   box-sizing: border-box;
+}
+
+.import-category-input {
+  padding-right: 28px;
+}
+
+.import-category-toggle {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  bottom: 1px;
+  width: 26px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 0 4px 4px 0;
+  background: transparent;
+  color: #64748b;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.import-category-toggle:hover,
+.import-category-toggle:focus-visible {
+  background: #e2e8f0;
+  color: #0f172a;
+}
+
+.import-category-menu {
+  position: absolute;
+  top: calc(100% + 3px);
+  left: 0;
+  right: 0;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 180px;
+  overflow-y: auto;
+  padding: 3px;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  box-shadow: 0 8px 18px rgba(15, 23, 42, 0.16);
+}
+
+.import-category-option {
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #0f172a;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.import-category-option:hover,
+.import-category-option:focus-visible {
+  background: #eff6ff;
+}
+
+.import-category-option[aria-selected='true'] {
+  color: #1d4ed8;
+  font-weight: 600;
 }
 
 .edit-field {
@@ -2256,6 +2278,20 @@ body.dark {
   color-scheme: dark;
   color: #e2e8f0;
   background: #0f172a;
+  --btn-bg-top: #40526b;
+  --btn-bg-bottom: #26364b;
+  --btn-bg-hover-top: #4c6180;
+  --btn-bg-hover-bottom: #30435b;
+  --btn-border: #566a85;
+  --btn-border-hover: #7087a6;
+  --btn-edge: #0b1220;
+  --btn-highlight: rgba(255, 255, 255, 0.16);
+  --btn-drop: rgba(0, 0, 0, 0.45);
+  --btn-text: #dbe5f0;
+  --btn-active-border: #3b82f6;
+  --btn-active-edge: #172e6e;
+  --btn-active-drop: rgba(0, 0, 0, 0.5);
+  --btn-focus: #60a5fa;
 }
 
 body.dark #brand {
@@ -2499,6 +2535,35 @@ body.dark .texture-separator {
   background: #475569;
 }
 
+body.dark .import-category-toggle {
+  color: #94a3b8;
+}
+
+body.dark .import-category-toggle:hover,
+body.dark .import-category-toggle:focus-visible {
+  background: #334155;
+  color: #f1f5f9;
+}
+
+body.dark .import-category-menu {
+  background: #0f172a;
+  border-color: #475569;
+  box-shadow: 0 8px 18px rgba(0, 0, 0, 0.4);
+}
+
+body.dark .import-category-option {
+  color: #e2e8f0;
+}
+
+body.dark .import-category-option:hover,
+body.dark .import-category-option:focus-visible {
+  background: #334155;
+}
+
+body.dark .import-category-option[aria-selected='true'] {
+  color: #93c5fd;
+}
+
 body.dark .import-name,
 body.dark .import-category-input,
 body.dark .edit-field input,
@@ -2577,51 +2642,9 @@ body.dark .modal-head button:hover {
   background: #334155;
 }
 
-body.dark #toolbar .recent-menu {
-  background: #0f172a;
-  border-color: #475569;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
-}
-
-body.dark #toolbar .recent-menu .recent-item:hover,
-body.dark #toolbar .recent-menu .recent-item:focus-visible {
-  background: #334155;
-}
-
-body.dark .recent-item-path,
-body.dark .recent-empty {
-  color: #94a3b8;
-}
-
-body.dark #toolButtons button,
-body.dark #toolbar button,
 body.dark #toolbar .tool-field,
 body.dark #toolbar .tool-check {
   color: #cbd5e1;
-}
-
-body.dark #toolButtons button:hover,
-body.dark #toolbar button:hover,
-body.dark #toolbar .pivot-pick-btn:hover,
-body.dark #toolbar .shade-btn:hover,
-body.dark #toolbar .grid-spacing-btn:hover {
-  background: #334155;
-}
-
-body.dark #toolbar .pivot-pick-btn,
-body.dark #toolbar .shade-btn,
-body.dark #toolbar .grid-spacing-btn {
-  background: #0f172a;
-  border-color: #475569;
-  color: #e2e8f0;
-}
-
-body.dark #toolbar button.active,
-body.dark #toolButtons button.active,
-body.dark #toolbar .pivot-pick-btn.active,
-body.dark #toolbar .shade-btn.active {
-  background: #2563eb;
-  color: #ffffff;
 }
 
 body.dark #toolbar .tool-field input[type='number'],

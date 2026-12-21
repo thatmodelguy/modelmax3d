@@ -1,6 +1,6 @@
 import { Vector3 } from 'three';
 import type { App } from '../app';
-import { ARC_SEGMENTS, addArcEdges, arcPoints, drawArcOnFace } from '../core/arc';
+import { addArcEdges, arcPoints, clampArcSegments, drawArcOnFace } from '../core/arc';
 import type { SnapResult } from '../core/infer';
 import { faceForPoint } from '../core/indexing';
 import { formatLength, parseLength } from '../core/units';
@@ -125,6 +125,10 @@ export class ArcTool implements Tool {
     return { anchor, point: hit.point, snap: hit.snap };
   }
 
+  private segments(app: App): number {
+    return clampArcSegments(app.arcSegments);
+  }
+
   /** Signed bulge distance from the cursor point to the chord midpoint. */
   private bulgeAt(
     app: App,
@@ -184,7 +188,7 @@ export class ArcTool implements Tool {
       this.clearPreview(app);
       return;
     }
-    const pts = arcPoints(chord.start, chord.end, info.signed, anchor.n, ARC_SEGMENTS);
+    const pts = arcPoints(chord.start, chord.end, info.signed, anchor.n, this.segments(app));
     if (pts.length < 2) {
       this.clearPreview(app);
       return;
@@ -225,11 +229,12 @@ export class ArcTool implements Tool {
   private commitArc(app: App, anchor: PlaneAnchor, chord: Chord, signedBulge: number): void {
     const viewDir = app.localCamera.getWorldDirection(new Vector3());
     const localFaceId = anchor.faceId !== null ? app.activeFaceIdForSnap(anchor.faceId) : null;
+    const segments = this.segments(app);
     app.commit('Arc', (m) => {
       if (localFaceId !== null && m.faces.has(localFaceId)) {
-        drawArcOnFace(m, localFaceId, chord.start, chord.end, signedBulge, anchor.n, ARC_SEGMENTS);
+        drawArcOnFace(m, localFaceId, chord.start, chord.end, signedBulge, anchor.n, segments);
       } else {
-        addArcEdges(m, chord.start, chord.end, signedBulge, anchor.n, viewDir, ARC_SEGMENTS);
+        addArcEdges(m, chord.start, chord.end, signedBulge, anchor.n, viewDir, segments);
       }
     });
     this.reset(app);

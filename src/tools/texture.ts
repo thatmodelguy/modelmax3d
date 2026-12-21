@@ -437,6 +437,7 @@ export class TextureTool implements Tool {
         if (face) {
           face.uvTransform = transform.slice();
           face.uvAuto = false;
+          delete face.uvAutoRotation;
         }
       });
     }

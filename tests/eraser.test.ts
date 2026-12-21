@@ -5,7 +5,8 @@ import { addArcEdges } from '../src/core/arc';
 import { eraseGeometry } from '../src/core/erase';
 import { projectToScreen, rayFromClient, type Viewport } from '../src/core/infer';
 import { ModelIndex } from '../src/core/indexing';
-import { Model, edgeKey, type LooseEdge } from '../src/core/model';
+import { Model, edgeKey, type Face, type LooseEdge } from '../src/core/model';
+import { intersectFaces } from '../src/core/intersect';
 import { addBox, addLooseEdge } from '../src/core/ops';
 import { EraserTool } from '../src/tools/eraser';
 import { emptySelection, type SelectionView } from '../src/view/view';
@@ -35,6 +36,10 @@ function needsEdge(model: Model, a: number, b: number): boolean {
 
 function hasVertex(model: Model, x: number, y: number, z: number): boolean {
   return [...model.vertices.values()].some((v) => Math.hypot(v.x - x, v.y - y, v.z - z) < 1e-4);
+}
+
+function faceArea(model: Model, id: number): number {
+  return new ModelIndex(model).faces.get(id)!.area;
 }
 
 function topFaceId(model: Model): number {
@@ -141,6 +146,160 @@ describe('erase geometry', () => {
     expect(hasVertex(m, 24, 0, 0)).toBe(false);
     expect(hasVertex(m, 24, 24, 0)).toBe(false);
     expect(m.vertices.size).toBe(4);
+  });
+
+  it('merges coplanar face pairs when erasing an intersection edge', () => {
+    const m = new Model();
+    const a = addBox(m, V(0, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 20, 20, 10);
+    const b = addBox(m, V(10, 5, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 20, 10, 20);
+    m.prune();
+    expect(intersectFaces(m, [...a, ...b])).toBe(true);
+    expect(m.faces.size).toBe(20);
+    const facesAtY = (y: number, normalY: number) =>
+      [...m.faces.values()].filter(
+        (f) =>
+          m.faceNormal(f).y * normalY > 0.99 &&
+          f.loops.every((loop) => loop.every((id) => Math.abs(m.position(id).y - y) < 1e-6)),
+      );
+
+    const topEdge = new ModelIndex(m).edgeList.find((edge) => {
+      if (edge.faces.length !== 4) return false;
+      const pa = m.position(edge.a);
+      const pb = m.position(edge.b);
+      if (Math.abs(pa.z - 10) > 1e-6 || Math.abs(pb.z - 10) > 1e-6) return false;
+      const normals = edge.faces.map((id) => m.faceNormal(m.faces.get(id)!));
+      return normals.filter((n) => n.z > 0.99).length === 2;
+    });
+    expect(topEdge).toBeDefined();
+
+    eraseGeometry(m, { edges: [[topEdge!.a, topEdge!.b]] });
+
+    expect(m.faces.size).toBe(18);
+    const tops = [...m.faces.values()].filter(
+      (f) =>
+        m.faceNormal(f).z > 0.99 &&
+        f.loops.every((loop) => loop.every((id) => Math.abs(m.position(id).z - 10) < 1e-6)),
+    );
+    expect(tops).toHaveLength(1);
+    expect(faceArea(m, tops[0].id)).toBeCloseTo(400, 4);
+    const cutSide = facesAtY(5, -1);
+    expect(cutSide).toHaveLength(1);
+    expect(faceArea(m, cutSide[0].id)).toBeCloseTo(400, 4);
+
+    for (const y of [5, 15]) {
+      const edge = new ModelIndex(m).edgeList.find((candidate) => {
+        const pa = m.position(candidate.a);
+        const pb = m.position(candidate.b);
+        return (
+          Math.abs(pa.x - 20) < 1e-6 &&
+          Math.abs(pb.x - 20) < 1e-6 &&
+          Math.abs(pa.y - y) < 1e-6 &&
+          Math.abs(pb.y - y) < 1e-6 &&
+          Math.abs(Math.abs(pa.z - pb.z) - 10) < 1e-6
+        );
+      });
+      expect(edge).toBeDefined();
+      eraseGeometry(m, { edges: [[edge!.a, edge!.b]] });
+    }
+    const boxSide = [...m.faces.values()].filter(
+      (f) =>
+        m.faceNormal(f).x > 0.99 &&
+        f.loops.every((loop) => loop.every((id) => Math.abs(m.position(id).x - 20) < 1e-6)),
+    );
+    expect(boxSide).toHaveLength(1);
+    expect(faceArea(m, boxSide[0].id)).toBeCloseTo(200, 4);
+    expect(facesAtY(5, -1)).toHaveLength(1);
+    expect(facesAtY(15, 1)).toHaveLength(1);
+  });
+
+  it('merges every split surface when erasing a set of intersection lines together', () => {
+    const m = new Model();
+    const a = addBox(m, V(0, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 20, 20, 10);
+    const b = addBox(m, V(10, 5, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 20, 10, 20);
+    m.prune();
+    intersectFaces(m, [...a, ...b]);
+    const topEdges = new ModelIndex(m).edgeList.filter((edge) => {
+      if (edge.faces.length !== 4) return false;
+      const pa = m.position(edge.a);
+      const pb = m.position(edge.b);
+      if (Math.abs(pa.z - 10) > 1e-6 || Math.abs(pb.z - 10) > 1e-6) return false;
+      const normals = edge.faces.map((id) => m.faceNormal(m.faces.get(id)!));
+      return normals.filter((n) => n.z > 0.99).length === 2;
+    });
+    expect(topEdges).toHaveLength(3);
+
+    eraseGeometry(m, { edges: topEdges.map((edge) => [edge.a, edge.b]) });
+
+    expect(m.faces.size).toBe(16);
+    const facesInPlane = (test: (face: Face) => boolean) => [...m.faces.values()].filter(test);
+    const tops = facesInPlane(
+      (f) =>
+        m.faceNormal(f).z > 0.99 &&
+        f.loops.every((loop) => loop.every((id) => Math.abs(m.position(id).z - 10) < 1e-6)),
+    );
+    expect(tops).toHaveLength(1);
+    expect(faceArea(m, tops[0].id)).toBeCloseTo(400, 4);
+    for (const [y, ny] of [
+      [5, -1],
+      [15, 1],
+    ] as const) {
+      const sides = facesInPlane(
+        (f) =>
+          m.faceNormal(f).y * ny > 0.99 &&
+          f.loops.every((loop) => loop.every((id) => Math.abs(m.position(id).y - y) < 1e-6)),
+      );
+      expect(sides).toHaveLength(1);
+      expect(faceArea(m, sides[0].id)).toBeCloseTo(400, 4);
+    }
+    const leftSide = facesInPlane(
+      (f) =>
+        m.faceNormal(f).x < -0.99 &&
+        f.loops.every((loop) => loop.every((id) => Math.abs(m.position(id).x - 10) < 1e-6)),
+    );
+    expect(leftSide).toHaveLength(1);
+    expect(faceArea(m, leftSide[0].id)).toBeCloseTo(200, 4);
+  });
+
+  it('merges three side pieces when erasing both side intersection lines together', () => {
+    const m = new Model();
+    const a = addBox(m, V(0, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 20, 20, 10);
+    const b = addBox(m, V(10, 5, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 20, 10, 20);
+    m.prune();
+    intersectFaces(m, [...a, ...b]);
+    const sideEdges = new ModelIndex(m).edgeList.filter((edge) => {
+      const pa = m.position(edge.a);
+      const pb = m.position(edge.b);
+      if (Math.abs(pa.x - 20) > 1e-6 || Math.abs(pb.x - 20) > 1e-6) return false;
+      if (Math.abs(pa.y - pb.y) > 1e-6) return false;
+      if (Math.abs(pa.z - pb.z) < 9) return false;
+      const lo = Math.min(pa.z, pb.z);
+      const hi = Math.max(pa.z, pb.z);
+      return Math.abs(lo) < 1e-6 && Math.abs(hi - 10) < 1e-6 && (Math.abs(pa.y - 5) < 1e-6 || Math.abs(pa.y - 15) < 1e-6);
+    });
+    expect(sideEdges).toHaveLength(2);
+
+    eraseGeometry(m, { edges: sideEdges.map((edge) => [edge.a, edge.b]) });
+
+    expect(m.faces.size).toBe(16);
+    const boxSide = [...m.faces.values()].filter(
+      (f) =>
+        m.faceNormal(f).x > 0.99 &&
+        f.loops.every((loop) => loop.every((id) => Math.abs(m.position(id).x - 20) < 1e-6)),
+    );
+    expect(boxSide).toHaveLength(1);
+    expect(faceArea(m, boxSide[0].id)).toBeCloseTo(200, 4);
+    for (const [y, ny] of [
+      [5, -1],
+      [15, 1],
+    ] as const) {
+      const sides = [...m.faces.values()].filter(
+        (f) =>
+          m.faceNormal(f).y * ny > 0.99 &&
+          f.loops.every((loop) => loop.every((id) => Math.abs(m.position(id).y - y) < 1e-6)),
+      );
+      expect(sides).toHaveLength(1);
+      expect(faceArea(m, sides[0].id)).toBeCloseTo(400, 4);
+    }
   });
 
   it('removes faces that depend on an edge even when a clicked face is also in the stroke', () => {
@@ -355,6 +514,29 @@ describe('Eraser tool', () => {
     expect(state.model.faces.size).toBe(4);
     expect(state.model.looseEdges).toHaveLength(0);
     expect(state.model.vertices.size).toBe(8);
+  });
+
+  it('erases an intersection edge picked by the tool without deleting the whole face', () => {
+    const m = new Model();
+    const a = addBox(m, V(0, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 20, 20, 10);
+    const b = addBox(m, V(10, 5, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 20, 10, 20);
+    m.prune();
+    intersectFaces(m, [...a, ...b]);
+    const { app, state, setCursor } = makeMockApp(m);
+    const tool = new EraserTool();
+    tool.activate(app);
+
+    click(tool, app, setCursor, V(15, 5, 10));
+
+    expect(state.commits).toEqual(['Erase']);
+    expect(state.model.faces.size).toBe(18);
+    const top = [...state.model.faces.values()].find(
+      (f) =>
+        state.model.faceNormal(f).z > 0.99 &&
+        f.loops.every((loop) => loop.every((id) => Math.abs(state.model.position(id).z - 10) < 1e-6)),
+    );
+    expect(top).toBeDefined();
+    expect(faceArea(state.model, top!.id)).toBeCloseTo(400, 4);
   });
 
   it('erases a clicked face only and shows it as pending before release', () => {

@@ -27,7 +27,11 @@ import { projectToScreen, rayFromClient } from '../src/core/infer';
 import { create } from 'openskp';
 import { importSkpToScene } from '../src/core/skpImport';
 import { bytesToBase64, parseProjectFile } from '../src/core/projectFile';
-import type { DesktopBridge, DesktopExportRequest } from '../src/app/desktopBridge';
+import type {
+  DesktopBridge,
+  DesktopExportRequest,
+  DesktopMenuAction,
+} from '../src/app/desktopBridge';
 import {
   DEFAULT_WINDOW_PARAMS,
   WINDOW_NUMERIC_KEYS,
@@ -39,6 +43,7 @@ import {
 } from '../src/core/window';
 import {
   confirmImportDialog as confirmImportDialogChanges,
+  openImportDialog as showImportDialog,
   previewImportFiles as previewImportDialogFiles,
   type ImportDialogHost,
 } from '../src/app/importDialog';
@@ -138,14 +143,14 @@ class FakeElement {
     return { left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600 };
   }
 
-  click(options: { shiftKey?: boolean } = {}): void {
-    for (const listener of this.listeners.get('click') ?? []) {
-      listener({
-        preventDefault() {},
-        stopPropagation() {},
-        shiftKey: options.shiftKey ?? false,
-      });
+  dispatch(type: string, event: Record<string, unknown> = {}): void {
+    for (const listener of this.listeners.get(type) ?? []) {
+      listener({ preventDefault() {}, stopPropagation() {}, ...event });
     }
+  }
+
+  click(options: { shiftKey?: boolean } = {}): void {
+    this.dispatch('click', { shiftKey: options.shiftKey ?? false });
   }
 }
 
@@ -199,6 +204,7 @@ interface AppHarness {
   replaceDefinitionSelect: FakeElement;
   replaceConfirmBtn: FakeElement;
   contextMenuEl: FakeElement;
+  contextIntersectBtn: FakeElement;
   contextTextureResetBtn: FakeElement;
   flipMenuButtons: Record<'x' | 'y' | 'z', FakeElement>;
   controls: {
@@ -229,8 +235,6 @@ interface AppHarness {
   exportIncludeHiddenInput: FakeElement;
   exportHelpEl: FakeElement;
   exportErrorEl: FakeElement;
-  openRecentBtn: FakeElement;
-  recentMenuEl: FakeElement;
 }
 
 function makeAppHarness(scene: Scene): AppHarness {
@@ -360,13 +364,10 @@ function makeAppHarness(scene: Scene): AppHarness {
   const exportHelpEl = new FakeElement('p');
   elementsById.set('exportHelp', exportHelpEl);
   const exportErrorEl = new FakeElement('div');
-  const openRecentBtn = new FakeElement('button');
-  const recentMenuEl = new FakeElement('div');
-  recentMenuEl.classList.add('hidden');
-  elementsById.set('openRecentBtn', openRecentBtn);
-  elementsById.set('recentProjectsMenu', recentMenuEl);
   const contextMenuEl = new FakeElement('div');
   contextMenuEl.classList.add('hidden');
+  const contextIntersectBtn = new FakeElement('button');
+  contextIntersectBtn.classList.add('hidden');
   const contextTexturePositionBtn = new FakeElement('button');
   const contextTextureRotateBtn = new FakeElement('button');
   const contextTextureResetBtn = new FakeElement('button');
@@ -421,6 +422,7 @@ function makeAppHarness(scene: Scene): AppHarness {
     pivotPoint: null,
     pickingPivot: false,
     groupPickMode: false,
+    paintRotation: 0,
     paintStroke: null,
     paintStrokeFaces: new Set<number>(),
     shadeDrag: null,
@@ -453,8 +455,6 @@ function makeAppHarness(scene: Scene): AppHarness {
     exportErrorEl,
     projectName: 'model',
     recentProjects: [],
-    openRecentBtn,
-    recentMenuEl,
     customCategories: [],
     skpImporting: false,
     texturePanel,
@@ -471,6 +471,7 @@ function makeAppHarness(scene: Scene): AppHarness {
     replaceTargetIds: [],
     contextMenuEl,
     contextFlipSubmenuEl,
+    contextIntersectBtn,
     contextTexturePositionBtn,
     contextTextureRotateBtn,
     contextTextureResetBtn,
@@ -499,6 +500,7 @@ function makeAppHarness(scene: Scene): AppHarness {
     replaceDefinitionSelect,
     replaceConfirmBtn,
     contextMenuEl,
+    contextIntersectBtn,
     contextTextureResetBtn,
     flipMenuButtons,
     controls,
@@ -523,8 +525,6 @@ function makeAppHarness(scene: Scene): AppHarness {
     exportIncludeHiddenInput,
     exportHelpEl,
     exportErrorEl,
-    openRecentBtn,
-    recentMenuEl,
   };
 }
 
@@ -1944,6 +1944,98 @@ describe('App group and component actions', () => {
     expect(h.contextMenuEl.classList.contains('hidden')).toBe(true);
   });
 
+  it('intersects overlapping selected groups from the context menu, merges them, and undoes', () => {
+    const scene = new Scene();
+    const base = scene.addGroup(scene.root, 'Base');
+    addCubeMesh(base.mesh, 20);
+    const column = scene.addGroup(scene.root, 'Column');
+    addBox(column.mesh, V(0, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 10, 10, 20);
+    column.mesh.prune();
+    column.localTransform = new Matrix4().makeTranslation(5, 5, 10);
+    const h = makeAppHarness(scene);
+    const openMenu = () =>
+      (h.app as unknown as { onContextMenu(e: MouseEvent): void }).onContextMenu({
+        preventDefault() {},
+        clientX: 120,
+        clientY: 90,
+      } as MouseEvent);
+
+    h.app.selectGroupNode(base.id);
+    openMenu();
+    expect(h.contextIntersectBtn.classList.contains('hidden')).toBe(true);
+    pressKey(h, 'Escape');
+
+    h.app.selectGroupNode(column.id, true);
+    openMenu();
+    expect(h.contextMenuEl.classList.contains('hidden')).toBe(false);
+    expect(h.contextIntersectBtn.classList.contains('hidden')).toBe(false);
+    h.contextIntersectBtn.click();
+
+    const merged = h.app.scene;
+    expect(merged.root.children).toHaveLength(0);
+    expect(merged.root.mesh.faces.size).toBe(17);
+    expect(new ModelIndex(merged.root.mesh).edgeList.every((edge) => edge.faces.length >= 2)).toBe(
+      true,
+    );
+    expect(h.app.selectedGroupIds).toEqual([]);
+
+    h.app.undo();
+    const undone = h.app.scene;
+    expect(undone.root.children).toHaveLength(2);
+    expect(undone.root.mesh.faces.size).toBe(0);
+    expect(undone.findGroup(base.id)!.mesh.faces.size).toBe(6);
+    expect(undone.findGroup(column.id)!.mesh.faces.size).toBe(6);
+
+    h.app.redo();
+    expect(h.app.scene.root.mesh.faces.size).toBe(17);
+  });
+
+  it('intersects selected raw faces through the context menu and leaves groups intact when nothing crosses', () => {
+    const scene = new Scene();
+    addBox(
+      scene.root.mesh,
+      V(0, 0, 0),
+      V(1, 0, 0),
+      V(0, 1, 0),
+      V(0, 0, 1),
+      20,
+      20,
+      20,
+    );
+    addBox(scene.root.mesh, V(5, 5, 10), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 10, 10, 20);
+    scene.root.mesh.prune();
+    const h = makeAppHarness(scene);
+    const openMenu = () =>
+      (h.app as unknown as { onContextMenu(e: MouseEvent): void }).onContextMenu({
+        preventDefault() {},
+        clientX: 120,
+        clientY: 90,
+      } as MouseEvent);
+
+    h.app.setSelection({ faces: [...h.app.model.faces.keys()], edges: [] });
+    openMenu();
+    expect(h.contextIntersectBtn.classList.contains('hidden')).toBe(false);
+    h.contextIntersectBtn.click();
+    expect(h.app.model.faces.size).toBe(17);
+
+    h.app.undo();
+    expect(h.app.model.faces.size).toBe(12);
+
+    const separated = new Scene();
+    const a = separated.addGroup(separated.root, 'A');
+    addCubeMesh(a.mesh, 10);
+    const b = separated.addGroup(separated.root, 'B');
+    addCubeMesh(b.mesh, 10);
+    b.localTransform = new Matrix4().makeTranslation(30, 0, 0);
+    const h2 = makeAppHarness(separated);
+    h2.app.selectGroupNode(a.id);
+    h2.app.selectGroupNode(b.id, true);
+    expect(h2.app.intersectSelection()).toBe(false);
+    expect(h2.app.scene.root.children).toHaveLength(2);
+    expect(h2.app.scene.findGroup(a.id)!.mesh.faces.size).toBe(6);
+    expect(h2.app.scene.findGroup(b.id)!.mesh.faces.size).toBe(6);
+  });
+
   it('resets a painted face texture from the context menu and restores it with undo', () => {
     const scene = new Scene();
     addCubeMesh(scene.root.mesh, 10);
@@ -2717,7 +2809,157 @@ describe('App open, save and export', () => {
     expect((h.app as unknown as { currentProjectPath: string | null }).currentProjectPath).toBeNull();
   });
 
-  it('saves and opens recent projects from the Open Recent menu', async () => {
+  it('saves under a new name without changing the original project on Save As', async () => {
+    const scene = new Scene();
+    const h = makeAppHarness(scene);
+    (h.app as unknown as { updateTexturePaletteUI(): void }).updateTexturePaletteUI = () => {};
+    const saveProject = vi.fn(async () => ({ path: 'C:\\Work\\Room Copy.modelmax.json' }));
+    const bridge: DesktopBridge = {
+      openProject: vi.fn(),
+      openProjectPath: vi.fn(),
+      saveProject,
+      saveExportFiles: vi.fn(),
+      setDirty: vi.fn(),
+      getSetting: vi.fn(() => null),
+      setSetting: vi.fn(),
+      loadTextureLibrary: vi.fn(async () => []),
+      saveTexture: vi.fn(async () => {}),
+      deleteTexture: vi.fn(async () => {}),
+      onSaveBeforeClose: vi.fn(),
+    };
+    const raw = h.app as unknown as {
+      desktop: DesktopBridge;
+      projectName: string;
+      currentProjectPath: string | null;
+    };
+    raw.desktop = bridge;
+    raw.projectName = 'Room';
+    raw.currentProjectPath = 'C:\\Work\\Room.modelmax.json';
+    expect(h.app.commit('Add Box', (model) => addCubeMesh(model, 10))).toBe(true);
+    expect(h.app.hasUnsavedChanges).toBe(true);
+
+    expect(await h.app.saveProjectFile(true)).toBe(true);
+    expect(saveProject).toHaveBeenCalledTimes(1);
+    expect(saveProject).toHaveBeenCalledWith(
+      expect.objectContaining({
+        suggestedName: 'Room.modelmax.json',
+        existingPath: 'C:\\Work\\Room.modelmax.json',
+        saveAs: true,
+      }),
+    );
+    expect(raw.currentProjectPath).toBe('C:\\Work\\Room Copy.modelmax.json');
+    expect(raw.projectName).toBe('Room Copy');
+    expect(h.app.hasUnsavedChanges).toBe(false);
+    expect(h.hintEl.textContent).toBe('Saved Room Copy.modelmax.json.');
+  });
+
+  it('keeps the current project unchanged when Save As is cancelled or fails', async () => {
+    const scene = new Scene();
+    const h = makeAppHarness(scene);
+    (h.app as unknown as { updateTexturePaletteUI(): void }).updateTexturePaletteUI = () => {};
+    const saveProject = vi.fn(async (): Promise<{ path: string } | null> => null);
+    const setSetting = vi.fn();
+    const bridge: DesktopBridge = {
+      openProject: vi.fn(),
+      openProjectPath: vi.fn(),
+      saveProject,
+      saveExportFiles: vi.fn(),
+      setDirty: vi.fn(),
+      getSetting: vi.fn(() => null),
+      setSetting,
+      loadTextureLibrary: vi.fn(async () => []),
+      saveTexture: vi.fn(async () => {}),
+      deleteTexture: vi.fn(async () => {}),
+      onSaveBeforeClose: vi.fn(),
+    };
+    const raw = h.app as unknown as {
+      desktop: DesktopBridge;
+      projectName: string;
+      currentProjectPath: string | null;
+      recentProjects: string[];
+    };
+    raw.desktop = bridge;
+    raw.projectName = 'Room';
+    raw.currentProjectPath = 'C:\\Work\\Room.modelmax.json';
+    raw.recentProjects = ['C:\\Work\\Room.modelmax.json'];
+    expect(h.app.commit('Add Box', (model) => addCubeMesh(model, 10))).toBe(true);
+
+    expect(await h.app.saveProjectFile(true)).toBe(false);
+    expect(saveProject).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        existingPath: 'C:\\Work\\Room.modelmax.json',
+        saveAs: true,
+      }),
+    );
+    expect(raw.currentProjectPath).toBe('C:\\Work\\Room.modelmax.json');
+    expect(raw.projectName).toBe('Room');
+    expect(raw.recentProjects).toEqual(['C:\\Work\\Room.modelmax.json']);
+    expect(setSetting).not.toHaveBeenCalled();
+    expect(h.app.hasUnsavedChanges).toBe(true);
+    expect(h.hintEl.textContent).toBe('Save cancelled.');
+
+    saveProject.mockRejectedValueOnce(new Error('Disk full'));
+    expect(await h.app.saveProjectFile(true)).toBe(false);
+    expect(raw.currentProjectPath).toBe('C:\\Work\\Room.modelmax.json');
+    expect(raw.projectName).toBe('Room');
+    expect(raw.recentProjects).toEqual(['C:\\Work\\Room.modelmax.json']);
+    expect(setSetting).not.toHaveBeenCalled();
+    expect(h.app.hasUnsavedChanges).toBe(true);
+    expect(h.hintEl.textContent).toBe('Could not save the project: Disk full');
+  });
+
+  it('routes desktop menu commands to the matching app actions', async () => {
+    const scene = new Scene();
+    const h = makeAppHarness(scene);
+    const calls: string[] = [];
+    const raw = h.app as unknown as Record<string, unknown>;
+    raw.newProject = vi.fn(() => calls.push('new'));
+    raw.openProjectFromDesktop = vi.fn(async () => {
+      calls.push('open');
+    });
+    raw.openRecentProject = vi.fn(async (filePath: string) => {
+      calls.push(`open-recent:${filePath}`);
+    });
+    raw.saveProjectFile = vi.fn(async (saveAs = false) => {
+      calls.push(saveAs ? 'save-as' : 'save');
+      return true;
+    });
+    raw.openExportDialog = vi.fn(() => calls.push('export'));
+    raw.openImagePicker = vi.fn(() => calls.push('import-image'));
+    raw.openSkpPicker = vi.fn(() => calls.push('import-skp'));
+    raw.openSettingsDialog = vi.fn(() => calls.push('settings'));
+    const api = h.app as unknown as {
+      handleDesktopMenuAction(action: DesktopMenuAction, filePath?: string): void;
+    };
+
+    const actions: Array<[DesktopMenuAction, string?]> = [
+      ['new'],
+      ['open'],
+      ['open-recent', 'C:\\Work\\Room.modelmax.json'],
+      ['save'],
+      ['save-as'],
+      ['export'],
+      ['import-image'],
+      ['import-skp'],
+      ['settings'],
+    ];
+    for (const [action, filePath] of actions) api.handleDesktopMenuAction(action, filePath);
+    await Promise.resolve();
+
+    expect(calls).toEqual([
+      'new',
+      'open',
+      'open-recent:C:\\Work\\Room.modelmax.json',
+      'save',
+      'save-as',
+      'export',
+      'import-image',
+      'import-skp',
+      'settings',
+    ]);
+  });
+
+  it('saves and opens recent projects from the desktop menu', async () => {
     const scene = new Scene();
     const h = makeAppHarness(scene);
     (h.app as unknown as { updateTexturePaletteUI(): void }).updateTexturePaletteUI = () => {};
@@ -2757,21 +2999,12 @@ describe('App open, save and export', () => {
     ]);
 
     const actions = h.app as unknown as {
-      openRecentMenu(): void;
-      closeRecentMenu(): void;
       openRecentProject(filePath: string): Promise<void>;
     };
-    actions.openRecentMenu();
-    expect(h.recentMenuEl.classList.contains('hidden')).toBe(false);
-    expect(h.recentMenuEl.children).toHaveLength(1);
-    const item = h.recentMenuEl.children[0];
-    expect(item.children[0].textContent).toBe('Room.modelmax.json');
-    expect(item.children[1].textContent).toBe('C:\\Work\\Room.modelmax.json');
 
     confirm.mockReturnValueOnce(false);
-    item.click();
-    await vi.waitFor(() => expect(openProjectPath).toHaveBeenCalledTimes(1));
-    expect(h.recentMenuEl.classList.contains('hidden')).toBe(true);
+    await actions.openRecentProject('C:\\Work\\Room.modelmax.json');
+    expect(openProjectPath).toHaveBeenCalledTimes(1);
     expect((h.app as unknown as { projectName: string }).projectName).toBe('Room');
 
     await actions.openRecentProject('C:\\Work\\Room.modelmax.json');
@@ -2787,7 +3020,6 @@ describe('App open, save and export', () => {
     openProjectPath.mockRejectedValueOnce(new Error('The file no longer exists.'));
     await actions.openRecentProject('C:\\Work\\Room.modelmax.json');
     expect(JSON.parse(setSetting.mock.calls.at(-1)![1])).toEqual([]);
-    expect(h.recentMenuEl.children[0].textContent).toBe('No recent projects.');
     expect(h.hintEl.textContent).toContain('Could not open Room.modelmax.json:');
   });
 
@@ -3115,6 +3347,86 @@ describe('App open, save and export', () => {
     h.app.undo();
     h.app.undo();
     for (const id of ids) expect(h.app.model.faces.get(id)?.materialId).toBeNull();
+  });
+
+  it('rotates new texture paint by the paint angle and supports repaint and undo', () => {
+    const scene = new Scene();
+    addCubeMesh(scene.root.mesh, 10);
+    const faceId = [...scene.root.mesh.faces.keys()][0];
+    const h = makeAppHarness(scene);
+    h.app.palette.entries.set('tex', {
+      kind: 'texture',
+      id: 'tex',
+      name: 'Wood',
+      tileWidth: 24,
+      tileHeight: 24,
+      textures: {},
+      material: {},
+    } as unknown as TextureEntry);
+    h.app.paintRotation = 0;
+    h.app.paintFaces([faceId], 'tex');
+    h.app.endPaintStroke();
+    let face = h.app.model.faces.get(faceId)!;
+    expect(face.materialId).toBe('tex');
+    expect(face.uvTransform).toBeUndefined();
+    expect(face.uvAuto).toBeUndefined();
+
+    h.app.paintRotation = 45;
+    h.app.paintFaces([faceId], 'tex');
+    h.app.endPaintStroke();
+    face = h.app.model.faces.get(faceId)!;
+    expect(face.uvAutoRotation).toBeCloseTo(Math.PI / 4, 6);
+    expect(face.uvAuto).toBe(true);
+    expect(face.uvTransform).toHaveLength(9);
+    const rotated = face.uvTransform!.slice();
+
+    h.app.undo();
+    face = h.app.model.faces.get(faceId)!;
+    expect(face.materialId).toBe('tex');
+    expect(face.uvTransform).toBeUndefined();
+    expect(face.uvAuto).toBeUndefined();
+    expect(face.uvAutoRotation).toBeUndefined();
+    h.app.redo();
+    expect(h.app.model.faces.get(faceId)!.uvTransform).toEqual(rotated);
+
+    h.app.paintRotation = 0;
+    h.app.paintFaces([faceId], 'tex');
+    h.app.endPaintStroke();
+    face = h.app.model.faces.get(faceId)!;
+    expect(face.uvTransform).toBeUndefined();
+    expect(face.uvAuto).toBeUndefined();
+    expect(face.uvAutoRotation).toBeUndefined();
+  });
+
+  it('rotates textures painted on a group before mapping', () => {
+    const scene = new Scene();
+    const group = scene.addGroup(scene.root, 'Wood Panel');
+    addCubeMesh(group.mesh, 10);
+    const h = makeAppHarness(scene);
+    h.app.palette.entries.set('tex', {
+      kind: 'texture',
+      id: 'tex',
+      name: 'Wood',
+      tileWidth: 24,
+      tileHeight: 24,
+      textures: {},
+      material: {},
+    } as unknown as TextureEntry);
+    const groupId = group.id;
+    h.app.paintRotation = 30;
+    h.app.paintGroup(groupId, 'tex');
+    for (const face of h.app.scene.findGroup(groupId)!.mesh.faces.values()) {
+      expect(face.materialId).toBe('tex');
+      expect(face.uvAutoRotation).toBeCloseTo(Math.PI / 6, 6);
+      expect(face.uvAuto).toBe(true);
+      expect(face.uvTransform).toHaveLength(9);
+    }
+    h.app.undo();
+    for (const face of h.app.scene.findGroup(groupId)!.mesh.faces.values()) {
+      expect(face.materialId).toBeNull();
+      expect(face.uvAutoRotation).toBeUndefined();
+      expect(face.uvTransform).toBeUndefined();
+    }
   });
 
   it('paints every face in a group and its child groups, keeps the group selected, and undoes in one step', () => {
@@ -4453,5 +4765,124 @@ describe('App settings dialog', () => {
       loadSpy.mockRestore();
       urlSpy.mockRestore();
     }
+  });
+});
+
+describe('Texture import category dropdown', () => {
+  it('shows saved categories before typing, filters them, and accepts a new name', () => {
+    const h = makeAppHarness(new Scene());
+    Object.assign(h.app as unknown as Record<string, unknown>, {
+      customCategories: ['Brick', 'Walls'],
+      importDialogState: { files: [], sets: [] },
+      activeCategory: 'Textures',
+    });
+    const host = (h.app as unknown as { importDialogHost(): ImportDialogHost }).importDialogHost();
+    const importSetsEl = new FakeElement('div');
+    const importErrorEl = new FakeElement('span');
+    const importFilesInput = new FakeElement('input');
+    importFilesInput.files = [
+      Object.assign(new Blob(['base'], { type: 'image/png' }), { name: 'Stone_BaseColor.png' }),
+    ];
+    host.importSetsEl = importSetsEl as unknown as HTMLElement;
+    host.importErrorEl = importErrorEl as unknown as HTMLElement;
+    host.importFilesInput = importFilesInput as unknown as HTMLInputElement;
+    previewImportDialogFiles(host);
+
+    const findByClass = (el: FakeElement, className: string): FakeElement | undefined => {
+      if (el.className.split(/\s+/).includes(className)) return el;
+      for (const child of el.children) {
+        const found = findByClass(child, className);
+        if (found) return found;
+      }
+      return undefined;
+    };
+    const card = importSetsEl.children[0];
+    const categoryInput = findByClass(card, 'import-category-input')!;
+    const categoryMenu = findByClass(card, 'import-category-menu')!;
+    expect(categoryMenu.classList.contains('hidden')).toBe(true);
+
+    categoryInput.dispatch('focus');
+    expect(categoryMenu.classList.contains('hidden')).toBe(false);
+    expect(categoryMenu.children.map((child) => child.textContent)).toEqual([
+      'Textures',
+      'Brick',
+      'Walls',
+    ]);
+
+    categoryInput.value = 'Br';
+    categoryInput.dispatch('input');
+    expect(host.state.sets[0].category).toBe('Br');
+    expect(categoryMenu.children.map((child) => child.textContent)).toEqual(['Brick']);
+
+    categoryInput.dispatch('focus');
+    categoryMenu.children.find((child) => child.textContent === 'Brick')!.click();
+    expect(categoryInput.value).toBe('Brick');
+    expect(host.state.sets[0].category).toBe('Brick');
+    expect(categoryMenu.classList.contains('hidden')).toBe(true);
+
+    categoryInput.value = 'Concrete';
+    categoryInput.dispatch('input');
+    expect(host.state.sets[0].category).toBe('Concrete');
+    expect(categoryMenu.classList.contains('hidden')).toBe(true);
+  });
+});
+
+describe('Modal dialog keyboard guard', () => {
+  it('blocks tool shortcuts, grid toggling, and undo while a dialog is open', () => {
+    const scene = new Scene();
+    const h = makeAppHarness(scene);
+    const importDialog = new FakeElement('div');
+    Object.assign(h.app as unknown as Record<string, unknown>, { importDialog });
+    const undoSpy = vi.spyOn(h.app, 'undo');
+    const gridSpy = vi.spyOn(h.app, 'setGridSnap').mockImplementation(() => {});
+    const beforeTool = h.app.activeTool.id;
+
+    expect(pressKey(h, 'r')).toBe(false);
+    expect(pressKey(h, 'g')).toBe(false);
+    expect(pressKey(h, ' ')).toBe(false);
+    expect(pressKey(h, 'z', { ctrlKey: true })).toBe(false);
+    expect(h.app.activeTool.id).toBe(beforeTool);
+    expect(h.app.gridSnap).toBe(false);
+    expect(gridSpy).not.toHaveBeenCalled();
+    expect(undoSpy).not.toHaveBeenCalled();
+
+    importDialog.classList.add('hidden');
+    pressKey(h, 'g');
+    expect(gridSpy).toHaveBeenCalledWith(true);
+  });
+
+  it('focuses the file input when the texture import dialog opens', () => {
+    const importDialog = new FakeElement('div');
+    importDialog.classList.add('hidden');
+    const importFilesInput = new FakeElement('input');
+    const focus = vi.fn();
+    (importFilesInput as unknown as { focus: () => void }).focus = focus;
+    const importSetsEl = new FakeElement('div');
+    const importErrorEl = new FakeElement('span');
+    const host: ImportDialogHost = {
+      importDialog: importDialog as unknown as HTMLElement,
+      importFilesInput: importFilesInput as unknown as HTMLInputElement,
+      importSetsEl: importSetsEl as unknown as HTMLElement,
+      importErrorEl: importErrorEl as unknown as HTMLElement,
+      palette: new TexturePalette(),
+      unitSystem: 'imperial',
+      defaultTileWidth: 24,
+      defaultTileHeight: 24,
+      state: { files: [], sets: [] },
+      activeCategory: 'Textures',
+      setActiveCategory() {},
+      setActiveMaterialId() {},
+      ensureCustomCategory: (raw) => raw,
+      persistTextureEntry() {},
+      categories: () => ['Textures'],
+      updateTexturePaletteUI() {},
+      rebuild() {},
+      setTexturePanelOpen() {},
+    };
+
+    showImportDialog(host);
+
+    expect(importDialog.classList.contains('hidden')).toBe(false);
+    expect(focus).toHaveBeenCalledTimes(1);
   });
 });

@@ -1136,6 +1136,21 @@ describe('bevel on hollow cups', () => {
     }
   });
 
+  it('leaves a cup unchanged when a multi-edge bevel fails as a group', () => {
+    const spec = CUP_SPEC;
+    const m = makeCup(spec);
+    const parts = cupParts(m, spec);
+    const edges = loopEdges(parts.outerQuads[0].loops);
+    const before = m.serialize();
+    expect(edges).toHaveLength(4);
+    // Each edge works alone at this size, but the four together do not.
+    for (const edge of edges) {
+      expect(bevelEdges(makeCup(spec), [edge], 5)).toBe(true);
+    }
+    expect(bevelEdges(m, edges, 5)).toBe(false);
+    expect(m.serialize()).toBe(before);
+  });
+
   it('keeps smooth shading and small distances on thin-walled cups', () => {
     const smoothSpec: CupSpec = { sides: 12, outer: 30, inner: 18, height: 70, floor: 15, smooth: true };
     const baselineFolds = smoothFoldEdges(makeCup(smoothSpec));

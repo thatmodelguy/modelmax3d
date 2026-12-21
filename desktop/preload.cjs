@@ -15,6 +15,7 @@ const channels = {
   deleteTexture: 'modelmax:delete-texture',
   requestSaveBeforeClose: 'modelmax:request-save-before-close',
   saveBeforeCloseResult: 'modelmax:save-before-close-result',
+  menuAction: 'modelmax:menu-action',
 };
 
 function cleanIpcError(error) {
@@ -60,6 +61,13 @@ contextBridge.exposeInMainWorld('modelmaxDesktop', {
   loadTextureLibrary: () => invoke(channels.loadTextures),
   saveTexture: (request) => invoke(channels.saveTexture, request),
   deleteTexture: (id) => invoke(channels.deleteTexture, id),
+  onMenuAction: (callback) => {
+    ipcRenderer.removeAllListeners(channels.menuAction);
+    ipcRenderer.on(channels.menuAction, (_event, action, filePath) => {
+      if (typeof callback !== 'function') return;
+      callback(action, typeof filePath === 'string' ? filePath : undefined);
+    });
+  },
   onSaveBeforeClose: (callback) => {
     ipcRenderer.removeAllListeners(channels.requestSaveBeforeClose);
     ipcRenderer.on(channels.requestSaveBeforeClose, () => {

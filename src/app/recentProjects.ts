@@ -1,3 +1,6 @@
+// Pure recent-project helpers for the browser app.
+// Keep in sync with desktop/recentProjects.cjs (used by Electron main).
+
 export const RECENT_PROJECTS_KEY = 'modelmax3d.recentProjects';
 export const MAX_RECENT_PROJECTS = 8;
 
@@ -6,10 +9,10 @@ function recentKey(filePath: string): string {
 }
 
 /** Clean a stored recent-project list: strings only, newest first, no duplicates. */
-export function parseRecentProjects(raw: string | null): string[] {
+export function parseRecentProjects(raw: string | null | undefined): string[] {
   if (!raw) return [];
   try {
-    const parsed = JSON.parse(raw) as unknown;
+    const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     const result: string[] = [];
     const seen = new Set<string>();
@@ -34,10 +37,7 @@ export function addRecentProject(list: readonly string[], filePath: string): str
   const trimmed = filePath.trim();
   if (!trimmed) return [...list];
   const key = recentKey(trimmed);
-  return [trimmed, ...list.filter((item) => recentKey(item) !== key)].slice(
-    0,
-    MAX_RECENT_PROJECTS,
-  );
+  return [trimmed, ...list.filter((item) => recentKey(item) !== key)].slice(0, MAX_RECENT_PROJECTS);
 }
 
 /** Drop a project path from the recent list. */
@@ -46,7 +46,7 @@ export function removeRecentProject(list: readonly string[], filePath: string): 
   return list.filter((item) => recentKey(item) !== key);
 }
 
-/** Short file name shown in the recent-project menu. */
+/** Short file name shown in the Open Recent submenu. */
 export function recentProjectLabel(filePath: string): string {
   return filePath.split(/[\\/]/).pop() || filePath;
 }
