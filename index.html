@@ -153,6 +153,12 @@
             <path d="m4 17 5.5-5.5 4 4 2.5-2.5 4 4" />
           </svg>
         </button>
+        <button type="button" data-tool="text" data-tooltip="Text" aria-label="Text">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4.5 19 10 5h4l5.5 14" />
+            <path d="M6.8 14h10.4" />
+          </svg>
+        </button>
       </nav>
 
       <header id="toolbar">
@@ -700,6 +706,46 @@
           <div class="modal-actions">
             <button type="button" id="exportCancel">Cancel</button>
             <button type="button" id="exportConfirm" class="primary">Export</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="textDialog" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Create text">
+        <div class="modal-card modal-medium">
+          <div class="modal-head">
+            <strong>Text</strong>
+            <button type="button" id="textClose" title="Close" aria-label="Close">&times;</button>
+          </div>
+          <label class="edit-field text-value-field">Text
+            <input id="textValue" type="text" autocomplete="off" placeholder="Type the text to create" />
+          </label>
+          <div class="text-font-row">
+            <label class="edit-field">Font
+              <select id="textFont" aria-label="Text font"></select>
+            </label>
+            <button type="button" id="textLoadFontBtn" title="Load a font file from this computer">Load Font File...</button>
+            <input id="textFontFile" class="hidden" type="file" accept=".ttf,.otf,.woff,.woff2,font/ttf,font/otf,font/woff,font/woff2" />
+          </div>
+          <div id="textFontStatus" class="text-font-status" aria-live="polite"></div>
+          <div class="text-settings-row">
+            <label class="edit-field"><span>Height (<span id="textHeightUnit">in</span>)</span>
+              <input id="textHeight" type="number" min="0.01" step="any" />
+            </label>
+            <label class="edit-field">Type
+              <select id="textStyle">
+                <option value="flat">Flat plane</option>
+                <option value="3d">3D (extruded)</option>
+              </select>
+            </label>
+            <label class="edit-field" id="textDepthField"><span>Depth (<span id="textDepthUnit">in</span>)</span>
+              <input id="textDepth" type="number" min="0.01" step="any" />
+            </label>
+          </div>
+          <p class="import-help">The text is placed at the origin on the ground plane as an editable group. Use Move, Rotate, or Scale afterward.</p>
+          <div id="textError" class="texture-error"></div>
+          <div class="modal-actions">
+            <button type="button" id="textCancel">Cancel</button>
+            <button type="button" id="textConfirm" class="primary">Create Text</button>
           </div>
         </div>
       </div>

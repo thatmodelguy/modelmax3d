@@ -1,7 +1,8 @@
 :root {
   --axis-size: clamp(56px, min(9vw, 14vh), 112px);
   --chrome-right: calc(22px + var(--axis-size));
-  --rail-btn: clamp(22px, calc((100vh - 150px) / 18), 40px);
+  /* Size the rail for 21 tools plus gaps, padding, and the bottom margin. */
+  --rail-btn: clamp(22px, calc((100vh - 148px) / 22), 40px);
   --rail-width: calc(var(--rail-btn) + 2 * clamp(3px, 0.55vh, 5px) + 2px);
   --chrome-left: calc(12px + var(--rail-width) + 8px);
   --groups-top: 68px;
@@ -1255,6 +1256,91 @@ body.texture-panel-open #statusbar {
   width: min(420px, 100%);
 }
 
+.text-value-field {
+  margin-top: 10px;
+}
+
+.text-font-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.text-font-row .edit-field {
+  flex: 1;
+  min-width: 0;
+}
+
+.text-font-row select,
+.text-settings-row select {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 5px 7px;
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  background: #ffffff;
+  color: #0f172a;
+  font: inherit;
+  user-select: text;
+}
+
+.text-font-row button {
+  padding: 5px 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #334155;
+  font: inherit;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.text-font-row button:hover {
+  background: #f1f5f9;
+}
+
+.text-font-status {
+  min-height: 16px;
+  margin-top: 4px;
+  color: #64748b;
+  font-size: 11px;
+}
+
+.text-settings-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.text-settings-row .edit-field {
+  flex: 1;
+  min-width: 0;
+}
+
+.text-settings-row input {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+body.dark .text-font-row select,
+body.dark .text-settings-row select,
+body.dark .text-font-row button {
+  background: #0f172a;
+  border-color: #475569;
+  color: #f1f5f9;
+}
+
+body.dark .text-font-row button:hover {
+  background: #334155;
+}
+
+body.dark .text-font-status {
+  color: #94a3b8;
+}
+
 .modal-medium {
   width: min(560px, 100%);
 }
@@ -1917,15 +2003,16 @@ body.dark .settings-row label {
   }
 }
 
-@media (max-height: 480px) {
+@media (max-height: 590px) {
   :root {
     --rail-width: calc(var(--rail-btn) + 2 * clamp(3px, 0.55vh, 5px) + 16px);
   }
 
   #toolButtons {
-    overflow-y: auto;
+    overflow: hidden auto;
     overscroll-behavior: contain;
     scrollbar-width: thin;
+    scrollbar-color: rgba(100, 116, 139, 0.45) transparent;
   }
 }
 

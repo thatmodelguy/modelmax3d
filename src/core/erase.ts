@@ -1,9 +1,76 @@
-import { edgeKey, Model } from './model';
+import type { Vector3 } from 'three';
+import { distPointToSegment2D, edgeKey, Model, to2D, type Face } from './model';
+import { ModelIndex, pointOnFace, type FaceInfo } from './indexing';
 import { coplanarSameFacing, mergeCoplanarFaces } from './merge';
 
 export interface EraseTargets {
   faces?: Iterable<number>;
   edges?: Iterable<[number, number]>;
+}
+
+function collinearThrough(a: Vector3, b: Vector3, c: Vector3): boolean {
+  const x1 = b.x - a.x;
+  const y1 = b.y - a.y;
+  const z1 = b.z - a.z;
+  const x2 = c.x - b.x;
+  const y2 = c.y - b.y;
+  const z2 = c.z - b.z;
+  const l1 = Math.hypot(x1, y1, z1);
+  const l2 = Math.hypot(x2, y2, z2);
+  if (l1 < 1e-9 || l2 < 1e-9) return false;
+  const cx = y1 * z2 - z1 * y2;
+  const cy = z1 * x2 - x1 * z2;
+  const cz = x1 * y2 - y1 * x2;
+  const cross = Math.hypot(cx, cy, cz);
+  return cross <= 1e-5 * l1 * l2 && x1 * x2 + y1 * y2 + z1 * z2 > 0;
+}
+
+/** True when the edge is a straight sub-segment of a longer side of the face. */
+function edgeContinuesStraight(model: Model, face: Face, a: number, b: number): boolean {
+  const key = edgeKey(a, b);
+  for (const loop of face.loops) {
+    const n = loop.length;
+    for (let i = 0; i < n; i++) {
+      const u = loop[i];
+      const v = loop[(i + 1) % n];
+      if (edgeKey(u, v) !== key) continue;
+      const prev = loop[(i - 1 + n) % n];
+      const next = loop[(i + 2) % n];
+      if (collinearThrough(model.position(prev), model.position(u), model.position(v))) return true;
+      if (collinearThrough(model.position(u), model.position(v), model.position(next))) return true;
+    }
+  }
+  return false;
+}
+
+function pointInsideFace(info: FaceInfo, p: Vector3): boolean {
+  if (!pointOnFace(info, p, 0.01)) return false;
+  const p2 = to2D(info.frame, p);
+  for (const loop of info.loops2D) {
+    for (let i = 0; i < loop.length; i++) {
+      if (distPointToSegment2D(p2, loop[i], loop[(i + 1) % loop.length]) <= 0.01) return false;
+    }
+  }
+  return true;
+}
+
+function hasCoplanarNeighbor(model: Model, face: Face): boolean {
+  const keys = new Set<string>();
+  for (const loop of face.loops) {
+    for (let i = 0; i < loop.length; i++) {
+      keys.add(edgeKey(loop[i], loop[(i + 1) % loop.length]));
+    }
+  }
+  for (const other of model.faces.values()) {
+    if (other.id === face.id) continue;
+    if (!coplanarSameFacing(model, face, other)) continue;
+    for (const loop of other.loops) {
+      for (let i = 0; i < loop.length; i++) {
+        if (keys.has(edgeKey(loop[i], loop[(i + 1) % loop.length]))) return true;
+      }
+    }
+  }
+  return false;
 }
 
 function collectEdgeFaces(model: Model): Map<string, number[]> {
@@ -31,9 +98,10 @@ function collectEdgeFaces(model: Model): Map<string, number[]> {
  * - An edge shared by coplanar, same-facing faces removes that seam and merges
  *   each coplanar group into one face. This also handles an intersection edge
  *   shared by split faces on two different surfaces.
- * - Any remaining single face that uses an erased edge is removed. If only one
- *   removed face used another edge, that edge stays as a loose edge; shared
- *   edges are cleaned up.
+ * - Any remaining single face that uses an erased edge is removed, unless that
+ *   edge is only part of a longer straight side of the face. If only one
+ *   removed face used another edge, that edge stays as a loose edge, unless an
+ *   endpoint lies inside a remaining face; shared edges are cleaned up.
  * - A clicked face is removed on its own.
  * - Faces that can no longer exist are removed whole; unused vertices are pruned.
  */
@@ -52,7 +120,7 @@ export function eraseGeometry(model: Model, targets: EraseTargets): void {
   const doomed = new Set<number>(explicitFaces);
   const healing: number[][] = [];
 
-  for (const key of edges.keys()) {
+  for (const [key, edgeEnds] of edges) {
     const incident = edgeFaces.get(key) ?? [];
     if (incident.length === 0) continue;
     if (incident.some((id) => explicitFaces.has(id))) {
@@ -74,9 +142,23 @@ export function eraseGeometry(model: Model, targets: EraseTargets): void {
       if (group) group.push(id);
       else coplanarGroups.push([id]);
     }
+    const hasHealing = coplanarGroups.some((group) => group.length >= 2);
     for (const group of coplanarGroups) {
       if (group.length >= 2) healing.push(group);
-      else for (const id of group) doomed.add(id);
+      else {
+        for (const id of group) {
+          const face = model.faces.get(id);
+          if (!face) continue;
+          if (
+            hasHealing ||
+            edgeContinuesStraight(model, face, edgeEnds[0], edgeEnds[1]) ||
+            hasCoplanarNeighbor(model, face)
+          ) {
+            continue;
+          }
+          doomed.add(id);
+        }
+      }
     }
   }
 
@@ -156,9 +238,15 @@ export function eraseGeometry(model: Model, targets: EraseTargets): void {
       }
     }
   }
+  const faceInfos = keepEdges.size > 0 ? [...new ModelIndex(model).faces.values()] : [];
   for (const [key, [a, b]] of keepEdges) {
     if (usedKeys.has(key) || edges.has(key)) continue;
     if (!model.vertices.has(a) || !model.vertices.has(b)) continue;
+    const pa = model.position(a);
+    const pb = model.position(b);
+    if (faceInfos.some((info) => pointInsideFace(info, pa) || pointInsideFace(info, pb))) {
+      continue;
+    }
     model.addLooseEdge(a, b);
   }
   if (edges.size > 0) {

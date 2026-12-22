@@ -115,6 +115,8 @@ import {
   isImagePlaneOrientation,
   type ImagePlaneOrientation,
 } from './core/imagePlane';
+import { FALLBACK_TEXT_FONTS, queryLocalFontFamilies } from './core/textFonts';
+import { buildTextModelFromRaster, rasterizeTextForGeometry } from './core/textRaster';
 import {
   WINDOW_MATERIALS,
   WINDOW_NUMERIC_KEYS,
@@ -146,6 +148,7 @@ import { ScaleFigureTool } from './tools/scaleFigure';
 import { ScaleTool } from './tools/scale';
 import { SelectTool } from './tools/select';
 import { TapeMeasureTool } from './tools/tape';
+import { TextTool } from './tools/text';
 import { TextureTool } from './tools/texture';
 import type { Tool } from './tools/types';
 import { WindowTool } from './tools/window';
@@ -690,6 +693,27 @@ export class App {
   private readonly imageOpacityInput: HTMLInputElement;
   private readonly imageOpacityValueEl: HTMLElement;
   private readonly imageCutoutInput: HTMLInputElement;
+  private readonly textDialog: HTMLElement;
+  private readonly textValueInput: HTMLInputElement;
+  private readonly textFontInput: HTMLSelectElement;
+  private readonly textFontFileInput: HTMLInputElement;
+  private readonly textFontStatusEl: HTMLElement;
+  private readonly textHeightInput: HTMLInputElement;
+  private readonly textHeightUnitEl: HTMLElement;
+  private readonly textStyleInput: HTMLSelectElement;
+  private readonly textDepthField: HTMLElement;
+  private readonly textDepthInput: HTMLInputElement;
+  private readonly textDepthUnitEl: HTMLElement;
+  private readonly textErrorEl: HTMLElement;
+  private textFontFamily = 'Arial';
+  private textFonts: string[] = [...FALLBACK_TEXT_FONTS];
+  private loadedTextFonts: string[] = [];
+  private textFontListStatus = '';
+  private textFontsLoaded = false;
+  private textFontsLoading = false;
+  private textHeight = 12;
+  private textDepth = 2;
+  private textReturnTool: string | null = null;
   private readonly newProjectBtn: HTMLButtonElement;
   private readonly openProjectBtn: HTMLButtonElement;
   private recentProjects: string[] = parseRecentProjects(readStored(RECENT_PROJECTS_KEY));
@@ -960,6 +984,18 @@ export class App {
     this.imageOpacityInput = document.getElementById('imageOpacity') as HTMLInputElement;
     this.imageOpacityValueEl = document.getElementById('imageOpacityValue')!;
     this.imageCutoutInput = document.getElementById('imageCutout') as HTMLInputElement;
+    this.textDialog = document.getElementById('textDialog')!;
+    this.textValueInput = document.getElementById('textValue') as HTMLInputElement;
+    this.textFontInput = document.getElementById('textFont') as HTMLSelectElement;
+    this.textFontFileInput = document.getElementById('textFontFile') as HTMLInputElement;
+    this.textFontStatusEl = document.getElementById('textFontStatus')!;
+    this.textHeightInput = document.getElementById('textHeight') as HTMLInputElement;
+    this.textHeightUnitEl = document.getElementById('textHeightUnit')!;
+    this.textStyleInput = document.getElementById('textStyle') as HTMLSelectElement;
+    this.textDepthField = document.getElementById('textDepthField')!;
+    this.textDepthInput = document.getElementById('textDepth') as HTMLInputElement;
+    this.textDepthUnitEl = document.getElementById('textDepthUnit')!;
+    this.textErrorEl = document.getElementById('textError')!;
     this.newProjectBtn = document.getElementById('newProjectBtn') as HTMLButtonElement;
     this.openProjectBtn = document.getElementById('openProjectBtn') as HTMLButtonElement;
     this.openProjectInput = document.getElementById('openProjectInput') as HTMLInputElement;
@@ -1034,6 +1070,7 @@ export class App {
       scale: new ScaleTool(),
       paint: new PaintTool(),
       image: new ImageTool(),
+      text: new TextTool(),
       texture: new TextureTool(),
       paste: new PasteTool(),
       scaleFigure: new ScaleFigureTool(),
@@ -1150,7 +1187,8 @@ export class App {
     // Toolbar.
     for (const btn of this.toolButtons) {
       btn.addEventListener('click', () => {
-        if (btn.dataset.tool === 'image') this.selectImageTool();
+        if (btn.dataset.tool === 'text') this.openTextDialog();
+        else if (btn.dataset.tool === 'image') this.selectImageTool();
         else this.setTool(btn.dataset.tool!);
         btn.blur();
       });
@@ -1279,6 +1317,32 @@ export class App {
       this.updateImagePreview();
     });
     this.imageOpacityInput.addEventListener('input', () => this.updateImageOpacityLabel());
+    document.getElementById('textClose')!.addEventListener('click', () => this.closeTextDialog());
+    document.getElementById('textCancel')!.addEventListener('click', () => this.closeTextDialog());
+    document.getElementById('textConfirm')!.addEventListener('click', () => this.confirmTextDialog());
+    this.textDialog.addEventListener('keydown', (e) => {
+      const target = e.target as HTMLInputElement | null;
+      if (e.key === 'Enter' && target?.tagName === 'INPUT' && target.type !== 'file') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.confirmTextDialog();
+      }
+    });
+    this.textFontInput.addEventListener('change', () => {
+      this.textFontFamily = this.textFontInput.value || 'Arial';
+    });
+    document.getElementById('textLoadFontBtn')!.addEventListener('click', () => {
+      this.textFontFileInput.value = '';
+      this.textFontFileInput.click();
+    });
+    this.textFontFileInput.addEventListener('change', () => {
+      const file = this.textFontFileInput.files?.[0];
+      this.textFontFileInput.value = '';
+      if (file) void this.loadTextFontFile(file);
+    });
+    this.textStyleInput.addEventListener('change', () => {
+      this.textDepthField.classList.toggle('hidden', this.textStyleInput.value !== '3d');
+    });
     document.getElementById('textureEditClose')!.addEventListener('click', () => this.closeTextureEdit());
     document.getElementById('textureEditCancel')!.addEventListener('click', () => this.closeTextureEdit());
     document.getElementById('textureEditSave')!.addEventListener('click', () => this.saveTextureEdit());
@@ -5509,6 +5573,205 @@ export class App {
     if (this.activeTool.id === 'image') this.setTool('select');
   }
 
+  /* ------------------------------ Text ------------------------------- */
+
+  /** Open the text dialog and load fonts from this computer when available. */
+  openTextDialog(): void {
+    if (!this.textDialog) return;
+    if (this.scene.activeGroup.isLocked) {
+      this.flash('This group is locked. Unlock it in the Groups panel.');
+      return;
+    }
+    if (this.activeTool.id !== 'text') {
+      this.textReturnTool = this.activeTool.id;
+      this.setTool('text');
+    }
+    this.textErrorEl.textContent = '';
+    const unit: LengthUnit = this.unitSystem === 'metric' ? 'cm' : 'in';
+    const suffix = lengthUnitSuffix(unit);
+    this.textHeightUnitEl.textContent = suffix;
+    this.textDepthUnitEl.textContent = suffix;
+    this.textHeightInput.value = formatDisplayLength(this.textHeight, unit, 4);
+    this.textDepthInput.value = formatDisplayLength(this.textDepth, unit, 4);
+    this.textDepthField.classList.toggle('hidden', this.textStyleInput.value !== '3d');
+    this.textDialog.classList.remove('hidden');
+    this.textFontStatusEl.textContent = this.textFontListStatus;
+    this.populateTextFontOptions();
+    if (!this.textFontsLoaded) void this.loadTextFonts();
+    this.textValueInput.focus();
+    this.textValueInput.select();
+  }
+
+  /** Close the text dialog and return to the tool that was active before it opened. */
+  closeTextDialog(restoreTool = true): void {
+    if (!this.textDialog) return;
+    this.textDialog.classList.add('hidden');
+    this.textErrorEl.textContent = '';
+    this.textFontFileInput.value = '';
+    const previous = this.textReturnTool;
+    this.textReturnTool = null;
+    if (!restoreTool) return;
+    if (this.activeTool.id === 'text') {
+      const target = previous && previous !== 'text' && this.tools[previous] ? previous : 'select';
+      this.setTool(target);
+    }
+  }
+
+  private populateTextFontOptions(): void {
+    const select = this.textFontInput;
+    if (!select) return;
+    const families = new Set<string>(this.textFonts.length > 0 ? this.textFonts : FALLBACK_TEXT_FONTS);
+    for (const family of this.loadedTextFonts) families.add(family);
+    families.add(this.textFontFamily || 'Arial');
+    const sorted = [...families].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+    if (typeof document.createElement === 'function') {
+      select.replaceChildren();
+      for (const family of sorted) {
+        const option = document.createElement('option');
+        option.value = family;
+        option.textContent = family;
+        select.appendChild(option);
+      }
+    }
+    select.value = this.textFontFamily || 'Arial';
+  }
+
+  private setTextFontListStatus(message: string): void {
+    this.textFontListStatus = message;
+    this.textFontStatusEl.textContent = message;
+  }
+
+  private async loadTextFonts(): Promise<void> {
+    if (this.textFontsLoading) return;
+    this.textFontsLoading = true;
+    this.setTextFontListStatus('Loading fonts from this computer...');
+    try {
+      const request = queryLocalFontFamilies();
+      if (!request) {
+        this.textFonts = [...FALLBACK_TEXT_FONTS];
+        this.textFontsLoaded = true;
+        this.setTextFontListStatus(
+          'Font list is not available here. Showing common fonts; use Load Font File to add a font from this computer.',
+        );
+        return;
+      }
+      const families = await request;
+      this.textFonts = families.length > 0 ? families : [...FALLBACK_TEXT_FONTS];
+      this.textFontsLoaded = true;
+      this.setTextFontListStatus(
+        families.length > 0
+          ? `${families.length} fonts found on this computer.`
+          : 'No fonts were found. Showing common fonts; use Load Font File to add one.',
+      );
+    } catch {
+      this.textFonts = [...FALLBACK_TEXT_FONTS];
+      this.textFontsLoaded = false;
+      this.setTextFontListStatus(
+        'Could not list all fonts. Showing common fonts; use Load Font File to add one from this computer.',
+      );
+    } finally {
+      this.textFontsLoading = false;
+      this.populateTextFontOptions();
+    }
+  }
+
+  private async loadTextFontFile(file: File): Promise<void> {
+    this.textErrorEl.textContent = '';
+    if (typeof FontFace === 'undefined' || !document.fonts) {
+      this.textErrorEl.textContent = 'Font file loading is not available here.';
+      return;
+    }
+    const baseName = file.name.replace(/\.[^.]+$/, '').trim() || 'Custom Font';
+    const used = new Set(
+      [...this.textFonts, ...this.loadedTextFonts, this.textFontFamily].map((name) =>
+        name.toLocaleLowerCase(),
+      ),
+    );
+    let family = baseName;
+    let suffix = 2;
+    while (used.has(family.toLocaleLowerCase())) {
+      family = `${baseName} (${suffix++})`;
+    }
+    try {
+      const data = await file.arrayBuffer();
+      const face = new FontFace(family, data);
+      await face.load();
+      document.fonts.add(face);
+      this.loadedTextFonts.push(family);
+      this.textFontFamily = family;
+      this.populateTextFontOptions();
+      this.textFontInput.value = family;
+      this.textFontStatusEl.textContent = `Loaded font "${family}".`;
+    } catch {
+      this.textErrorEl.textContent =
+        'Could not load that font file. Choose a TTF, OTF, WOFF, or WOFF2 font.';
+    }
+  }
+
+  private confirmTextDialog(): void {
+    if (!this.textDialog || this.textDialog.classList.contains('hidden')) return;
+    this.textErrorEl.textContent = '';
+    const text = this.textValueInput.value.replace(/\r\n?/g, '\n').trim();
+    if (!text) {
+      this.textErrorEl.textContent = 'Type the text to create.';
+      this.textValueInput.focus();
+      return;
+    }
+    if (this.scene.activeGroup.isLocked) {
+      this.textErrorEl.textContent = 'This group is locked. Unlock it in the Groups panel.';
+      return;
+    }
+    const unit: LengthUnit = this.unitSystem === 'metric' ? 'cm' : 'in';
+    const height = fromDisplayLength(this.textHeightInput.valueAsNumber, unit);
+    if (!Number.isFinite(height) || height <= 0) {
+      this.textErrorEl.textContent = 'Enter a height greater than zero.';
+      this.textHeightInput.focus();
+      return;
+    }
+    const mode = this.textStyleInput.value === '3d' ? '3d' : 'flat';
+    let depth = 0;
+    if (mode === '3d') {
+      depth = fromDisplayLength(this.textDepthInput.valueAsNumber, unit);
+      if (!Number.isFinite(depth) || depth <= 0) {
+        this.textErrorEl.textContent = 'Enter a depth greater than zero.';
+        this.textDepthInput.focus();
+        return;
+      }
+    }
+    const fontFamily = (this.textFontInput.value || this.textFontFamily || 'Arial').trim();
+    const raster = rasterizeTextForGeometry(text, fontFamily);
+    if (!raster) {
+      this.textErrorEl.textContent = 'Could not create outlines for that text.';
+      return;
+    }
+    const model = buildTextModelFromRaster(raster, { height, mode, depth });
+    if (model.faces.size === 0) {
+      this.textErrorEl.textContent = 'Could not create geometry for that text.';
+      return;
+    }
+    const compact = text.replace(/\s+/g, ' ');
+    const baseName = compact.length > 32 ? `${compact.slice(0, 32)}...` : compact;
+    const groupName = `Text: ${baseName}`;
+    let placedId: number | null = null;
+    const changed = this.commitScene('Create Text', (scene) => {
+      const node = scene.addGroup(scene.activeGroup, groupName);
+      node.definition.mesh = model;
+      node.localTransform = new Matrix4();
+      placedId = node.id;
+    });
+    if (!changed || placedId === null) {
+      this.textErrorEl.textContent = 'Could not create the text.';
+      return;
+    }
+    this.textFontFamily = fontFamily;
+    this.textHeight = height;
+    if (mode === '3d') this.textDepth = depth;
+    this.closeTextDialog(false);
+    this.setTool('select');
+    this.selectGroupNode(placedId);
+    this.showHint(`Created "${groupName}" as an editable group. Use Move, Rotate, or Scale to place it.`);
+  }
+
   updatePastePreview(): void {
     const clip = this.clipboard;
     if (!clip || this.activeTool.id !== 'paste') return;
@@ -5939,6 +6202,7 @@ export class App {
       this.replaceDialog,
       this.settingsDialog,
       this.exportDialog,
+      this.textDialog,
     ];
     for (const dialog of dialogs) {
       if (dialog && !dialog.classList.contains('hidden')) return dialog;
@@ -5986,6 +6250,11 @@ export class App {
   private onKeyDown(e: KeyboardEvent): void {
     const modalDialog = this.openModalDialog();
     if (modalDialog) {
+      if (modalDialog === this.textDialog && e.key === 'Escape') {
+        e.preventDefault();
+        this.closeTextDialog();
+        return;
+      }
       if (e.key === 'Tab') this.trapModalFocus(e, modalDialog);
       return;
     }

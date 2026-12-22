@@ -20,6 +20,67 @@ function makeBox(w = 24, d = 36, h = 48): Model {
   return m;
 }
 
+function makeOverlappingBoxes(heightB: number): Model {
+  const m = new Model();
+  const a = addBox(m, V(0, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 20, 20, 10);
+  const b = addBox(m, V(10, 5, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 20, 10, heightB);
+  m.prune();
+  expect(intersectFaces(m, [...a, ...b])).toBe(true);
+  return m;
+}
+
+const nearCoord = (a: number, b: number) => Math.abs(a - b) < 1e-6;
+type EdgeTest = (pa: Vector3, pb: Vector3) => boolean;
+
+function flatSeam(z: number, test: (pa: Vector3, pb: Vector3) => boolean): EdgeTest {
+  return (pa, pb) => nearCoord(pa.z, z) && nearCoord(pb.z, z) && test(pa, pb);
+}
+
+const bottomSeamTests: EdgeTest[] = [
+  flatSeam(0, (pa, pb) => nearCoord(pa.x, 10) && nearCoord(pb.x, 10) &&
+    nearCoord(Math.min(pa.y, pb.y), 5) && nearCoord(Math.max(pa.y, pb.y), 15)),
+  flatSeam(0, (pa, pb) => nearCoord(pa.y, 5) && nearCoord(pb.y, 5) &&
+    nearCoord(Math.min(pa.x, pb.x), 10) && nearCoord(Math.max(pa.x, pb.x), 20)),
+  flatSeam(0, (pa, pb) => nearCoord(pa.y, 15) && nearCoord(pb.y, 15) &&
+    nearCoord(Math.min(pa.x, pb.x), 10) && nearCoord(Math.max(pa.x, pb.x), 20)),
+  flatSeam(0, (pa, pb) => nearCoord(pa.x, 20) && nearCoord(pb.x, 20) &&
+    nearCoord(Math.min(pa.y, pb.y), 5) && nearCoord(Math.max(pa.y, pb.y), 15)),
+];
+
+const sameHeightTopSeams: EdgeTest[] = [
+  flatSeam(10, (pa, pb) => nearCoord(pa.x, 10) && nearCoord(pb.x, 10) &&
+    nearCoord(Math.min(pa.y, pb.y), 5) && nearCoord(Math.max(pa.y, pb.y), 15)),
+  flatSeam(10, (pa, pb) => nearCoord(pa.x, 20) && nearCoord(pb.x, 20) &&
+    nearCoord(Math.min(pa.y, pb.y), 5) && nearCoord(Math.max(pa.y, pb.y), 15)),
+  flatSeam(10, (pa, pb) => nearCoord(pa.y, 5) && nearCoord(pb.y, 5) &&
+    nearCoord(Math.min(pa.x, pb.x), 10) && nearCoord(Math.max(pa.x, pb.x), 20)),
+  flatSeam(10, (pa, pb) => nearCoord(pa.y, 15) && nearCoord(pb.y, 15) &&
+    nearCoord(Math.min(pa.x, pb.x), 10) && nearCoord(Math.max(pa.x, pb.x), 20)),
+];
+
+const differentHeightTopSeams: EdgeTest[] = [
+  flatSeam(10, (pa, pb) => nearCoord(pa.x, 10) && nearCoord(pb.x, 10) &&
+    nearCoord(Math.min(pa.y, pb.y), 5) && nearCoord(Math.max(pa.y, pb.y), 15)),
+  flatSeam(10, (pa, pb) => nearCoord(pa.y, 5) && nearCoord(pb.y, 5) &&
+    nearCoord(Math.min(pa.x, pb.x), 10) && nearCoord(Math.max(pa.x, pb.x), 20)),
+  flatSeam(10, (pa, pb) => nearCoord(pa.y, 15) && nearCoord(pb.y, 15) &&
+    nearCoord(Math.min(pa.x, pb.x), 10) && nearCoord(Math.max(pa.x, pb.x), 20)),
+];
+
+const sideSeamTests: EdgeTest[] = [
+  (pa, pb) => nearCoord(pa.x, 20) && nearCoord(pb.x, 20) && nearCoord(pa.y, 5) && nearCoord(pb.y, 5) &&
+    nearCoord(Math.min(pa.z, pb.z), 0) && nearCoord(Math.max(pa.z, pb.z), 10),
+  (pa, pb) => nearCoord(pa.x, 20) && nearCoord(pb.x, 20) && nearCoord(pa.y, 15) && nearCoord(pb.y, 15) &&
+    nearCoord(Math.min(pa.z, pb.z), 0) && nearCoord(Math.max(pa.z, pb.z), 10),
+];
+
+function eraseEdgesIfPresent(model: Model, tests: EdgeTest[]): void {
+  for (const test of tests) {
+    const edge = new ModelIndex(model).edgeList.find((e) => test(model.position(e.a), model.position(e.b)));
+    if (edge) eraseGeometry(model, { edges: [[edge.a, edge.b]] });
+  }
+}
+
 function addRect(m: Model, ids: number[]): number {
   return m.addFace([ids]);
 }
@@ -210,6 +271,217 @@ describe('erase geometry', () => {
     expect(faceArea(m, boxSide[0].id)).toBeCloseTo(200, 4);
     expect(facesAtY(5, -1)).toHaveLength(1);
     expect(facesAtY(15, 1)).toHaveLength(1);
+  });
+
+  it('keeps the merged front face when a side seam is erased before a top line', () => {
+    const m = new Model();
+    const a = addBox(m, V(0, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 20, 20, 10);
+    const b = addBox(m, V(10, 5, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 20, 10, 10);
+    m.prune();
+    expect(intersectFaces(m, [...a, ...b])).toBe(true);
+    const near = (x: number, y: number) => Math.abs(x - y) < 1e-6;
+    const findEdge = (test: (pa: Vector3, pb: Vector3) => boolean) => {
+      const edge = new ModelIndex(m).edgeList.find((e) => test(m.position(e.a), m.position(e.b)));
+      expect(edge).toBeDefined();
+      return edge!;
+    };
+    const sideSeam = findEdge((pa, pb) =>
+      near(pa.x, 20) && near(pb.x, 20) && near(pa.y, 5) && near(pb.y, 5) &&
+      near(Math.min(pa.z, pb.z), 0) && near(Math.max(pa.z, pb.z), 10),
+    );
+    eraseGeometry(m, { edges: [[sideSeam.a, sideSeam.b]] });
+
+    const topLine = findEdge((pa, pb) =>
+      near(pa.y, 5) && near(pb.y, 5) && near(pa.z, 10) && near(pb.z, 10) &&
+      near(Math.min(pa.x, pb.x), 10) && near(Math.max(pa.x, pb.x), 20),
+    );
+    eraseGeometry(m, { edges: [[topLine.a, topLine.b]] });
+
+    const frontFaces = [...m.faces.values()].filter(
+      (f) =>
+        m.faceNormal(f).y < -0.99 &&
+        f.loops.every((loop) => loop.every((id) => near(m.position(id).y, 5))),
+    );
+    expect(frontFaces).toHaveLength(1);
+    expect(faceArea(m, frontFaces[0].id)).toBeCloseTo(200, 4);
+    const frontXs = frontFaces[0].loops.flat().map((id) => m.position(id).x);
+    expect(Math.min(...frontXs)).toBeCloseTo(10, 4);
+    expect(Math.max(...frontXs)).toBeCloseTo(30, 4);
+
+    const topAreas = [...m.faces.values()]
+      .filter(
+        (f) =>
+          m.faceNormal(f).z > 0.99 &&
+          f.loops.every((loop) => loop.every((id) => near(m.position(id).z, 10))),
+      )
+      .map((f) => faceArea(m, f.id))
+      .sort((x, y) => x - y);
+    expect(topAreas).toHaveLength(2);
+    expect(topAreas[0]).toBeCloseTo(100, 4);
+    expect(topAreas[1]).toBeCloseTo(400, 4);
+  });
+
+  it('erasing same-height top seams one at a time leaves no hidden loose edges', () => {
+    const m = new Model();
+    const a = addBox(m, V(0, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 20, 20, 10);
+    const b = addBox(m, V(10, 5, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 20, 10, 10);
+    m.prune();
+    expect(intersectFaces(m, [...a, ...b])).toBe(true);
+    const near = (x: number, y: number) => Math.abs(x - y) < 1e-6;
+    const eraseEdge = (test: (pa: Vector3, pb: Vector3) => boolean) => {
+      const edge = new ModelIndex(m).edgeList.find((e) => test(m.position(e.a), m.position(e.b)));
+      expect(edge).toBeDefined();
+      eraseGeometry(m, { edges: [[edge!.a, edge!.b]] });
+    };
+    // Use the preview order: top x=10, top x=20, top y=5, top y=15.
+    eraseEdge((pa, pb) =>
+      near(pa.x, 10) && near(pb.x, 10) && near(pa.z, 10) && near(pb.z, 10) &&
+      near(Math.min(pa.y, pb.y), 5) && near(Math.max(pa.y, pb.y), 15),
+    );
+    eraseEdge((pa, pb) =>
+      near(pa.x, 20) && near(pb.x, 20) && near(pa.z, 10) && near(pb.z, 10) &&
+      near(Math.min(pa.y, pb.y), 5) && near(Math.max(pa.y, pb.y), 15),
+    );
+    eraseEdge((pa, pb) =>
+      near(pa.y, 5) && near(pb.y, 5) && near(pa.z, 10) && near(pb.z, 10) &&
+      near(Math.min(pa.x, pb.x), 10) && near(Math.max(pa.x, pb.x), 20),
+    );
+    eraseEdge((pa, pb) =>
+      near(pa.y, 15) && near(pb.y, 15) && near(pa.z, 10) && near(pb.z, 10) &&
+      near(Math.min(pa.x, pb.x), 10) && near(Math.max(pa.x, pb.x), 20),
+    );
+
+    expect(m.looseEdges).toHaveLength(0);
+    expect(m.faces.size).toBe(17);
+    const facesInPlane = (
+      normalTest: (n: Vector3) => boolean,
+      axis: 0 | 1 | 2,
+      value: number,
+    ) =>
+      [...m.faces.values()].filter((f) => {
+        const n = m.faceNormal(f);
+        return normalTest(n) && f.loops.every((loop) =>
+          loop.every((id) => {
+            const p = m.position(id);
+            return near(axis === 0 ? p.x : axis === 1 ? p.y : p.z, value);
+          }),
+        );
+      });
+    const areaOf = (faces: Face[]) => faces.reduce((sum, f) => sum + faceArea(m, f.id), 0);
+
+    const top = facesInPlane((n) => n.z > 0.99, 2, 10);
+    expect(top).toHaveLength(1);
+    expect(faceArea(m, top[0].id)).toBeCloseTo(500, 4);
+    expect(areaOf(facesInPlane((n) => n.y < -0.99, 1, 5))).toBeCloseTo(200, 4);
+    expect(areaOf(facesInPlane((n) => n.y > 0.99, 1, 15))).toBeCloseTo(200, 4);
+    expect(areaOf(facesInPlane((n) => n.x > 0.99, 0, 20))).toBeCloseTo(200, 4);
+  });
+
+  it('erases bottom and side intersection lines without losing visible faces or leaving loose edges', () => {
+    const near = nearCoord;
+    for (const heightB of [20, 10]) {
+      const sideSeams = heightB === 10 ? sideSeamTests : [...sideSeamTests, ...differentHeightTopSeams];
+      for (const sideFirst of [false, true]) {
+        const m = makeOverlappingBoxes(heightB);
+        const seams = sideFirst ? [...sideSeams, ...bottomSeamTests] : [...bottomSeamTests, ...sideSeams];
+        eraseEdgesIfPresent(m, seams);
+
+        expect(m.looseEdges).toHaveLength(0);
+        const planeArea = (axis: 0 | 1 | 2, sign: number, value: number) =>
+          [...m.faces.values()]
+            .filter((f) => {
+              const n = m.faceNormal(f);
+              const comp = axis === 0 ? n.x : axis === 1 ? n.y : n.z;
+              if (comp * sign < 0.99) return false;
+              return f.loops.every((loop) => loop.every((id) => {
+                const p = m.position(id);
+                return near(axis === 0 ? p.x : axis === 1 ? p.y : p.z, value);
+              }));
+            })
+            .reduce((sum, f) => sum + faceArea(m, f.id), 0);
+        const totalArea = [...m.faces.values()].reduce((sum, f) => sum + faceArea(m, f.id), 0);
+
+        if (heightB === 10) {
+          expect(m.faces.size).toBe(13);
+          expect(totalArea).toBeCloseTo(2500, 4);
+          expect(planeArea(2, 1, 10)).toBeCloseTo(600, 4);
+          expect(planeArea(2, -1, 0)).toBeCloseTo(500, 4);
+          expect(planeArea(0, 1, 20)).toBeCloseTo(200, 4);
+          expect(planeArea(1, -1, 5)).toBeCloseTo(200, 4);
+          expect(planeArea(1, 1, 15)).toBeCloseTo(200, 4);
+          expect(planeArea(0, -1, 0)).toBeCloseTo(200, 4);
+          expect(planeArea(1, -1, 0)).toBeCloseTo(200, 4);
+          expect(planeArea(1, 1, 20)).toBeCloseTo(200, 4);
+          expect(planeArea(0, 1, 30)).toBeCloseTo(100, 4);
+        } else {
+          expect(m.faces.size).toBe(11);
+          expect(totalArea).toBeCloseTo(3100, 4);
+          expect(planeArea(2, 1, 10)).toBeCloseTo(400, 4);
+          expect(planeArea(2, 1, 20)).toBeCloseTo(200, 4);
+          expect(planeArea(2, -1, 0)).toBeCloseTo(500, 4);
+          expect(planeArea(0, 1, 20)).toBeCloseTo(200, 4);
+          expect(planeArea(1, -1, 5)).toBeCloseTo(400, 4);
+          expect(planeArea(1, 1, 15)).toBeCloseTo(400, 4);
+          expect(planeArea(0, -1, 10)).toBeCloseTo(200, 4);
+          expect(planeArea(0, -1, 0)).toBeCloseTo(200, 4);
+          expect(planeArea(1, -1, 0)).toBeCloseTo(200, 4);
+          expect(planeArea(1, 1, 20)).toBeCloseTo(200, 4);
+          expect(planeArea(0, 1, 30)).toBeCloseTo(200, 4);
+        }
+      }
+    }
+  });
+
+  it('erases bottom, top, and side seams in every group order without losing visible faces', () => {
+    const permutations = <T,>(items: T[]): T[][] => {
+      if (items.length <= 1) return [items];
+      return items.flatMap((item, i) =>
+        permutations([...items.slice(0, i), ...items.slice(i + 1)]).map((rest) => [item, ...rest]),
+      );
+    };
+    const planeArea = (m: Model, axis: 0 | 1 | 2, sign: number, value: number) =>
+      [...m.faces.values()]
+        .filter((f) => {
+          const n = m.faceNormal(f);
+          const comp = axis === 0 ? n.x : axis === 1 ? n.y : n.z;
+          if (comp * sign < 0.99) return false;
+          return f.loops.every((loop) => loop.every((id) => {
+            const p = m.position(id);
+            return nearCoord(axis === 0 ? p.x : axis === 1 ? p.y : p.z, value);
+          }));
+        })
+        .reduce((sum, f) => sum + faceArea(m, f.id), 0);
+
+    for (const heightB of [20, 10]) {
+      const groups: Record<string, EdgeTest[]> = {
+        bottom: bottomSeamTests,
+        top: heightB === 10 ? sameHeightTopSeams : differentHeightTopSeams,
+        side: sideSeamTests,
+      };
+      for (const order of permutations(['bottom', 'top', 'side'])) {
+        const m = makeOverlappingBoxes(heightB);
+        for (const name of order) eraseEdgesIfPresent(m, groups[name]);
+
+        expect(m.looseEdges).toHaveLength(0);
+        const totalArea = [...m.faces.values()].reduce((sum, f) => sum + faceArea(m, f.id), 0);
+        expect(planeArea(m, 2, -1, 0)).toBeCloseTo(500, 4);
+        expect(planeArea(m, 0, 1, 20)).toBeCloseTo(200, 4);
+        if (heightB === 10) {
+          expect(m.faces.size).toBe(10);
+          expect(totalArea).toBeCloseTo(2400, 4);
+          expect(planeArea(m, 2, 1, 10)).toBeCloseTo(500, 4);
+          expect(planeArea(m, 1, -1, 5)).toBeCloseTo(200, 4);
+          expect(planeArea(m, 1, 1, 15)).toBeCloseTo(200, 4);
+        } else {
+          expect(m.faces.size).toBe(11);
+          expect(totalArea).toBeCloseTo(3100, 4);
+          expect(planeArea(m, 2, 1, 10)).toBeCloseTo(400, 4);
+          expect(planeArea(m, 2, 1, 20)).toBeCloseTo(200, 4);
+          expect(planeArea(m, 1, -1, 5)).toBeCloseTo(400, 4);
+          expect(planeArea(m, 1, 1, 15)).toBeCloseTo(400, 4);
+        }
+      }
+    }
   });
 
   it('merges every split surface when erasing a set of intersection lines together', () => {
