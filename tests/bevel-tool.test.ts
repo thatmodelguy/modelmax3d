@@ -293,8 +293,73 @@ describe('BevelTool preview', () => {
   });
 });
 
+describe('BevelTool on a box edge under a rim face', () => {
+  function makeBoxWithRim(): { m: Model; rimId: number; rimLoops: number[][]; topId: number } {
+    const m = makeBox();
+    const top = [...m.faces.values()].find((f) => m.faceNormal(f).z > 0.99)!;
+    const outer = [
+      m.addVertex(V(-4, -4, 48)),
+      m.addVertex(V(28, -4, 48)),
+      m.addVertex(V(28, 40, 48)),
+      m.addVertex(V(-4, 40, 48)),
+    ];
+    const rimId = m.addFace([outer, [...top.loops[0]].reverse()]);
+    m.prune();
+    return { m, rimId, rimLoops: m.faces.get(rimId)!.loops.map((l) => [...l]), topId: top.id };
+  }
+
+  it('hover-previews and commits a bevel on a box edge shared with the rim face', () => {
+    const { m, rimId, rimLoops } = makeBoxWithRim();
+    const { app, state } = makeToolHarness(m);
+    const tool = new BevelTool();
+    tool.activate();
+    const edge: [number, number] = [
+      [...state.model.vertices.values()].find((v) => Math.hypot(v.x, v.y, v.z - 48) < 1e-4)!.id,
+      [...state.model.vertices.values()].find((v) => Math.hypot(v.x - 24, v.y, v.z - 48) < 1e-4)!.id,
+    ];
+    const mid = state.model.position(edge[0]).add(state.model.position(edge[1])).multiplyScalar(0.5);
+    const screen = projectToScreen(mid, app.view.camera, app.vp);
+    app.mouse.x = screen.x;
+    app.mouse.y = screen.y;
+    tool.onMove(app);
+    expect(state.hoverEdge).not.toBeNull();
+
+    tool.onPointerDown(app);
+    app.mouse.x = screen.x + 4 / dragUnit(tool);
+    const dist = (app.mouse.x - screen.x) * dragUnit(tool);
+    tool.onMove(app);
+    expect(state.ghost).not.toBeNull();
+    tool.onPointerUp(app);
+
+    expect(state.model.faces.size).toBe(8);
+    expect(state.model.faces.get(rimId)!.loops).toEqual(rimLoops);
+    const expected = m.clone();
+    expect(bevelEdges(expected, [edge], dist, { angle: 45, round: false, segments: 6 })).toBe(true);
+    expect(state.model.serialize()).toBe(expected.serialize());
+  });
+
+  it('bevels the selected top face of a rimmed box instead of refusing it', () => {
+    const { m, rimId, rimLoops, topId } = makeBoxWithRim();
+    const { app, state } = makeToolHarness(m);
+    const tool = new BevelTool();
+    tool.activate();
+    state.selection = { faces: [topId], edges: [] };
+    app.mouse.x = 0;
+    app.mouse.y = 0;
+    tool.onPointerDown(app);
+    expect(state.lastFlash).toBeNull();
+    const unit = dragUnit(tool);
+    app.mouse.x = 4 / unit;
+    tool.onMove(app);
+    expect(state.ghost).not.toBeNull();
+    tool.onPointerUp(app);
+    expect(state.model.faces.size).toBe(11);
+    expect(state.model.faces.get(rimId)!.loops).toEqual(rimLoops);
+  });
+});
+
 describe('BevelTool edges without two faces', () => {
-  const unusable = 'Bevel needs edges shared by exactly two faces. Choose an edge or face that has them.';
+  const unusable = 'Bevel needs edges where two faces meet. Choose an edge or face that has them.';
 
   it('tells the user when a selected face has no usable edges', () => {
     const m = new Model();
@@ -318,7 +383,8 @@ describe('BevelTool edges without two faces', () => {
 
   it('tells the user when a hovered edge touches three faces, and keeps the prompt when nothing is hovered', () => {
     const m = makeBox();
-    // A third face on the top-front edge makes that edge unusable for Bevel.
+    // A third face that meets the top-front edge at an angle is not a rim,
+    // so that edge is unusable for Bevel.
     const e0 = [...m.vertices.values()].find((v) => v.x === 0 && v.y === 0 && v.z === 48)!;
     const e1 = [...m.vertices.values()].find((v) => v.x === 24 && v.y === 0 && v.z === 48)!;
     const tip = m.addVertex(V(12, -12, 60));

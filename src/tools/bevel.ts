@@ -1,6 +1,6 @@
 import { Vector3 } from 'three';
 import type { App } from '../app';
-import { bevelEdges, type BevelOptions } from '../core/bevel';
+import { bevelEdges, canBevelEdge, type BevelOptions } from '../core/bevel';
 import { raycastFaces } from '../core/indexing';
 import { rayFromClient, snapLengthToGrid } from '../core/infer';
 import { edgeKey } from '../core/model';
@@ -53,7 +53,7 @@ export class BevelTool extends TransformTool {
     const key = edgeKey(a, b);
     if (seen.has(key)) return;
     const rec = app.index.edges.get(key);
-    if (!rec || rec.faces.length !== 2) return;
+    if (!rec || !canBevelEdge(app.model, a, b)) return;
     seen.add(key);
     out.push([a, b]);
   }
@@ -103,7 +103,7 @@ export class BevelTool extends TransformTool {
     const hasTarget =
       app.selection.faces.length > 0 || app.selection.edges.length > 0 || this.hoverTarget !== null;
     return hasTarget
-      ? 'Bevel needs edges shared by exactly two faces. Choose an edge or face that has them.'
+      ? 'Bevel needs edges where two faces meet. Choose an edge or face that has them.'
       : 'Hover over a face or edge, or select faces or edges with the Select tool first.';
   }
 

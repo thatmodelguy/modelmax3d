@@ -3,7 +3,7 @@ import { Vector3 } from 'three';
 import { ModelIndex } from '../src/core/indexing';
 import { Model, edgeKey, type Face } from '../src/core/model';
 import { addBox, addLooseEdge } from '../src/core/ops';
-import { bevelEdge, bevelEdges } from '../src/core/bevel';
+import { bevelEdge, bevelEdges, canBevelEdge } from '../src/core/bevel';
 
 const V = (x: number, y: number, z: number) => new Vector3(x, y, z);
 
@@ -1173,5 +1173,351 @@ describe('bevel on hollow cups', () => {
       expectValidBevel(m);
       expect(volume(m)).toBeLessThan(before);
     }
+  });
+});
+
+/** Closed box with a flat rim ring around its top, like the demo boxes. */
+function makeBoxWithRim(): {
+  m: Model;
+  rimId: number;
+  rimLoops: number[][];
+  topId: number;
+  topEdges: [number, number][];
+  boxEdges: [number, number][];
+} {
+  const m = makeBox(24, 36, 48);
+  const top = [...m.faces.values()].find((f) => m.faceNormal(f).z > 0.99)!;
+  const hole = [...top.loops[0]].reverse();
+  const outer = [
+    m.addVertex(V(-4, -4, 48)),
+    m.addVertex(V(28, -4, 48)),
+    m.addVertex(V(28, 40, 48)),
+    m.addVertex(V(-4, 40, 48)),
+  ];
+  const rimId = m.addFace([outer, hole]);
+  m.prune();
+  const rimLoops = m.faces.get(rimId)!.loops.map((l) => [...l]);
+  const edgeSet = new Map<string, [number, number]>();
+  for (const f of m.faces.values()) {
+    if (f.id === rimId) continue;
+    for (const loop of f.loops) {
+      for (let i = 0; i < loop.length; i++) {
+        const a = loop[i];
+        const b = loop[(i + 1) % loop.length];
+        edgeSet.set(edgeKey(a, b), [a, b]);
+      }
+    }
+  }
+  const topLoop = top.loops[0];
+  const topEdges = topLoop.map((id, i) => [id, topLoop[(i + 1) % topLoop.length]] as [number, number]);
+  return { m, rimId, rimLoops, topId: top.id, topEdges, boxEdges: [...edgeSet.values()] };
+}
+
+/** The box part of a box-with-rim model, closed again on its own. */
+function boxWithoutRim(m: Model, rimId: number): Model {
+  const sub = m.clone();
+  sub.faces.delete(rimId);
+  sub.prune();
+  return sub;
+}
+
+describe('bevel on a box with a flat rim ring', () => {
+  it('accepts every box edge that the rim shares and refuses rim-only edges', () => {
+    const { m, rimId, boxEdges } = makeBoxWithRim();
+    for (const [a, b] of boxEdges) expect(canBevelEdge(m, a, b)).toBe(true);
+    const rim = m.faces.get(rimId)!;
+    const outer = loopEdges([rim.loops[0]]);
+    for (const [a, b] of outer) {
+      expect(canBevelEdge(m, a, b)).toBe(false);
+      const before = m.serialize();
+      expect(bevelEdges(m, [[a, b]], 2)).toBe(false);
+      expect(m.serialize()).toBe(before);
+    }
+  });
+
+  it('bevels a top edge shared with the rim and leaves the rim ring unchanged', () => {
+    const { m, rimId, rimLoops, topEdges } = makeBoxWithRim();
+    const rimVerts = rimLoops.flat();
+    expect(bevelEdges(m, [topEdges[0]], 4)).toBe(true);
+    expect(m.faces.get(rimId)!.loops).toEqual(rimLoops);
+    for (const id of rimVerts) expect(m.vertices.has(id)).toBe(true);
+    const sub = boxWithoutRim(m, rimId);
+    expectValidBevel(sub);
+    expect(volume(sub)).toBeLessThan(24 * 36 * 48);
+  });
+
+  it('bevels every box edge, flat and round, and keeps the rim ring unchanged', () => {
+    for (const options of [{}, { round: true, segments: 4 }]) {
+      const { m, rimId, rimLoops, boxEdges } = makeBoxWithRim();
+      expect(bevelEdges(m, boxEdges, 2, options)).toBe(true);
+      expect(m.faces.get(rimId)!.loops).toEqual(rimLoops);
+      const sub = boxWithoutRim(m, rimId);
+      expectValidBevel(sub);
+      expect(volume(sub)).toBeGreaterThan(0);
+      expect(volume(sub)).toBeLessThan(24 * 36 * 48);
+    }
+  });
+
+  it('bevels a side face and a top face selected by their loops', () => {
+    const top = makeBoxWithRim();
+    expect(bevelEdges(top.m, top.topEdges, 3)).toBe(true);
+    expectValidBevel(boxWithoutRim(top.m, top.rimId));
+    const side = makeBoxWithRim();
+    const sideFace = [...side.m.faces.values()].find(
+      (f) => f.id !== side.rimId && side.m.faceNormal(f).y < -0.99,
+    )!;
+    expect(bevelEdges(side.m, loopEdges(sideFace.loops), 2)).toBe(true);
+    expect(side.m.faces.get(side.rimId)!.loops).toEqual(side.rimLoops);
+    expectValidBevel(boxWithoutRim(side.m, side.rimId));
+  });
+
+  it('refuses an edge where a third face meets at an angle instead of lying flat', () => {
+    const m = makeBox(24, 36, 48);
+    const e0 = vertexId(m, 0, 0, 48);
+    const e1 = vertexId(m, 24, 0, 48);
+    const tip = m.addVertex(V(12, -12, 60));
+    m.addFace([[e0, e1, tip]]);
+    m.prune();
+    expect(canBevelEdge(m, e0, e1)).toBe(false);
+    const before = m.serialize();
+    expect(bevelEdges(m, [[e0, e1]], 2)).toBe(false);
+    expect(m.serialize()).toBe(before);
+  });
+});
+
+/** Open shell with a top flange, a twisted seam and an open skirt bottom, like demo box 2. */
+function makeRimShell() {
+  const m = new Model();
+  const v = (x: number, y: number, z: number): number => m.addVertex(V(x, y, z));
+  const a = v(0, 0, 0), b = v(24, 0, 0), c = v(24, 36, 0), d = v(0, 36, 0);
+  const e = v(0, 0, 30), f = v(24, 0, 30), g = v(24, 36, 30), h = v(0, 36, 30);
+  const i = v(0, 0, 48), j = v(24, 0, 48), k = v(24, 36, 48), l = v(0, 36, 48);
+  const m0 = v(-12, -12, 30), n = v(36, -12, 30), o = v(36, 48, 30), p = v(-12, 48, 30);
+  const q = v(-12, -12, 48), r = v(36, -12, 48), s = v(36, 48, 48), t = v(-12, 48, 48);
+  const floor = m.addFace([[a, d, c, b]]);
+  const front = m.addFace([[a, b, f, j, i, e]]);
+  const right = m.addFace([[b, c, g, k, j, f]]);
+  const back = m.addFace([[c, d, h, l, k, g]]);
+  const left = m.addFace([[d, a, e, i, l, h]]);
+  const ring = m.addFace([[q, r, s, t], [l, k, j, i]]);
+  const skirtFront = m.addFace([[m0, n, r, q]]);
+  const skirtRight = m.addFace([[n, o, s, r]]);
+  const skirtBack = m.addFace([[o, p, t, s]]);
+  const skirtLeft = m.addFace([[p, m0, q, t]]);
+  m.prune();
+  return {
+    m,
+    ids: { a, b, c, d, e, f, g, h, i, j, k, l, m0, n, o, p, q, r, s, t },
+    faces: { floor, front, right, back, left, ring, skirtFront, skirtRight, skirtBack, skirtLeft },
+  };
+}
+
+/** True when no edge has more than two faces and every face is flat. */
+function shellValid(model: Model): boolean {
+  const idx = new ModelIndex(model);
+  for (const e of idx.edgeList) {
+    if (e.faces.length < 1 || e.faces.length > 2) return false;
+  }
+  return allFacesPlanar(model) && volume(model) > 0;
+}
+
+/** Vertex-point key of a face, to find the same face after a bevel. */
+function faceKey(model: Model, face: Face): string {
+  const pts = face.loops.flatMap((loop) =>
+    loop.map((id) => {
+      const p = model.position(id);
+      return [p.x, p.y, p.z].map((x) => Math.round(x * 1000) / 1000).join(',');
+    }),
+  );
+  return pts.sort().join('|');
+}
+
+function hasFaceWithNormal(model: Model, want: Vector3): boolean {
+  for (const f of model.faces.values()) {
+    if (model.faceNormal(f).dot(want) > 0.999) return true;
+  }
+  return false;
+}
+
+describe('bevel on an open shell with a twisted rim flange', () => {
+  it('accepts the rim, wall, floor and skirt edges and refuses the open skirt bottom', () => {
+    const { m, ids } = makeRimShell();
+    const usable: [number, number][] = [
+      [ids.i, ids.j],
+      [ids.j, ids.k],
+      [ids.k, ids.l],
+      [ids.l, ids.i],
+      [ids.b, ids.f],
+      [ids.f, ids.j],
+      [ids.a, ids.b],
+      [ids.q, ids.r],
+      [ids.n, ids.r],
+    ];
+    for (const [a, b] of usable) expect(canBevelEdge(m, a, b)).toBe(true);
+    expect(canBevelEdge(m, ids.m0, ids.n)).toBe(false);
+    const before = m.serialize();
+    expect(bevelEdges(m, [[ids.m0, ids.n]], 2)).toBe(false);
+    expect(m.serialize()).toBe(before);
+  });
+
+  it('bevels a rim hole edge and shows the new face on the top side', () => {
+    const { m, ids, faces } = makeRimShell();
+    const ringBefore = m.faces.get(faces.ring)!.loops.map((l) => [...l]);
+    const outerBefore = ringBefore[0].map((id) => m.position(id).toArray());
+    const skirtKeys = [faces.skirtFront, faces.skirtRight, faces.skirtBack, faces.skirtLeft].map((id) =>
+      faceKey(m, m.faces.get(id)!),
+    );
+    expect(bevelEdges(m, [[ids.j, ids.i]], 4)).toBe(true);
+    expect(shellValid(m)).toBe(true);
+    // The flange keeps its outer loop and faces up; the new chamfer faces up too.
+    const ring = [...m.faces.values()].find((f) => {
+      const outer = f.loops[0];
+      return outer.length === outerBefore.length && outer.every((id, k) => m.position(id).distanceTo(new Vector3().fromArray(outerBefore[k])) < 1e-4);
+    });
+    expect(ring).toBeDefined();
+    expect(m.faceNormal(ring!)).toEqual(expect.objectContaining({}));
+    expect(m.faceNormal(ring!).z).toBeGreaterThan(0.99);
+    const cove = [...m.faces.values()].find(
+      (f) => m.faceNormal(f).z > 0.5 && m.faceNormal(f).z < 0.99 && m.faceNormal(f).y > 0.5,
+    );
+    expect(cove).toBeDefined();
+    // Untouched skirt faces keep their outward normals and flat shading.
+    for (const key of skirtKeys) {
+      const skirt = [...m.faces.values()].find((f) => faceKey(m, f) === key);
+      expect(skirt).toBeDefined();
+      expect(m.faceNormal(skirt!).z).toBeCloseTo(0, 5);
+    }
+  });
+
+  it('bevels the split vertical corner edges and floor edges', () => {
+    const { m, ids, faces } = makeRimShell();
+    const backKey = faceKey(m, m.faces.get(faces.back)!);
+    const leftKey = faceKey(m, m.faces.get(faces.left)!);
+    const backNormal = m.faceNormal(m.faces.get(faces.back)!).clone();
+    const leftNormal = m.faceNormal(m.faces.get(faces.left)!).clone();
+    expect(
+      bevelEdges(
+        m,
+        [
+          [ids.b, ids.f],
+          [ids.f, ids.j],
+        ],
+        2,
+      ),
+    ).toBe(true);
+    expect(shellValid(m)).toBe(true);
+    const back = [...m.faces.values()].find((f) => faceKey(m, f) === backKey);
+    const left = [...m.faces.values()].find((f) => faceKey(m, f) === leftKey);
+    expect(back).toBeDefined();
+    expect(left).toBeDefined();
+    expect(m.faceNormal(back!).dot(backNormal)).toBeGreaterThan(0.999);
+    expect(m.faceNormal(left!).dot(leftNormal)).toBeGreaterThan(0.999);
+    // The new corner chamfer faces outward, between the front and right walls.
+    const chamfer = [...m.faces.values()].find((f) => {
+      const n = m.faceNormal(f);
+      return n.x > 0.5 && n.y < -0.5 && Math.abs(n.z) < 1e-3;
+    });
+    expect(chamfer).toBeDefined();
+
+    const floorCase = makeRimShell();
+    expect(
+      bevelEdges(
+        floorCase.m,
+        [
+          [floorCase.ids.a, floorCase.ids.b],
+          [floorCase.ids.b, floorCase.ids.c],
+        ],
+        2,
+      ),
+    ).toBe(true);
+    expect(shellValid(floorCase.m)).toBe(true);
+  });
+
+  it('bevels every edge of a wall face, including the rim hole edge', () => {
+    const { m, faces } = makeRimShell();
+    const frontEdges = loopEdges(m.faces.get(faces.front)!.loops);
+    expect(frontEdges).toHaveLength(6);
+    expect(bevelEdges(m, frontEdges, 1.5)).toBe(true);
+    expect(shellValid(m)).toBe(true);
+    expect(hasFaceWithNormal(m, V(0, 0, 1))).toBe(true);
+  });
+
+  it('bevels the flange rim flat and round, and flange outer and skirt edges', () => {
+    for (const options of [{}, { round: true, segments: 4 }]) {
+      const { m, ids } = makeRimShell();
+      const rim = [
+        [ids.i, ids.j],
+        [ids.j, ids.k],
+        [ids.k, ids.l],
+        [ids.l, ids.i],
+      ] as [number, number][];
+      expect(bevelEdges(m, rim, 1.5, options)).toBe(true);
+      expect(shellValid(m)).toBe(true);
+      expect(smoothFoldEdges(m)).toBe(0);
+    }
+    for (const options of [{}, { round: true, segments: 3 }]) {
+      const { m, ids, faces } = makeRimShell();
+      const ringKey = faceKey(m, m.faces.get(faces.ring)!);
+      const edges: [number, number][] = [
+        [ids.q, ids.r],
+        [ids.n, ids.r],
+        [ids.s, ids.t],
+        [ids.p, ids.t],
+      ];
+      expect(bevelEdges(m, edges, 1.5, options)).toBe(true);
+      expect(shellValid(m)).toBe(true);
+      expect(smoothFoldEdges(m)).toBe(0);
+      expect([...m.faces.values()].some((f) => faceKey(m, f) === ringKey)).toBe(false);
+    }
+  });
+
+  it('keeps a flat face that touches the walls only at its corners', () => {
+    // Like the demo membrane between the walls of box 2: no shared edges, but
+    // it uses the wall corner points at mid height.
+    const cases = [
+      (s: ReturnType<typeof makeRimShell>) => [
+        [s.ids.b, s.ids.f],
+        [s.ids.f, s.ids.j],
+      ] as [number, number][],
+      (s: ReturnType<typeof makeRimShell>) => loopEdges(s.m.faces.get(s.faces.front)!.loops),
+    ];
+    for (const pick of cases) {
+      const shell = makeRimShell();
+      shell.m.addFace([[shell.ids.e, shell.ids.f, shell.ids.g, shell.ids.h]]);
+      shell.m.prune();
+      const membrane = [...shell.m.faces.values()].find((f) => f.loops[0].length === 4 && f.loops.length === 1 && f.loops[0].includes(shell.ids.f))!;
+      expect(membrane).toBeDefined();
+      const loops = membrane.loops.map((l) => [...l]);
+      expect(bevelEdges(shell.m, pick(shell), 2)).toBe(true);
+      expect(shell.m.faces.get(membrane.id)!.loops).toEqual(loops);
+      for (const [id, x, y, z] of [
+        [shell.ids.e, 0, 0, 30],
+        [shell.ids.f, 24, 0, 30],
+        [shell.ids.g, 24, 36, 30],
+        [shell.ids.h, 0, 36, 30],
+      ] as [number, number, number, number][]) {
+        const v = shell.m.vertices.get(id);
+        expect(v).toBeDefined();
+        expect(v!.x).toBeCloseTo(x, 5);
+        expect(v!.y).toBeCloseTo(y, 5);
+        expect(v!.z).toBeCloseTo(z, 5);
+      }
+      expect(shellValid(shell.m)).toBe(true);
+    }
+  });
+
+  it('refuses a lone flat face with no neighbours', () => {
+    const m = new Model();
+    const a = m.addVertex(V(0, 0, 24));
+    const b = m.addVertex(V(24, 0, 24));
+    const c = m.addVertex(V(24, 36, 24));
+    const d = m.addVertex(V(0, 36, 24));
+    m.addFace([[a, b, c, d]]);
+    m.prune();
+    for (const [x, y] of [[a, b], [b, c], [c, d], [d, a]] as [number, number][]) {
+      expect(canBevelEdge(m, x, y)).toBe(false);
+      expect(bevelEdges(m, [[x, y]], 2)).toBe(false);
+    }
+    expect(m.faces.size).toBe(1);
   });
 });

@@ -59,22 +59,76 @@ function bevelSettings(options: BevelOptions): BevelSettings | null {
   return { round: false, angle, segments: 6 };
 }
 
+/** True when the two faces walk the edge a-b in opposite directions. */
+function edgeDirectionsOpposite(f1: Face, f2: Face, a: number, b: number): boolean {
+  const walk = (face: Face): number => {
+    for (const loop of face.loops) {
+      for (let i = 0; i < loop.length; i++) {
+        const x = loop[i];
+        const y = loop[(i + 1) % loop.length];
+        if (x === a && y === b) return 1;
+        if (x === b && y === a) return -1;
+      }
+    }
+    return 0;
+  };
+  const d1 = walk(f1);
+  const d2 = walk(f2);
+  return d1 !== 0 && d2 !== 0 && d1 !== d2;
+}
+
+/** True when the edge between f1 and f2 is a convex solid corner. */
+function edgePairConvex(model: Model, f1: Face, f2: Face, a: number, b: number): boolean {
+  const n1 = model.faceNormal(f1);
+  const n2 = model.faceNormal(f2);
+  if (Math.abs(n1.dot(n2)) > 1 - 1e-6) return false;
+  const inward1 = edgeInward(model, f1, a, b);
+  const inward2 = edgeInward(model, f2, a, b);
+  if (!inward1 || !inward2) return false;
+  return n2.dot(inward1) < -EPS && n1.dot(inward2) < -EPS;
+}
+
+/** All faces that use edge a-b. */
+function edgeUsers(model: Model, a: number, b: number): Face[] {
+  const adjacent: Face[] = [];
+  for (const f of model.faces.values()) if (faceUsesEdge(f, a, b)) adjacent.push(f);
+  return adjacent;
+}
+
 /**
  * The two faces next to an edge. The order is stable and independent of face
  * ids: the face normal closest to Z is the angle reference, then Y, then X.
- * Ties fall back to the face id.
+ * Ties fall back to the face id. A flat rim face can share an edge with two
+ * box faces: two of the three faces are coplanar on opposite sides of the
+ * edge, and the corner is between the third face and the coplanar face that
+ * makes a convex edge.
  */
 function adjacentFaces(model: Model, a: number, b: number): [Face, Face] | null {
   if (a === b || !model.vertices.has(a) || !model.vertices.has(b)) return null;
-  const adjacent: Face[] = [];
-  for (const f of model.faces.values()) if (faceUsesEdge(f, a, b)) adjacent.push(f);
-  if (adjacent.length !== 2) return null;
+  const adjacent = edgeUsers(model, a, b);
+  let pair: [Face, Face] | null = null;
+  if (adjacent.length === 2) {
+    pair = [adjacent[0], adjacent[1]];
+  } else if (adjacent.length === 3) {
+    for (let i = 0; i < 3 && !pair; i++) {
+      for (let j = i + 1; j < 3 && !pair; j++) {
+        const f1 = adjacent[i];
+        const f2 = adjacent[j];
+        if (model.faceNormal(f1).dot(model.faceNormal(f2)) < 1 - 1e-6) continue;
+        if (!edgeDirectionsOpposite(f1, f2, a, b)) continue;
+        const other = adjacent[3 - i - j];
+        if (edgePairConvex(model, f1, other, a, b)) pair = [f1, other];
+        else if (edgePairConvex(model, f2, other, a, b)) pair = [f2, other];
+      }
+    }
+  }
+  if (!pair) return null;
   const rank = (face: Face): [number, number, number, number] => {
     const n = model.faceNormal(face);
     return [Math.abs(n.z), Math.abs(n.y), Math.abs(n.x), face.id];
   };
-  const ra = rank(adjacent[0]);
-  const rb = rank(adjacent[1]);
+  const ra = rank(pair[0]);
+  const rb = rank(pair[1]);
   let cmp = 0;
   for (let i = 0; i < 3; i++) {
     if (Math.abs(ra[i] - rb[i]) > 1e-6) {
@@ -83,7 +137,12 @@ function adjacentFaces(model: Model, a: number, b: number): [Face, Face] | null 
     }
   }
   if (cmp === 0) cmp = ra[3] - rb[3];
-  return cmp <= 0 ? [adjacent[0], adjacent[1]] : [adjacent[1], adjacent[0]];
+  return cmp <= 0 ? [pair[0], pair[1]] : [pair[1], pair[0]];
+}
+
+/** True when edge a-b can be beveled: two faces, or a box edge under a flat rim. */
+export function canBevelEdge(model: Model, a: number, b: number): boolean {
+  return adjacentFaces(model, a, b) !== null;
 }
 
 function clampedDot(a: Vector3, b: Vector3): number {
@@ -449,6 +508,8 @@ function bevelGeneralEdges(
   edges: Array<[number, number]>,
   distance: number,
   settings: BevelSettings,
+  restoreOrientation?: ReadonlySet<number>,
+  removeFaceIds?: ReadonlySet<number>,
 ): boolean {
   const plans = new Map<string, GeneralEdgePlan>();
   for (const [a, b] of edges) {
@@ -498,6 +559,11 @@ function bevelGeneralEdges(
   const cornersByFace = new Map<number, Map<number, number>>();
   const faceKind = new Map<number, 'orig' | 'bevel' | 'cap'>();
   const facePlanes = new Map<number, { normal: Vector3; c: number }>();
+  /** Work face for each original face, and work faces of temporary closing caps. */
+  const origWorkIds = new Map<number, number>();
+  const temporaryWorkIds = new Set<number>();
+  /** The two original faces next to each new bevel face. */
+  const bevelOrigins = new Map<number, [number, number]>();
   /** Original vertex for each generated round-profile vertex at an edge end. */
   const profileOwner = new Map<number, number>();
   /** Original edge key for each middle round-profile vertex. */
@@ -575,27 +641,42 @@ function bevelGeneralEdges(
             continue;
           }
           const denom = new Vector3().crossVectors(prev.dir, next.dir).dot(normal);
-          if (Math.abs(denom) < 1e-9) return null;
-          const rhs = new Vector3().subVectors(next.point, prev.point);
-          const t = new Vector3().crossVectors(rhs, next.dir).dot(normal) / denom;
-          if (!Number.isFinite(t)) return null;
-          const corner = prev.point.clone().addScaledVector(prev.dir, t);
-          let inside = true;
-          for (const neighbor of [loop[(k - 1 + n) % n], loop[(k + 1) % n]]) {
-            const d = model.position(neighbor).sub(pv);
-            const len = d.length();
-            if (len < EPS) return null;
-            d.multiplyScalar(1 / len);
-            if (corner.clone().sub(pv).dot(d) > len - 1e-5) inside = false;
+          let corner: Vector3 | null = null;
+          if (Math.abs(denom) >= 1e-9) {
+            const rhs = new Vector3().subVectors(next.point, prev.point);
+            const t = new Vector3().crossVectors(rhs, next.dir).dot(normal) / denom;
+            if (Number.isFinite(t)) corner = prev.point.clone().addScaledVector(prev.dir, t);
           }
-          if (inside && (!squareEnds || prev.selected === next.selected)) {
+          let inside = corner !== null;
+          if (!corner && prev.selected && next.selected) {
+            // Two straight selected edges meet at a split vertex: their offset
+            // lines coincide, so the corner moves with them.
+            const gap = new Vector3().subVectors(next.point, prev.point);
+            const along = gap.dot(prev.dir);
+            gap.addScaledVector(prev.dir, -along);
+            if (gap.length() < 1e-6) {
+              corner = prev.point.clone().addScaledVector(prev.dir, along);
+              inside = true;
+            }
+          }
+          if (corner) {
+            for (const neighbor of [loop[(k - 1 + n) % n], loop[(k + 1) % n]]) {
+              const d = model.position(neighbor).sub(pv);
+              const len = d.length();
+              if (len < EPS) return null;
+              d.multiplyScalar(1 / len);
+              if (corner.clone().sub(pv).dot(d) > len - 1e-5) inside = false;
+            }
+          }
+          if (corner && inside && (!squareEnds || prev.selected === next.selected)) {
             const vid = addVertex(corner);
             ids.push(vid);
             corners.set(loop[k], vid);
             continue;
           }
           // An offset edge on a shallow corner can pass the next vertex, or
-          // cut across the loop. End the cut squarely at this vertex and let
+          // cut across the loop, or meet a straight edge that continues
+          // through this vertex. End the cut squarely at this vertex and let
           // a cap close the small gap.
           if (prev.selected === next.selected) return null;
           const selectedLine = prev.selected ? prev : next;
@@ -626,7 +707,9 @@ function bevelGeneralEdges(
       newLoops.push(built.ids);
     }
     cornersByFace.set(face.id, cornerMap);
-    addWorkFace(newLoops, 'orig', face);
+    const workId = addWorkFace(newLoops, 'orig', face);
+    origWorkIds.set(face.id, workId);
+    if (removeFaceIds?.has(face.id)) temporaryWorkIds.add(workId);
   }
 
   const roundProfile = (
@@ -678,7 +761,8 @@ function bevelGeneralEdges(
         const nrm = newellNormal(pts);
         if (nrm.length() < 1e-9) return false;
         if (nrm.dot(plan.round.normals[i]) < 0) loop = loop.reverse();
-        addWorkFace([loop], 'bevel', null, true);
+        const stripId = addWorkFace([loop], 'bevel', null, true);
+        bevelOrigins.set(stripId, [plan.f1.id, plan.f2.id]);
       }
     } else {
       let loop = [q1a, q1b, q2b, q2a];
@@ -688,6 +772,7 @@ function bevelGeneralEdges(
       const outward = plan.n1.clone().add(plan.n2);
       if (nrm.dot(outward) < 0) loop = loop.reverse();
       const bevelId = addWorkFace([loop], 'bevel');
+      bevelOrigins.set(bevelId, [plan.f1.id, plan.f2.id]);
       const planePts = loop.map((id) => work.position(id));
       const planeRaw = newellNormal(planePts);
       if (planeRaw.length() < 1e-9) return false;
@@ -1631,6 +1716,65 @@ function bevelGeneralEdges(
   }
 
   if (!closedManifold(work)) return false;
+  // Shells with a twisted seam are made consistent for the trim. Restore their
+  // original winding and give new faces the winding of the faces they sit on.
+  if (restoreOrientation && restoreOrientation.size > 0) {
+    const flipped = new Set<number>();
+    for (const [origId, wid] of origWorkIds) {
+      if (temporaryWorkIds.has(wid)) continue;
+      if (restoreOrientation.has(origId)) flipped.add(wid);
+    }
+    const users = new Map<string, number[]>();
+    for (const face of work.faces.values()) {
+      if (temporaryWorkIds.has(face.id)) continue;
+      for (const loop of face.loops) {
+        for (let i = 0; i < loop.length; i++) {
+          const k = edgeKey(loop[i], loop[(i + 1) % loop.length]);
+          const list = users.get(k);
+          if (list) list.push(face.id);
+          else users.set(k, [face.id]);
+        }
+      }
+    }
+    const neighborsOf = (face: Face, kinds: ReadonlyArray<'orig' | 'bevel' | 'cap'>): number[] => {
+      const ids = new Set<number>();
+      for (const loop of face.loops) {
+        for (let i = 0; i < loop.length; i++) {
+          const k = edgeKey(loop[i], loop[(i + 1) % loop.length]);
+          for (const otherId of users.get(k) ?? []) {
+            if (otherId === face.id) continue;
+            const kind = faceKind.get(otherId);
+            if (kind && kinds.includes(kind)) ids.add(otherId);
+          }
+        }
+      }
+      return [...ids];
+    };
+    // A bevel face follows the faces of the edge it replaces. Then caps follow
+    // any flipped face around them, so rim and skirt cuts keep the same side
+    // showing as the faces they belong to.
+    for (const [workId, origin] of bevelOrigins) {
+      if (restoreOrientation.has(origin[0]) || restoreOrientation.has(origin[1])) {
+        flipped.add(workId);
+      }
+    }
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const face of work.faces.values()) {
+        if (faceKind.get(face.id) !== 'cap' || flipped.has(face.id)) continue;
+        if (neighborsOf(face, ['orig', 'bevel', 'cap']).some((id) => flipped.has(id))) {
+          flipped.add(face.id);
+          grew = true;
+        }
+      }
+    }
+    for (const wid of flipped) {
+      const face = work.faces.get(wid);
+      if (face) face.loops = face.loops.map((loop) => [...loop].reverse());
+    }
+  }
+  for (const id of temporaryWorkIds) work.faces.delete(id);
   work.prune();
   replaceModelGeometry(model, work);
   return true;
@@ -2218,6 +2362,7 @@ function buildComponentModel(
   comp: ModelComponent,
   nextVertexId: number,
   nextFaceId: number,
+  skip?: ReadonlySet<number>,
 ): Model {
   const sub = new Model();
   for (const id of comp.vertexIds) {
@@ -2225,6 +2370,7 @@ function buildComponentModel(
     if (v) sub.vertices.set(id, { ...v });
   }
   for (const id of comp.faceIds) {
+    if (skip?.has(id)) continue;
     const f = model.faces.get(id);
     if (!f) continue;
     const copy: Face = { ...f, loops: f.loops.map((l) => [...l]) };
@@ -2234,6 +2380,168 @@ function buildComponentModel(
   sub.nextVertexId = nextVertexId;
   sub.nextFaceId = nextFaceId;
   return sub;
+}
+
+/**
+ * Flat rim faces that share an edge with two box faces in the component. They
+ * are set aside while the box is beveled and joined back unchanged after.
+ */
+function rimFacesOfComponent(model: Model, comp: ModelComponent): Set<number> {
+  const users = new Map<string, { a: number; b: number; faces: number[] }>();
+  for (const id of comp.faceIds) {
+    const f = model.faces.get(id);
+    if (!f) continue;
+    for (const loop of f.loops) {
+      for (let i = 0; i < loop.length; i++) {
+        const a = loop[i];
+        const b = loop[(i + 1) % loop.length];
+        const k = edgeKey(a, b);
+        const rec = users.get(k);
+        if (rec) {
+          if (!rec.faces.includes(id)) rec.faces.push(id);
+        } else {
+          users.set(k, { a, b, faces: [id] });
+        }
+      }
+    }
+  }
+  const rims = new Set<number>();
+  for (const rec of users.values()) {
+    if (rec.faces.length !== 3) continue;
+    const pair = adjacentFaces(model, rec.a, rec.b);
+    if (!pair) continue;
+    for (const id of rec.faces) {
+      if (id !== pair[0].id && id !== pair[1].id) rims.add(id);
+    }
+  }
+  return rims;
+}
+
+/** Faces whose winding must be flipped so every shared edge runs opposite ways. */
+function orientationFlips(model: Model): Set<number> | null {
+  const walks = new Map<string, Array<{ id: number; dir: number }>>();
+  for (const f of model.faces.values()) {
+    for (const loop of f.loops) {
+      for (let i = 0; i < loop.length; i++) {
+        const a = loop[i];
+        const b = loop[(i + 1) % loop.length];
+        const k = edgeKey(a, b);
+        const dir = a < b ? 1 : -1;
+        const list = walks.get(k);
+        if (list) list.push({ id: f.id, dir });
+        else walks.set(k, [{ id: f.id, dir }]);
+      }
+    }
+  }
+  const links = new Map<number, Array<{ other: number; flip: boolean }>>();
+  const link = (x: number, y: number, flip: boolean): void => {
+    let a = links.get(x);
+    if (!a) {
+      a = [];
+      links.set(x, a);
+    }
+    a.push({ other: y, flip });
+    let b = links.get(y);
+    if (!b) {
+      b = [];
+      links.set(y, b);
+    }
+    b.push({ other: x, flip });
+  };
+  for (const list of walks.values()) {
+    if (list.length !== 2 || list[0].id === list[1].id) continue;
+    // Faces that walk the edge the same way need opposite flips.
+    link(list[0].id, list[1].id, list[0].dir === list[1].dir);
+  }
+  const signs = new Map<number, number>();
+  for (const face of model.faces.values()) {
+    if (signs.has(face.id)) continue;
+    signs.set(face.id, 1);
+    const queue = [face.id];
+    while (queue.length > 0) {
+      const cur = queue.pop()!;
+      const sign = signs.get(cur)!;
+      for (const step of links.get(cur) ?? []) {
+        const want = step.flip ? -sign : sign;
+        const have = signs.get(step.other);
+        if (have === undefined) {
+          signs.set(step.other, want);
+          queue.push(step.other);
+        } else if (have !== want) {
+          return null;
+        }
+      }
+    }
+  }
+  const flips = new Set<number>();
+  for (const [id, sign] of signs) if (sign < 0) flips.add(id);
+  return flips;
+}
+
+/** Close each open boundary loop with a temporary flat face; null if a loop is not flat. */
+function closeBoundaryLoops(model: Model): number[] | null {
+  const walks = new Map<string, { u: number; v: number; count: number }>();
+  for (const f of model.faces.values()) {
+    for (const loop of f.loops) {
+      for (let i = 0; i < loop.length; i++) {
+        const u = loop[i];
+        const v = loop[(i + 1) % loop.length];
+        const k = edgeKey(u, v);
+        const rec = walks.get(k);
+        if (rec) rec.count++;
+        else walks.set(k, { u, v, count: 1 });
+      }
+    }
+  }
+  const boundary = [...walks.values()].filter((e) => e.count === 1);
+  const used = new Set<(typeof boundary)[number]>();
+  const caps: number[] = [];
+  for (const start of boundary) {
+    if (used.has(start)) continue;
+    const chain = [start];
+    used.add(start);
+    let cur = start;
+    while (cur.v !== start.u) {
+      const next = boundary.find((e) => !used.has(e) && e.u === cur.v);
+      if (!next || chain.length > boundary.length) return null;
+      chain.push(next);
+      used.add(next);
+      cur = next;
+    }
+    if (chain.length < 3) return null;
+    const loop = chain.map((e) => e.u).reverse();
+    const pts = loop.map((id) => model.position(id));
+    const normal = newellNormal(pts);
+    if (normal.length() < 1e-9) return null;
+    const unit = normal.clone().normalize();
+    const origin = pts[0];
+    if (pts.some((p) => Math.abs(unit.dot(p.clone().sub(origin))) > 1e-3)) return null;
+    if (!isSimpleLoop2D(pts, unit)) return null;
+    caps.push(model.addFace([loop]));
+  }
+  return caps;
+}
+
+/**
+ * General bevel for a shell: make the winding consistent, close open boundary
+ * loops with temporary faces, bevel, then remove the temporary faces and put the
+ * original winding back.
+ */
+function bevelGeneralComponent(
+  model: Model,
+  edges: Array<[number, number]>,
+  distance: number,
+  settings: BevelSettings,
+): boolean {
+  const flips = orientationFlips(model);
+  if (!flips) return false;
+  for (const id of flips) {
+    const face = model.faces.get(id);
+    if (face) face.loops = face.loops.map((loop) => [...loop].reverse());
+  }
+  const caps = closeBoundaryLoops(model);
+  if (!caps) return false;
+  return bevelGeneralEdges(model, edges, distance, settings, flips, new Set(caps));
 }
 
 function mergeComponent(target: Model, source: Model, comp: ModelComponent): void {
@@ -2303,7 +2611,8 @@ export function bevelEdges(
   for (const [ci, groupEdges] of groups) {
     const comp = comps[ci];
     if (!comp) continue;
-    const sub = buildComponentModel(model, comp, combined.nextVertexId, combined.nextFaceId);
+    const rims = rimFacesOfComponent(model, comp);
+    const sub = buildComponentModel(model, comp, combined.nextVertexId, combined.nextFaceId, rims);
     let ok = false;
     const fullSolid = componentFullySelected(sub, groupEdges);
     if (isConvexSolid(sub)) {
@@ -2320,14 +2629,40 @@ export function bevelEdges(
         if (planes.length > 0) ok = bevelConvexEdges(sub, planes);
       }
     } else {
-      ok = bevelGeneralEdges(sub, groupEdges, distance, settings);
+      ok = bevelGeneralComponent(sub, groupEdges, distance, settings);
     }
     if (ok) {
       mergeComponent(combined, sub, comp);
+      // Rejoin the rim faces unchanged, keeping any vertex they still use.
+      for (const id of rims) {
+        const face = model.faces.get(id);
+        if (!face) continue;
+        for (const loop of face.loops) {
+          for (const vid of loop) {
+            const v = model.vertices.get(vid);
+            if (v && !combined.vertices.has(vid)) combined.vertices.set(vid, { ...v });
+          }
+        }
+        const copy: Face = { ...face, loops: face.loops.map((l) => [...l]) };
+        if (face.uvTransform) copy.uvTransform = [...face.uvTransform];
+        combined.faces.set(id, copy);
+      }
       changed = true;
     }
   }
   if (!changed) return false;
+  // A beveled part can drop an original corner vertex that a face outside the
+  // part still uses, such as a flat sheet joined to it only at corners. Keep
+  // those vertices so every face still points at a real vertex.
+  for (const face of combined.faces.values()) {
+    for (const loop of face.loops) {
+      for (const vid of loop) {
+        if (combined.vertices.has(vid)) continue;
+        const v = model.vertices.get(vid);
+        if (v) combined.vertices.set(vid, { ...v });
+      }
+    }
+  }
   replaceModelGeometry(model, combined);
   return true;
 }
