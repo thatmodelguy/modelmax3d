@@ -53,10 +53,7 @@ async function openProjectPath(fs, filePath) {
   return readProjectFile(fs, filePath);
 }
 
-async function saveProjectFile(win, dialog, fs, request) {
-  if (!request || typeof request.text !== 'string') {
-    throw new Error('The save request is not valid.');
-  }
+async function chooseProjectSaveTarget(win, dialog, request) {
   const saveAs = request.saveAs === true;
   const existingPath =
     typeof request.existingPath === 'string' && request.existingPath
@@ -77,8 +74,104 @@ async function saveProjectFile(win, dialog, fs, request) {
     target = result.filePath;
     if (!/\.json$/i.test(target)) target += '.modelmax.json';
   }
+  return target;
+}
+
+async function saveProjectFile(win, dialog, fs, request) {
+  if (!request || typeof request.text !== 'string') {
+    throw new Error('The save request is not valid.');
+  }
+  const target = await chooseProjectSaveTarget(win, dialog, request);
+  if (!target) return null;
   await fs.writeFile(target, request.text, 'utf8');
   return { path: target };
+}
+
+async function writeAll(handle, text) {
+  const data = Buffer.from(text, 'utf8');
+  let offset = 0;
+  while (offset < data.length) {
+    const { bytesWritten } = await handle.write(data, offset, data.length - offset);
+    if (!bytesWritten) throw new Error('Could not write the project file.');
+    offset += bytesWritten;
+  }
+}
+
+/**
+ * Streamed project save sessions. Text chunks go to a temp file next to the
+ * target; the temp file is renamed over the target when the save finishes, so a
+ * failed or cancelled save never damages the existing project file.
+ */
+function createProjectSaveController() {
+  const sessions = new Map();
+  let nextId = 1;
+
+  async function discard(fs, session) {
+    try {
+      await session.handle.close();
+    } catch {
+      // The handle may already be closed.
+    }
+    try {
+      await fs.rm(session.tempPath, { force: true });
+    } catch {
+      // The temp file may not exist.
+    }
+  }
+
+  return {
+    async begin(win, dialog, fs, request) {
+      if (!request || typeof request !== 'object') {
+        throw new Error('The save request is not valid.');
+      }
+      const target = await chooseProjectSaveTarget(win, dialog, request);
+      if (!target) return null;
+      const id = nextId++;
+      const tempPath = `${target}.part-${id}-${Date.now()}`;
+      const handle = await fs.open(tempPath, 'w');
+      sessions.set(id, { target, tempPath, handle });
+      return { id, path: target };
+    },
+    async write(fs, id, chunk) {
+      const session = sessions.get(id);
+      if (!session || typeof chunk !== 'string') {
+        throw new Error('The save session is not valid.');
+      }
+      try {
+        await writeAll(session.handle, chunk);
+      } catch (error) {
+        sessions.delete(id);
+        await discard(fs, session);
+        throw error;
+      }
+    },
+    async finish(fs, id) {
+      const session = sessions.get(id);
+      if (!session) throw new Error('The save session is not valid.');
+      sessions.delete(id);
+      try {
+        await session.handle.close();
+        await fs.rename(session.tempPath, session.target);
+      } catch (error) {
+        await discard(fs, session);
+        throw error;
+      }
+      return { path: session.target };
+    },
+    async cancel(fs, id) {
+      const session = sessions.get(id);
+      if (!session) return;
+      sessions.delete(id);
+      await discard(fs, session);
+    },
+    async cancelAll(fs) {
+      for (const id of [...sessions.keys()]) {
+        const session = sessions.get(id);
+        sessions.delete(id);
+        if (session) await discard(fs, session);
+      }
+    },
+  };
 }
 
 async function saveExportFiles(win, dialog, fs, request) {
@@ -116,4 +209,10 @@ async function saveExportFiles(win, dialog, fs, request) {
   return { path: target, directory, files };
 }
 
-module.exports = { openProjectFile, openProjectPath, saveProjectFile, saveExportFiles };
+module.exports = {
+  openProjectFile,
+  openProjectPath,
+  saveProjectFile,
+  saveExportFiles,
+  createProjectSaveController,
+};

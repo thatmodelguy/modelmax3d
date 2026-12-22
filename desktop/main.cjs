@@ -10,6 +10,7 @@ const {
   openProjectPath,
   saveProjectFile,
   saveExportFiles,
+  createProjectSaveController,
 } = require('./projectHandlers.cjs');
 const { appDataPaths, createAppStorage } = require('./appStorage.cjs');
 const { buildAppMenuTemplate } = require('./appMenu.cjs');
@@ -20,6 +21,8 @@ const CLOSE_SAVE_TIMEOUT_MS = 120000;
 const storagePaths = appDataPaths(app.getPath('documents'));
 app.setPath('userData', storagePaths.profile);
 const storage = createAppStorage(storagePaths, fs);
+
+const projectSaves = createProjectSaveController();
 
 let mainWindow = null;
 let isDirty = false;
@@ -52,6 +55,18 @@ function registerIpc() {
   ipcMain.handle(channels.saveProject, (event, request) =>
     saveProjectFile(senderWindow(event), dialog, fs, request),
   );
+
+  ipcMain.handle(channels.saveProjectBegin, (event, request) =>
+    projectSaves.begin(senderWindow(event), dialog, fs, request),
+  );
+
+  ipcMain.handle(channels.saveProjectWrite, (_event, id, chunk) =>
+    projectSaves.write(fs, id, chunk),
+  );
+
+  ipcMain.handle(channels.saveProjectFinish, (_event, id) => projectSaves.finish(fs, id));
+
+  ipcMain.handle(channels.saveProjectCancel, (_event, id) => projectSaves.cancel(fs, id));
 
   ipcMain.handle(channels.saveExportFiles, (event, request) =>
     saveExportFiles(senderWindow(event), dialog, fs, request),
@@ -158,6 +173,7 @@ function createWindow() {
   setupCloseGuard(win);
   win.on('closed', () => {
     if (mainWindow === win) mainWindow = null;
+    void projectSaves.cancelAll(fs);
   });
 
   const devArg = process.argv.includes('--dev');

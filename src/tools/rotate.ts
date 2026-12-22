@@ -1,12 +1,13 @@
 import { Matrix4, Vector3 } from 'three';
 import type { App } from '../app';
-import { rayPlane } from '../core/indexing';
 import { aroundMatrix, axisVector, parseAngleDegrees, rotateSelection } from '../core/transform';
+import { pointOnAnchor, type PlaneAnchor } from './plane';
 import { TransformTool, trackDrag, type DragState } from './transform-common';
 
 interface RotateState extends DragState {
   pivot: Vector3;
   axis: Vector3;
+  anchor: PlaneAnchor;
   reference: Vector3;
   angle: number;
 }
@@ -20,6 +21,14 @@ function fallbackReference(axis: Vector3): Vector3 {
   const preferred = Math.abs(axis.z) > 0.9 ? new Vector3(1, 0, 0) : new Vector3(0, 0, 1);
   preferred.addScaledVector(axis, -preferred.dot(axis));
   return preferred.lengthSq() > 1e-12 ? preferred.normalize() : new Vector3(1, 0, 0);
+}
+
+/** Rotation plane through the pivot, with the rotation axis as its normal. */
+function rotationAnchor(pivot: Vector3, axis: Vector3): PlaneAnchor {
+  const n = axis.clone().normalize();
+  const u = fallbackReference(n);
+  const v = new Vector3().crossVectors(n, u).normalize();
+  return { point: pivot.clone(), u, v, n, faceId: null };
 }
 
 export class RotateTool extends TransformTool {
@@ -36,16 +45,11 @@ export class RotateTool extends TransformTool {
     this.state = null;
   }
 
-  /** Cursor point on the plane through pivot with the given normal. */
-  private planePoint(app: App, pivot: Vector3, axis: Vector3): Vector3 | null {
-    const hit = rayPlane(app.ray, pivot, axis);
-    return hit ? hit.point : null;
-  }
-
   private updateAngle(app: App, state: RotateState): void {
-    const point = this.planePoint(app, state.pivot, state.axis);
-    if (!point) return;
-    const current = point.sub(state.pivot);
+    const hit = pointOnAnchor(app, state.anchor);
+    if (!hit) return;
+    app.showSnap(hit.snap);
+    const current = hit.point.clone().sub(state.pivot);
     if (current.lengthSq() < 1e-12) return;
     const ref = state.reference;
     const cross = new Vector3().crossVectors(ref, current);
@@ -54,7 +58,10 @@ export class RotateTool extends TransformTool {
 
   onMove(app: App): void {
     const state = this.state;
-    if (!state) return;
+    if (!state) {
+      app.showSnap(app.snap());
+      return;
+    }
     trackDrag(app, state);
     this.updateAngle(app, state);
     this.showPreview(app, state);
@@ -88,8 +95,9 @@ export class RotateTool extends TransformTool {
       const pivot = this.requirePivot(app);
       if (!pivot) return;
       const axis = axisVector(app.rotateAxis);
-      const point = this.planePoint(app, pivot, axis);
-      let reference: Vector3 | null = point ? point.sub(pivot) : null;
+      const anchor = rotationAnchor(pivot, axis);
+      const point = pointOnAnchor(app, anchor);
+      let reference: Vector3 | null = point ? point.point.clone().sub(pivot) : null;
       if (!reference || reference.lengthSq() < 1e-8) reference = fallbackReference(axis);
       this.state = {
         startX: app.mouse.x,
@@ -97,10 +105,12 @@ export class RotateTool extends TransformTool {
         moved: false,
         pivot,
         axis,
+        anchor,
         reference,
         angle: 0,
       };
       this.preview.reset(app);
+      app.hideSnap();
       return;
     }
     const state = this.state;

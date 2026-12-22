@@ -2809,6 +2809,89 @@ describe('App open, save and export', () => {
     expect((h.app as unknown as { currentProjectPath: string | null }).currentProjectPath).toBeNull();
   });
 
+  it('saves a project through the chunked desktop save bridge and cancels on failure', async () => {
+    const scene = new Scene();
+    const box = scene.addGroup(scene.root, 'Box');
+    addCubeMesh(box.mesh, 10);
+    const h = makeAppHarness(scene);
+    h.app.palette.addColor({ kind: 'color', id: 'color-custom', name: 'Custom', color: '#123456' });
+    const chunks: string[] = [];
+    let nextId = 0;
+    const saveProject = vi.fn();
+    const saveProjectBegin = vi.fn(
+      async (_request: {
+        suggestedName: string;
+        existingPath: string | null;
+        saveAs?: boolean;
+      }): Promise<{ id: number; path: string } | null> => {
+        nextId += 1;
+        return { id: nextId, path: 'C:\\Work\\Room.modelmax.json' };
+      },
+    );
+    const saveProjectWrite = vi.fn(async (_id: number, chunk: string) => {
+      chunks.push(chunk);
+    });
+    const saveProjectFinish = vi.fn(async (_id: number) => ({
+      path: 'C:\\Work\\Room.modelmax.json',
+    }));
+    const saveProjectCancel = vi.fn(async (_id: number) => {});
+    const setDirty = vi.fn();
+    const bridge: DesktopBridge = {
+      openProject: vi.fn(),
+      openProjectPath: vi.fn(),
+      saveProject,
+      saveProjectBegin,
+      saveProjectWrite,
+      saveProjectFinish,
+      saveProjectCancel,
+      saveExportFiles: vi.fn(),
+      setDirty,
+      getSetting: vi.fn(() => null),
+      setSetting: vi.fn(),
+      loadTextureLibrary: vi.fn(async () => []),
+      saveTexture: vi.fn(async () => {}),
+      deleteTexture: vi.fn(async () => {}),
+      onSaveBeforeClose: vi.fn(),
+    };
+    (h.app as unknown as { desktop: DesktopBridge }).desktop = bridge;
+    expect(h.app.commit('Add Box', (model) => addCubeMesh(model, 10))).toBe(true);
+
+    expect(await h.app.saveProjectFile()).toBe(true);
+    expect(saveProject).not.toHaveBeenCalled();
+    expect(saveProjectBegin).toHaveBeenCalledWith({
+      suggestedName: 'model.modelmax.json',
+      existingPath: null,
+      saveAs: false,
+    });
+    expect(saveProjectWrite.mock.calls.length).toBeGreaterThan(1);
+    expect(saveProjectWrite.mock.calls[0][0]).toBe(1);
+    expect(saveProjectFinish).toHaveBeenCalledWith(1);
+    expect(saveProjectCancel).not.toHaveBeenCalled();
+    const parsed = parseProjectFile(chunks.join(''));
+    expect(parsed.scene.serialize()).toBe(h.app.scene.serialize());
+    expect(parsed.colors).toEqual([{ id: 'color-custom', name: 'Custom', color: '#123456' }]);
+    expect((h.app as unknown as { currentProjectPath: string | null }).currentProjectPath).toBe(
+      'C:\\Work\\Room.modelmax.json',
+    );
+    expect(h.app.hasUnsavedChanges).toBe(false);
+    expect(setDirty).toHaveBeenLastCalledWith(false);
+    expect(h.hintEl.textContent).toBe('Saved Room.modelmax.json.');
+
+    // Cancelled dialog leaves the project dirty.
+    saveProjectBegin.mockResolvedValueOnce(null);
+    expect(h.app.commit('Add Box 2', (model) => addCubeMesh(model, 8))).toBe(true);
+    expect(await h.app.saveProjectFile(true)).toBe(false);
+    expect(h.hintEl.textContent).toBe('Save cancelled.');
+    expect(h.app.hasUnsavedChanges).toBe(true);
+
+    // A failed write cancels the save session and keeps the project dirty.
+    saveProjectWrite.mockRejectedValueOnce(new Error('Disk full'));
+    expect(await h.app.saveProjectFile()).toBe(false);
+    expect(saveProjectCancel).toHaveBeenCalledWith(2);
+    expect(h.hintEl.textContent).toBe('Could not save the project: Disk full');
+    expect(h.app.hasUnsavedChanges).toBe(true);
+  });
+
   it('saves under a new name without changing the original project on Save As', async () => {
     const scene = new Scene();
     const h = makeAppHarness(scene);
@@ -4824,6 +4907,34 @@ describe('Texture import category dropdown', () => {
     categoryInput.dispatch('input');
     expect(host.state.sets[0].category).toBe('Concrete');
     expect(categoryMenu.classList.contains('hidden')).toBe(true);
+  });
+});
+
+describe('Alignment inference tool coverage', () => {
+  it('uses the alignment snap system for placement and transform tools', () => {
+    const h = makeAppHarness(new Scene());
+    const raw = h.app as unknown as Record<string, unknown>;
+    const active = (): boolean => (raw.inferenceToolActive as () => boolean).call(h.app);
+    raw.activeTool = { id: 'select' };
+    expect(active()).toBe(false);
+    for (const id of [
+      'line',
+      'box',
+      'circle',
+      'arc',
+      'move',
+      'rotate',
+      'scale',
+      'array',
+      'pushpull',
+      'tape',
+      'scaleFigure',
+      'image',
+      'paste',
+    ]) {
+      raw.activeTool = { id };
+      expect(active()).toBe(true);
+    }
   });
 });
 

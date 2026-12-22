@@ -9,6 +9,7 @@ import {
   type Viewport,
 } from './infer';
 import { ModelIndex, raycastFaces } from './indexing';
+import { insertTJunctions } from './tjunction';
 import {
   loopsArea2D,
   loopsToSegs,
@@ -127,93 +128,6 @@ function cleanupFaces(model: Model): void {
       area -= polygonArea3D(loops[i].map((id) => model.position(id)));
     }
     if (area < 1e-4) model.faces.delete(f.id);
-  }
-}
-
-/* -------------------------------------------------------------------------- */
-/* T-junctions                                                                */
-/* -------------------------------------------------------------------------- */
-
-/**
- * Insert candidate vertices that lie strictly inside an edge of a face into that
- * face's loop. Keeps edges shared between faces (manifold welding by vertex id).
- */
-function insertTJunctions(model: Model, candidates: number[]): void {
-  const verts: Array<{ id: number; x: number; y: number; z: number }> = [];
-  const seen = new Set<number>();
-  let cMinX = Infinity;
-  let cMinY = Infinity;
-  let cMinZ = Infinity;
-  let cMaxX = -Infinity;
-  let cMaxY = -Infinity;
-  let cMaxZ = -Infinity;
-  for (const id of candidates) {
-    if (seen.has(id)) continue;
-    seen.add(id);
-    const v = model.vertices.get(id);
-    if (!v) continue;
-    verts.push({ id: v.id, x: v.x, y: v.y, z: v.z });
-    if (v.x < cMinX) cMinX = v.x;
-    if (v.y < cMinY) cMinY = v.y;
-    if (v.z < cMinZ) cMinZ = v.z;
-    if (v.x > cMaxX) cMaxX = v.x;
-    if (v.y > cMaxY) cMaxY = v.y;
-    if (v.z > cMaxZ) cMaxZ = v.z;
-  }
-  if (verts.length === 0) return;
-  const TOL = 1.1e-3;
-  for (const f of model.faces.values()) {
-    const faceVerts = verts;
-    if (faceVerts.length === 0) continue;
-    f.loops = f.loops.map((loop) => {
-      const n = loop.length;
-      if (n < 3) return loop;
-      const inLoop = new Set(loop);
-      const out: number[] = [];
-      for (let i = 0; i < n; i++) {
-        const a = loop[i];
-        const b = loop[(i + 1) % n];
-        out.push(a);
-        const pa = model.vertices.get(a);
-        const pb = model.vertices.get(b);
-        if (!pa || !pb) continue;
-        const dx = pb.x - pa.x;
-        const dy = pb.y - pa.y;
-        const dz = pb.z - pa.z;
-        const len2 = dx * dx + dy * dy + dz * dz;
-        if (len2 < 1e-12) continue;
-        // Skip edges whose bounding box holds no candidate vertex.
-        const eMinX = Math.min(pa.x, pb.x) - TOL;
-        const eMaxX = Math.max(pa.x, pb.x) + TOL;
-        const eMinY = Math.min(pa.y, pb.y) - TOL;
-        const eMaxY = Math.max(pa.y, pb.y) + TOL;
-        const eMinZ = Math.min(pa.z, pb.z) - TOL;
-        const eMaxZ = Math.max(pa.z, pb.z) + TOL;
-        if (eMaxX < cMinX || eMinX > cMaxX || eMaxY < cMinY || eMinY > cMaxY || eMaxZ < cMinZ || eMinZ > cMaxZ) {
-          continue;
-        }
-        const items: Array<{ t: number; id: number }> = [];
-        for (const v of faceVerts) {
-          if (inLoop.has(v.id)) continue;
-          if (v.x < eMinX || v.x > eMaxX || v.y < eMinY || v.y > eMaxY || v.z < eMinZ || v.z > eMaxZ) continue;
-          const rx = v.x - pa.x;
-          const ry = v.y - pa.y;
-          const rz = v.z - pa.z;
-          const t = (rx * dx + ry * dy + rz * dz) / len2;
-          if (t <= 1e-4 || t >= 1 - 1e-4) continue;
-          const px = rx - dx * t;
-          const py = ry - dy * t;
-          const pz = rz - dz * t;
-          if (px * px + py * py + pz * pz > 1e-6) continue;
-          if (items.some((it) => Math.abs(it.t - t) < 1e-6)) continue;
-          items.push({ t, id: v.id });
-        }
-        if (items.length === 0) continue;
-        items.sort((x, y) => x.t - y.t);
-        for (const it of items) out.push(it.id);
-      }
-      return out;
-    });
   }
 }
 
@@ -661,9 +575,15 @@ export function pushPull(
   const createdWalls: number[] = [];
   for (let ei = 0; ei < boundaryEdges.length; ei++) {
     const { a, b } = boundaryEdges[ei];
-    const nonCoplanar = edgeAdj[ei].filter((f) => model.faceNormal(f).dot(n) <= SAME_DOT);
+    const adj = edgeAdj[ei];
+    const nonCoplanar = adj.filter((f) => model.faceNormal(f).dot(n) <= SAME_DOT);
+    // A coplanar same-facing neighbour on this edge must stay flat. Stretching the
+    // other face would fold it up through the neighbour and leave a hollow shell
+    // with back-facing walls (for example the hole of an outward-offset ring).
+    const hasCoplanarSame = nonCoplanar.length < adj.length;
     const canStretch =
       !copy &&
+      !hasCoplanarSame &&
       nonCoplanar.length === 1 &&
       Math.abs(model.faceNormal(nonCoplanar[0]).dot(n)) <= STRETCH_DOT;
     if (canStretch) {

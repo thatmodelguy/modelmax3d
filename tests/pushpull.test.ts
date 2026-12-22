@@ -5,7 +5,8 @@ import { pointSnap, rayFromClient, type SnapResult, type Viewport } from '../src
 import { ModelIndex } from '../src/core/indexing';
 import { Model } from '../src/core/model';
 import { addBox } from '../src/core/ops';
-import { clampPushDistance, snapPushPullDistance } from '../src/core/pushpull';
+import { prepareOffset } from '../src/core/offset';
+import { clampPushDistance, pushPull, snapPushPullDistance } from '../src/core/pushpull';
 import { PushPullTool } from '../src/tools/pushpull';
 
 const V = (x: number, y: number, z: number) => new Vector3(x, y, z);
@@ -485,5 +486,89 @@ describe('PushPullTool geometry snapping', () => {
       exclude,
     );
     expect(midpoint).toBeNull();
+  });
+});
+
+describe('pushPull with an outward-offset ring', () => {
+  it('pulls a ring up with rim walls facing into the hole and keeps the box sides unchanged', () => {
+    const m = makeBox(24, 36, 48);
+    const top = [...m.faces.values()].find((f) => m.faceNormal(f).z > 0.99)!;
+    const prep = prepareOffset(m, new ModelIndex(m), { faces: [top.id], edges: [] });
+    if (!('target' in prep)) throw new Error('target missing');
+    expect(prep.target.apply(m, -6)).toBe(true);
+    m.prune();
+    const ring = [...m.faces.values()].find(
+      (f) => f.id !== top.id && m.faceNormal(f).z > 0.99,
+    )!;
+    expect(ring.loops.map((l) => l.length).sort()).toEqual([4, 4]);
+
+    expect(pushPull(m, ring.id, 12)).toBe(true);
+    m.prune();
+    const index = new ModelIndex(m);
+    const zRange = (id: number): [number, number] => {
+      const zs = index.faces.get(id)!.face.loops.flat().map((v) => m.position(v).z);
+      return [Math.min(...zs), Math.max(...zs)];
+    };
+
+    // The pulled ring is at z = 60 and the original top face stays at z = 48.
+    expect(
+      index.faces.get(ring.id)!.face.loops.flat().every((v) => Math.abs(m.position(v).z - 60) < 1e-6),
+    ).toBe(true);
+    expect(zRange(top.id)).toEqual([48, 48]);
+
+    // The four box side faces keep their height; no face reaches above the ring.
+    const boxSides = [...index.faces.values()].filter((fi) => {
+      if (Math.abs(fi.normal.z) > 0.01) return false;
+      const z = zRange(fi.face.id);
+      return fi.area > 800 && z[0] === 0 && z[1] === 48;
+    });
+    expect(boxSides).toHaveLength(4);
+    for (const fi of index.faces.values()) {
+      if (Math.abs(fi.normal.z) < 0.01) expect(zRange(fi.face.id)[1]).toBeLessThanOrEqual(60 + 1e-6);
+    }
+
+    // Eight rim walls from z = 48 to z = 60: four outer walls and four hole walls.
+    const rimWalls = [...index.faces.values()].filter(
+      (fi) => Math.abs(fi.normal.z) < 0.01 && zRange(fi.face.id)[0] > 47.9,
+    );
+    expect(rimWalls).toHaveLength(8);
+    let holeWalls = 0;
+    for (const fi of rimWalls) {
+      const c = fi.centroid;
+      const onHole =
+        (Math.abs(fi.normal.x) > 0.99 && (Math.abs(c.x) < 1e-4 || Math.abs(c.x - 24) < 1e-4)) ||
+        (Math.abs(fi.normal.y) > 0.99 && (Math.abs(c.y) < 1e-4 || Math.abs(c.y - 36) < 1e-4));
+      if (!onHole) continue;
+      holeWalls++;
+      // Hole walls face the hole centre (12, 18), not the back of the hole.
+      const towardCenter = new Vector3(12 - c.x, 18 - c.y, 0).normalize();
+      expect(fi.normal.dot(towardCenter)).toBeGreaterThan(0.99);
+    }
+    expect(holeWalls).toBe(4);
+  });
+});
+
+describe('PushPullTool hover', () => {
+  it('shows the hover highlight again on the next move after a cancel such as undo', () => {
+    const { app } = mockApp(makeBox(24, 36, 48), false);
+    const tool = new PushPullTool();
+    tool.activate();
+    const top = [...app.index.faces.values()].find((fi) => fi.normal.z > 0.99)!;
+    const calls: Array<number | null> = [];
+    (app.view as unknown as { setHoverFace: (index: ModelIndex, id: number | null) => void }).setHoverFace =
+      (_index, id) => calls.push(id);
+
+    const screen = V(12, 18, 48).project(app.localCamera);
+    app.mouse.x = (screen.x * 0.5 + 0.5) * 800;
+    app.mouse.y = (-screen.y * 0.5 + 0.5) * 600;
+    rayFromClient(app.mouse.x, app.mouse.y, app.localCamera, app.vp, app.ray);
+    tool.onMove(app);
+    expect(calls).toEqual([top.face.id]);
+
+    tool.onCancel(app);
+    expect(calls[calls.length - 1]).toBeNull();
+
+    tool.onMove(app);
+    expect(calls[calls.length - 1]).toBe(top.face.id);
   });
 });

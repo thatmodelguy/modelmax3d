@@ -23,10 +23,7 @@ export class PaintTool implements Tool {
   }
 
   onMove(app: App): void {
-    if (
-      !this.painting &&
-      (app.selectedGroupId !== null || app.pickChildGroup(app.mouse.x, app.mouse.y))
-    ) {
+    if (!this.painting && app.pickChildGroup(app.mouse.x, app.mouse.y)) {
       app.view.setHoverFace(app.index, null);
       return;
     }
@@ -43,13 +40,13 @@ export class PaintTool implements Tool {
         : app.selectedGroupId !== null
           ? [app.selectedGroupId]
           : [];
-    if (selectedGroupIds.length > 0) {
-      app.paintGroups(selectedGroupIds, materialId);
-      return;
-    }
     const child = app.pickChildGroup(app.mouse.x, app.mouse.y);
     if (child) {
-      app.paintGroup(child.id, materialId);
+      // Clicking one of the selected groups paints all selected groups together.
+      // Any other group (or face) is painted by itself, even while a group
+      // selection is still active from an earlier action.
+      if (selectedGroupIds.includes(child.id)) app.paintGroups(selectedGroupIds, materialId);
+      else app.paintGroup(child.id, materialId);
       return;
     }
     const hit = raycastFaces(app.index, app.ray);

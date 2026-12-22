@@ -292,3 +292,53 @@ describe('BevelTool preview', () => {
     expect(state.lastTip).toBeNull();
   });
 });
+
+describe('BevelTool edges without two faces', () => {
+  const unusable = 'Bevel needs edges shared by exactly two faces. Choose an edge or face that has them.';
+
+  it('tells the user when a selected face has no usable edges', () => {
+    const m = new Model();
+    const a = m.addVertex(V(0, 0, 0));
+    const b = m.addVertex(V(24, 0, 0));
+    const c = m.addVertex(V(24, 36, 0));
+    const d = m.addVertex(V(0, 36, 0));
+    const faceId = m.addFace([[a, b, c, d]]);
+    const { app, state } = makeToolHarness(m);
+    const tool = new BevelTool();
+    tool.activate();
+    state.selection = { faces: [faceId], edges: [] };
+
+    tool.onPointerDown(app);
+    expect(state.lastFlash).toBe(unusable);
+
+    tool.onSubmit(app, '4');
+    expect(state.lastFlash).toBe(unusable);
+    expect(state.model.faces.size).toBe(1);
+  });
+
+  it('tells the user when a hovered edge touches three faces, and keeps the prompt when nothing is hovered', () => {
+    const m = makeBox();
+    // A third face on the top-front edge makes that edge unusable for Bevel.
+    const e0 = [...m.vertices.values()].find((v) => v.x === 0 && v.y === 0 && v.z === 48)!;
+    const e1 = [...m.vertices.values()].find((v) => v.x === 24 && v.y === 0 && v.z === 48)!;
+    const tip = m.addVertex(V(12, -12, 60));
+    m.addFace([[e0.id, e1.id, tip]]);
+    const { app, state, setCursor } = makeToolHarness(m);
+    const tool = new BevelTool();
+    tool.activate();
+
+    setCursor(V(12, 0, 48));
+    tool.onMove(app);
+    tool.onSubmit(app, '2');
+    expect(state.lastFlash).toBe(unusable);
+    expect(state.model.faces.size).toBe(7);
+
+    // With nothing hovered or selected, the original prompt stays.
+    setCursor(V(500, 500, 500));
+    tool.onMove(app);
+    tool.onSubmit(app, '2');
+    expect(state.lastFlash).toBe(
+      'Hover over a face or edge, or select faces or edges with the Select tool first.',
+    );
+  });
+});

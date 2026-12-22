@@ -82,7 +82,7 @@ export function loopsArea2D(loops: Pt[][]): number {
   return a;
 }
 
-function sampleRegion2D(outer: Pt[], holes: Pt[][]): Pt | null {
+export function sampleRegion2D(outer: Pt[], holes: Pt[][]): Pt | null {
   if (outer.length < 3) return null;
   const loops = [outer, ...holes];
   let a = 0;

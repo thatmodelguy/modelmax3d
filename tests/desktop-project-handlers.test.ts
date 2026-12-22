@@ -1,12 +1,77 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  createProjectSaveController,
   openProjectFile,
   openProjectPath,
   saveExportFiles,
   saveProjectFile,
   type ProjectFileDialog,
   type ProjectFileFs,
+  type ProjectStreamFs,
 } from '../desktop/projectHandlers.cjs';
+
+function concatBytes(parts: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+function bytesOf(value: string): Uint8Array {
+  return new TextEncoder().encode(value);
+}
+
+function createStreamFs() {
+  const files = new Map<string, Uint8Array[]>();
+  let partialNext = false;
+  let failNext = false;
+  const fs: ProjectStreamFs = {
+    readFile: vi.fn(),
+    writeFile: vi.fn(),
+    open: vi.fn(async (filePath: string) => {
+      files.set(filePath, []);
+      return {
+        write: vi.fn(async (buffer: Uint8Array, offset: number, length: number) => {
+          if (failNext) {
+            failNext = false;
+            throw new Error('Disk full');
+          }
+          const part = buffer.slice(offset, offset + length);
+          const take = partialNext ? Math.max(1, Math.floor(part.length / 2)) : part.length;
+          partialNext = false;
+          files.get(filePath)!.push(part.slice(0, take));
+          return { bytesWritten: take };
+        }),
+        close: vi.fn(async () => {}),
+      };
+    }),
+    rename: vi.fn(async (from: string, to: string) => {
+      const parts = files.get(from);
+      if (!parts) throw new Error(`Missing file: ${from}`);
+      files.set(to, parts);
+      files.delete(from);
+    }),
+    rm: vi.fn(async (filePath: string) => {
+      files.delete(filePath);
+    }),
+  };
+  const text = (filePath: string): string =>
+    new TextDecoder().decode(concatBytes(files.get(filePath) ?? []));
+  return {
+    fs,
+    files,
+    text,
+    setPartialNext: () => {
+      partialNext = true;
+    },
+    setFailNext: () => {
+      failNext = true;
+    },
+  };
+}
 
 function createFs() {
   const files = new Map<string, string>();
@@ -261,6 +326,117 @@ describe('desktop main-process project handlers', () => {
       saveProjectFile('window', dialog, fs, { text: '{}', existingPath: null }),
     ).resolves.toBeNull();
     expect(fs.writeFile).not.toHaveBeenCalled();
+  });
+
+  it('streams project chunks to a temp file and renames it on finish', async () => {
+    const { fs, files, text, setPartialNext } = createStreamFs();
+    const dialog: ProjectFileDialog = {
+      showOpenDialog: vi.fn(),
+      showSaveDialog: vi.fn(async () => ({ canceled: false, filePath: 'C:\\Work\\Room' })),
+    };
+    const saves = createProjectSaveController();
+
+    const started = await saves.begin('window', dialog, fs, {
+      suggestedName: 'Room.modelmax.json',
+      existingPath: null,
+    });
+    expect(started).not.toBeNull();
+    expect(started!.path).toBe('C:\\Work\\Room.modelmax.json');
+    const temp = [...files.keys()][0];
+    expect(temp).not.toBe('C:\\Work\\Room.modelmax.json');
+    expect(temp.startsWith('C:\\Work\\Room.modelmax.json.part-')).toBe(true);
+
+    setPartialNext();
+    await saves.write(fs, started!.id, '{"format":"modelmax3d-project",');
+    await saves.write(fs, started!.id, '"name":"Room"}');
+    expect(text(temp)).toBe('{"format":"modelmax3d-project","name":"Room"}');
+    expect(files.has('C:\\Work\\Room.modelmax.json')).toBe(false);
+
+    await expect(saves.finish(fs, started!.id)).resolves.toEqual({
+      path: 'C:\\Work\\Room.modelmax.json',
+    });
+    expect(files.has(temp)).toBe(false);
+    expect(text('C:\\Work\\Room.modelmax.json')).toBe(
+      '{"format":"modelmax3d-project","name":"Room"}',
+    );
+    expect(dialog.showSaveDialog).toHaveBeenCalledWith(
+      'window',
+      expect.objectContaining({ title: 'Save Project', defaultPath: 'Room.modelmax.json' }),
+    );
+  });
+
+  it('keeps the existing project intact when a streamed save is cancelled', async () => {
+    const { fs, files, text } = createStreamFs();
+    files.set('C:\\Work\\Room.modelmax.json', [bytesOf('original project text')]);
+    const dialog: ProjectFileDialog = { showOpenDialog: vi.fn(), showSaveDialog: vi.fn() };
+    const saves = createProjectSaveController();
+
+    const started = await saves.begin('window', dialog, fs, {
+      existingPath: 'C:\\Work\\Room.modelmax.json',
+    });
+    expect(started).not.toBeNull();
+    const temp = [...files.keys()].find((key) => key !== 'C:\\Work\\Room.modelmax.json')!;
+    await saves.write(fs, started!.id, 'half written');
+    await saves.cancel(fs, started!.id);
+
+    expect(files.has(temp)).toBe(false);
+    expect(fs.rename).not.toHaveBeenCalled();
+    expect(text('C:\\Work\\Room.modelmax.json')).toBe('original project text');
+    await expect(saves.finish(fs, started!.id)).rejects.toThrow('The save session is not valid.');
+  });
+
+  it('removes the temp file and keeps the old project when a streamed write fails', async () => {
+    const { fs, files, text, setFailNext } = createStreamFs();
+    files.set('C:\\Work\\Room.modelmax.json', [bytesOf('original project text')]);
+    const dialog: ProjectFileDialog = { showOpenDialog: vi.fn(), showSaveDialog: vi.fn() };
+    const saves = createProjectSaveController();
+    const started = await saves.begin('window', dialog, fs, {
+      existingPath: 'C:\\Work\\Room.modelmax.json',
+    });
+    const temp = [...files.keys()].find((key) => key !== 'C:\\Work\\Room.modelmax.json')!;
+
+    setFailNext();
+    await expect(saves.write(fs, started!.id, 'chunk')).rejects.toThrow('Disk full');
+    expect(files.has(temp)).toBe(false);
+    expect(fs.rename).not.toHaveBeenCalled();
+    expect(text('C:\\Work\\Room.modelmax.json')).toBe('original project text');
+    await expect(saves.finish(fs, started!.id)).rejects.toThrow('The save session is not valid.');
+    await expect(saves.write(fs, started!.id, 'more')).rejects.toThrow(
+      'The save session is not valid.',
+    );
+  });
+
+  it('returns null for a cancelled streamed save dialog and rejects bad requests', async () => {
+    const { fs } = createStreamFs();
+    const dialog: ProjectFileDialog = {
+      showOpenDialog: vi.fn(),
+      showSaveDialog: vi.fn(async () => ({ canceled: true })),
+    };
+    const saves = createProjectSaveController();
+
+    await expect(
+      saves.begin('window', dialog, fs, { existingPath: null, saveAs: true }),
+    ).resolves.toBeNull();
+    expect(fs.open).not.toHaveBeenCalled();
+    await expect(saves.begin('window', dialog, fs, null as never)).rejects.toThrow(
+      'The save request is not valid.',
+    );
+    await expect(saves.write(fs, 99, 'text')).rejects.toThrow('The save session is not valid.');
+  });
+
+  it('cancels every open streamed save and removes its temp file', async () => {
+    const { fs, files } = createStreamFs();
+    const dialog: ProjectFileDialog = { showOpenDialog: vi.fn(), showSaveDialog: vi.fn() };
+    const saves = createProjectSaveController();
+    const first = await saves.begin('window', dialog, fs, { existingPath: 'C:\\Work\\A.modelmax.json' });
+    const second = await saves.begin('window', dialog, fs, { existingPath: 'C:\\Work\\B.modelmax.json' });
+    await saves.write(fs, first!.id, 'a');
+    await saves.write(fs, second!.id, 'b');
+    expect(files.size).toBe(2);
+
+    await saves.cancelAll(fs);
+    expect(files.size).toBe(0);
+    await expect(saves.finish(fs, first!.id)).rejects.toThrow('The save session is not valid.');
   });
 
   it('reports a file read error from the Open handler', async () => {

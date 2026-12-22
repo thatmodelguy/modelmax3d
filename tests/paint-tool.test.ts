@@ -16,6 +16,7 @@ function makePaintApp() {
     selectedGroupId: null as number | null,
     selectedGroupIds: [] as number[],
     activeMaterialId: 'tex-brick' as string | null,
+    childGroupId: null as number | null,
   };
   const app = {
     index: {},
@@ -37,7 +38,7 @@ function makePaintApp() {
       return state.selectedGroupIds;
     },
     pickChildGroup() {
-      return null;
+      return state.childGroupId === null ? null : { id: state.childGroupId };
     },
     paintFaces(faces: readonly number[], materialId: string | null) {
       state.paintedFaces.push({ faces: [...faces], materialId });
@@ -95,14 +96,41 @@ describe('Paint Bucket selected geometry', () => {
     expect(state.paintedSingle).toEqual([{ faceId: 99, materialId: 'tex-brick' }]);
   });
 
-  it('paints all selected groups together', () => {
+  it('paints all selected groups together when clicking one of them', () => {
     const { app, state } = makePaintApp();
     state.selectionFaces = [];
     state.selectedGroupId = 4;
     state.selectedGroupIds = [3, 4];
+    state.childGroupId = 4;
     const tool = new PaintTool();
 
     tool.onPointerDown(app, pointerEvent());
     expect(state.paintedGroups).toEqual([{ ids: [3, 4], materialId: 'tex-brick' }]);
+  });
+
+  it('paints the clicked group when another group stays selected', () => {
+    const { app, state } = makePaintApp();
+    state.selectionFaces = [];
+    state.selectedGroupId = 4;
+    state.selectedGroupIds = [4];
+    state.childGroupId = 7;
+    const tool = new PaintTool();
+
+    tool.onPointerDown(app, pointerEvent());
+    expect(state.paintedGroups).toEqual([{ ids: [7], materialId: 'tex-brick' }]);
+    expect(state.paintedFaces).toEqual([]);
+  });
+
+  it('paints the clicked face even while a group selection is active', () => {
+    const { app, state } = makePaintApp();
+    state.selectionFaces = [];
+    state.selectedGroupId = 4;
+    state.selectedGroupIds = [4];
+    mocks.raycastFaces.mockReturnValue({ faceId: 42 });
+    const tool = new PaintTool();
+
+    tool.onPointerDown(app, pointerEvent());
+    expect(state.paintedSingle).toEqual([{ faceId: 42, materialId: 'tex-brick' }]);
+    expect(state.paintedGroups).toEqual([]);
   });
 });

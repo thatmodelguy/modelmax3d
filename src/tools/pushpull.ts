@@ -280,6 +280,13 @@ export class PushPullTool implements Tool {
     if (this.drag) {
       this.reset(app);
       this.onMove(app);
+      return;
+    }
+    // Clear the cached hover so the next move shows the highlight again after
+    // an undo or another rebuild cleared the view hover.
+    if (this.hoverFaceId !== null) {
+      this.hoverFaceId = null;
+      app.view.setHoverFace(app.index, null);
     }
   }
 }

@@ -1,5 +1,11 @@
-import { describe, expect, it } from 'vitest';
-import { Matrix4, Vector3 } from 'three';
+import { describe, expect, it, vi } from 'vitest';
+import { Matrix4, Texture, TextureLoader, Vector3 } from 'three';
+import {
+  PROJECT_SAVE_CHUNK_BYTES,
+  collectProjectPaletteData,
+  projectFileChunks,
+} from '../src/app/projectFiles';
+import { TexturePalette } from '../src/view/textures';
 import { arcPoints } from '../src/core/arc';
 import { addBox } from '../src/core/ops';
 import {
@@ -202,6 +208,54 @@ describe('project files', () => {
     expect(parsed.textures[0].name).toBe('Partial');
     expect(parsed.textures[0].files.baseColor?.data).toBe(firstBytes);
     expect(parsed.textures[0].files.normal).toBeUndefined();
+  });
+
+  it('streams a project file in pieces that match the single-pass file text', async () => {
+    const loadSpy = vi.spyOn(TextureLoader.prototype, 'load').mockReturnValue(new Texture());
+    try {
+      const scene = makeProjectScene();
+      const palette = new TexturePalette();
+      const base = new Uint8Array(PROJECT_SAVE_CHUNK_BYTES + 1001);
+      for (let i = 0; i < base.length; i++) base[i] = (i * 31 + 7) % 256;
+      const normal = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+      palette.addTexture({
+        kind: 'texture',
+        id: 'tex-stream',
+        name: 'Big "Quoted" Texture',
+        category: 'Test',
+        tileWidth: 24,
+        tileHeight: 12,
+        lockTile: false,
+        urls: { baseColor: 'blob:base', normal: 'blob:normal' },
+        files: {
+          baseColor: new Blob([base], { type: 'image/png' }),
+          normal: new Blob([normal], { type: 'image/png' }),
+        },
+        opacity: 0.5,
+        tint: '#AABBCC',
+        cutout: true,
+      });
+      palette.addColor({ kind: 'color', id: 'color-custom', name: 'Custom', color: '#123456', opacity: 0.5 });
+
+      const chunks: string[] = [];
+      for await (const chunk of projectFileChunks(scene, 'Stream "Test"', palette)) chunks.push(chunk);
+      expect(chunks.length).toBeGreaterThan(4);
+      const streamed = chunks.join('');
+      const { textures, colors } = await collectProjectPaletteData(palette);
+      const built = buildProjectFile(scene, 'Stream _Test_', textures, colors);
+      expect(streamed).toBe(built);
+      const expected = parseProjectFile(built);
+
+      const parsed = parseProjectFile(streamed);
+      expect(parsed.name).toBe('Stream _Test_');
+      expect(parsed.scene.serialize()).toBe(expected.scene.serialize());
+      expect(parsed.textures).toEqual(textures);
+      expect(parsed.colors).toEqual(colors);
+      expect([...base64ToBytes(parsed.textures[0].files.baseColor!.data)]).toEqual([...base]);
+      expect([...base64ToBytes(parsed.textures[0].files.normal!.data)]).toEqual([...normal]);
+    } finally {
+      loadSpy.mockRestore();
+    }
   });
 
   it('stores and restores colorized texture tints and drops invalid ones', () => {

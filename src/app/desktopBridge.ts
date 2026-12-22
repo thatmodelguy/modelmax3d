@@ -18,6 +18,16 @@ export interface DesktopSaveRequest {
 export interface DesktopSaveResult {
   path: string;
 }
+export interface DesktopProjectSaveStartRequest {
+  suggestedName: string;
+  existingPath: string | null;
+  saveAs?: boolean;
+}
+
+export interface DesktopProjectSaveStartResult {
+  id: number;
+  path: string;
+}
 
 export interface DesktopExportPayload {
   encoding: 'utf8' | 'base64';
@@ -65,6 +75,11 @@ export interface DesktopBridge {
   openProject(): Promise<DesktopOpenResult | null>;
   openProjectPath(filePath: string): Promise<DesktopOpenResult | null>;
   saveProject(request: DesktopSaveRequest): Promise<DesktopSaveResult | null>;
+  /** Start a streamed project save. Optional: old preloads do not have it. */
+  saveProjectBegin?(request: DesktopProjectSaveStartRequest): Promise<DesktopProjectSaveStartResult | null>;
+  saveProjectWrite?(id: number, chunk: string): Promise<void>;
+  saveProjectFinish?(id: number): Promise<DesktopSaveResult | null>;
+  saveProjectCancel?(id: number): Promise<void>;
   saveExportFiles(request: DesktopExportRequest): Promise<DesktopExportResult | null>;
   setDirty(dirty: boolean): void;
   getSetting(key: string): string | null;

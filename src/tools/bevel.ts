@@ -98,6 +98,15 @@ export class BevelTool extends TransformTool {
     return selected.length > 0 ? selected : this.hoverEdges(app);
   }
 
+  /** Flash text when there is no edge to bevel: nothing targeted, or only edges without two faces. */
+  private emptyMessage(app: App): string {
+    const hasTarget =
+      app.selection.faces.length > 0 || app.selection.edges.length > 0 || this.hoverTarget !== null;
+    return hasTarget
+      ? 'Bevel needs edges shared by exactly two faces. Choose an edge or face that has them.'
+      : 'Hover over a face or edge, or select faces or edges with the Select tool first.';
+  }
+
   private updateHover(app: App): void {
     const edge = pickEdge(app.model, app.index, app.localCamera, app.vp, app.mouse.x, app.mouse.y);
     if (edge) {
@@ -165,7 +174,7 @@ export class BevelTool extends TransformTool {
   onPointerDown(app: App): void {
     const edges = this.targetEdges(app);
     if (edges.length === 0) {
-      app.flash('Hover over a face or edge, or select faces or edges with the Select tool first.');
+      app.flash(this.emptyMessage(app));
       return;
     }
     this.drag = {
@@ -217,7 +226,7 @@ export class BevelTool extends TransformTool {
     }
     const edges = this.drag?.edges ?? this.targetEdges(app);
     if (edges.length === 0) {
-      app.flash('Hover over a face or edge, or select faces or edges with the Select tool first.');
+      app.flash(this.emptyMessage(app));
       return false;
     }
     this.commitBevel(app, edges, len);

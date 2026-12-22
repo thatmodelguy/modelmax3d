@@ -179,7 +179,12 @@ import {
 } from './view/view';
 import { renderGroupsPanel } from './app/groupsPanel';
 import { renderTexturePalette, ALL_CATEGORY, COLORS_CATEGORY, DEFAULT_TEXTURE_CATEGORY } from './app/texturePanel';
-import { createProjectFile, downloadFile, projectBaseName } from './app/projectFiles';
+import {
+  downloadFile,
+  projectBaseName,
+  projectFileChunks,
+  projectFileName,
+} from './app/projectFiles';
 import {
   RECENT_PROJECTS_KEY,
   addRecentProject,
@@ -191,6 +196,7 @@ import {
   getDesktopBridge,
   type DesktopBridge,
   type DesktopMenuAction,
+  type DesktopSaveResult,
 } from './app/desktopBridge';
 import {
   closeImportDialog as hideImportDialog,
@@ -467,9 +473,14 @@ const INFERENCE_TOOL_IDS = new Set([
   'circle',
   'arc',
   'move',
+  'rotate',
+  'scale',
   'array',
   'pushpull',
   'tape',
+  'scaleFigure',
+  'image',
+  'paste',
 ]);
 
 interface MeshClipboard {
@@ -2308,27 +2319,62 @@ export class App {
   /** Save the scene and palette textures to a JSON project file. */
   async saveProjectFile(saveAs = false): Promise<boolean> {
     try {
-      const { filename, text } = await createProjectFile(this.scene, this.projectName, this.palette);
-      if (this.desktop) {
-        const saved = await this.desktop.saveProject({
-          text,
+      const filename = projectFileName(this.projectName);
+      const existingPath = this.currentProjectPath ?? null;
+      const desktop = this.desktop;
+      if (desktop?.saveProjectBegin && desktop.saveProjectWrite && desktop.saveProjectFinish) {
+        this.showHint('Saving…');
+        const started = await desktop.saveProjectBegin({
           suggestedName: filename,
-          existingPath: this.currentProjectPath ?? null,
+          existingPath,
+          saveAs,
+        });
+        if (!started) {
+          this.showHint('Save cancelled.');
+          return false;
+        }
+        let saved: DesktopSaveResult | null;
+        try {
+          for await (const chunk of projectFileChunks(this.scene, this.projectName, this.palette)) {
+            await desktop.saveProjectWrite(started.id, chunk);
+          }
+          saved = await desktop.saveProjectFinish(started.id);
+        } catch (error) {
+          try {
+            await desktop.saveProjectCancel?.(started.id);
+          } catch {
+            // The save session is already closed.
+          }
+          throw error;
+        }
+        if (!saved) {
+          this.showHint('Save cancelled.');
+          return false;
+        }
+        this.finishDesktopSave(saved.path, filename);
+        return true;
+      }
+
+      const parts: string[] = [];
+      for await (const chunk of projectFileChunks(this.scene, this.projectName, this.palette)) {
+        parts.push(chunk);
+      }
+      const blob = new Blob(parts, { type: 'application/json' });
+      if (desktop) {
+        const saved = await desktop.saveProject({
+          text: await blob.text(),
+          suggestedName: filename,
+          existingPath,
           saveAs,
         });
         if (!saved) {
           this.showHint('Save cancelled.');
           return false;
         }
-        this.currentProjectPath = saved.path;
-        this.addRecentProject(saved.path);
-        const savedName = projectBaseName(saved.path);
-        if (savedName) this.projectName = savedName;
-        this.markProjectClean();
-        this.showHint(`Saved ${saved.path.split(/[\\/]/).pop() || filename}.`);
+        this.finishDesktopSave(saved.path, filename);
         return true;
       }
-      downloadFile(filename, new Blob([text], { type: 'application/json' }));
+      downloadFile(filename, blob);
       this.markProjectClean();
       this.showHint(`Saved ${filename}.`);
       return true;
@@ -2337,6 +2383,15 @@ export class App {
       this.flash(`Could not save the project: ${detail}`);
       return false;
     }
+  }
+
+  private finishDesktopSave(savedPath: string, fallbackName: string): void {
+    this.currentProjectPath = savedPath;
+    this.addRecentProject(savedPath);
+    const savedName = projectBaseName(savedPath);
+    if (savedName) this.projectName = savedName;
+    this.markProjectClean();
+    this.showHint(`Saved ${savedPath.split(/[\\/]/).pop() || fallbackName}.`);
   }
 
   /** Decode all project texture files before changing the live palette. */

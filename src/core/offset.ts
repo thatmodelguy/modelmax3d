@@ -1,9 +1,20 @@
 import { Vector3 } from 'three';
-import { pointInLoops, pointInPoly, signedArea, type Pt } from './arrange2d';
+import { arrange, pointInLoops, pointInPoly, signedArea, type Pt, type Seg } from './arrange2d';
 import { ModelIndex, pointOnFace } from './indexing';
 import {
+  coplanarSameFacing,
+  loopsArea2D,
+  loopsToSegs,
+  makeVertexFor,
+  regionsInside,
+  sampleRegion2D,
+  toPt,
+} from './merge';
+import {
+  Face,
   Model,
   PlaneFrame,
+  collapseDuplicates,
   distPointToSegment2D,
   edgeKey,
   faceUsesEdge,
@@ -13,6 +24,7 @@ import {
   to3D,
 } from './model';
 import { addLooseEdge, drawSegmentsOnFace, vertexNearOrAdd } from './ops';
+import { insertTJunctions } from './tjunction';
 
 export interface OffsetSelection {
   faces: readonly number[];
@@ -239,6 +251,170 @@ function projectToFrame(frame: PlaneFrame, p: Vector3): Pt {
   return { x: v.x, y: v.y };
 }
 
+interface FaceStyle {
+  smooth: boolean;
+  smoothness: number;
+  materialId: string | null;
+  uvTransform: number[] | null;
+  uvProjected: boolean;
+  uvAuto: boolean;
+}
+
+function styleOf(face: Face): FaceStyle {
+  return {
+    smooth: face.smooth,
+    smoothness: face.smoothness,
+    materialId: face.materialId,
+    uvTransform: face.uvTransform ? [...face.uvTransform] : null,
+    uvProjected: face.uvProjected === true,
+    uvAuto: face.uvAuto === true,
+  };
+}
+
+interface CoplanarSibling {
+  face: Face;
+  loops2D: Pt[][];
+  bbox: [number, number, number, number];
+}
+
+function loopsBox(loops: Pt[][]): [number, number, number, number] {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const loop of loops) {
+    for (const p of loop) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+  }
+  return [minX, minY, maxX, maxY];
+}
+
+function boxesOverlap(a: [number, number, number, number], b: [number, number, number, number]): boolean {
+  return a[0] <= b[2] + 1e-4 && a[2] >= b[0] - 1e-4 && a[1] <= b[3] + 1e-4 && a[3] >= b[1] - 1e-4;
+}
+
+/** True when a coplanar face has positive-area overlap with the ring outside `outer2`. */
+function overlapsRing(loops2D: Pt[][], off2: Pt[], outer2: Pt[]): boolean {
+  if (loopsArea2D(loops2D) < 1e-5) return false;
+  const res = arrange(loops2D, loopsToSegs([off2, outer2]));
+  return (
+    regionsInside(
+      res.regions,
+      (s) => pointInLoops(s, loops2D) && pointInPoly(s, off2) && !pointInPoly(s, outer2),
+    ).length > 0
+  );
+}
+
+/**
+ * Outward offset where the ring overlaps coplanar faces. Split the plane into
+ * regions so the ring never lies on top of another face: ring cells take the
+ * offset face's properties, and the overlapping faces are rebuilt from the rest
+ * of their area (a piece outside the neighbour becomes its own face).
+ */
+function trimAroundOutwardRing(
+  m: Model,
+  frame: PlaneFrame,
+  targetFace: Face,
+  targetId: number,
+  outer2: Pt[],
+  holes2: Pt[][],
+  off2: Pt[],
+  siblings: CoplanarSibling[],
+): boolean {
+  let box = loopsBox([outer2, off2]);
+  for (const s of siblings) {
+    box = [
+      Math.min(box[0], s.bbox[0]),
+      Math.min(box[1], s.bbox[1]),
+      Math.max(box[2], s.bbox[2]),
+      Math.max(box[3], s.bbox[3]),
+    ];
+  }
+  const margin = Math.max(1, 0.05 * Math.max(box[2] - box[0], box[3] - box[1]));
+  const big: Pt[] = [
+    { x: box[0] - margin, y: box[1] - margin },
+    { x: box[2] + margin, y: box[1] - margin },
+    { x: box[2] + margin, y: box[3] + margin },
+    { x: box[0] - margin, y: box[3] + margin },
+  ];
+  const extras: Seg[] = loopsToSegs([big, outer2, ...holes2, off2]);
+  for (const s of siblings) extras.push(...loopsToSegs(s.loops2D));
+  const res = arrange([big], extras);
+
+  const siblingData = siblings.map((s) => ({
+    id: s.face.id,
+    loops2D: s.loops2D,
+    area: loopsArea2D(s.loops2D),
+  }));
+  const pieces: Array<{ loops: Pt[][]; owner: number }> = [];
+  for (const region of res.regions) {
+    const loops = [region.outer, ...region.holes];
+    if (loopsArea2D(loops) < 1e-5) continue;
+    const s = sampleRegion2D(region.outer, region.holes);
+    if (!s) continue;
+    const inHole = holes2.some((h) => pointInPoly(s, h));
+    // The offset face itself stays as it is.
+    if (pointInPoly(s, outer2) && !inHole) continue;
+    // Ring cells take the offset face's properties. Holes stay open.
+    if (!inHole && pointInPoly(s, off2)) {
+      pieces.push({ loops, owner: targetId });
+      continue;
+    }
+    let owner = -1;
+    let bestArea = Infinity;
+    for (const data of siblingData) {
+      if (data.area < bestArea && pointInLoops(s, data.loops2D)) {
+        owner = data.id;
+        bestArea = data.area;
+      }
+    }
+    if (owner >= 0) pieces.push({ loops, owner });
+  }
+  if (pieces.length === 0) return false;
+
+  const styles = new Map<number, FaceStyle>();
+  styles.set(targetId, styleOf(targetFace));
+  for (const s of siblings) styles.set(s.face.id, styleOf(s.face));
+
+  const before = new Set(m.vertices.keys());
+  const vertexFor = makeVertexFor(m, frame);
+  const built: Array<{ loops: number[][]; owner: number }> = [];
+  for (const piece of pieces) {
+    const loops = piece.loops.map((poly) => collapseDuplicates(poly.map(vertexFor)));
+    if (loops[0].length < 3) continue;
+    built.push({
+      loops: [loops[0], ...loops.slice(1).filter((l) => l.length >= 3)],
+      owner: piece.owner,
+    });
+  }
+  if (built.length === 0) return false;
+
+  for (const s of siblings) m.removeFace(s.face.id);
+  let added = 0;
+  for (const item of built) {
+    const st = styles.get(item.owner);
+    if (!st) continue;
+    const id = m.addFace(
+      item.loops,
+      st.smooth,
+      st.smoothness,
+      st.materialId,
+      st.uvTransform ? [...st.uvTransform] : null,
+      st.uvProjected,
+      st.uvAuto,
+    );
+    if (m.faces.has(id)) added++;
+  }
+  const created = [...m.vertices.keys()].filter((id) => !before.has(id));
+  if (created.length > 0) insertTJunctions(m, created);
+  m.prune();
+  return added > 0;
+}
+
 function makeFaceTarget(model: Model, faceId: number): OffsetTarget | null {
   const face = model.faces.get(faceId);
   if (!face || face.loops.length === 0) return null;
@@ -287,6 +463,25 @@ function makeFaceTarget(model: Model, faceId: number): OffsetTarget | null {
 
       const loop = targetFace.loops[0];
       if (!loop || loop.length < 3) return false;
+
+      // Coplanar, same-facing faces that overlap the new ring must be trimmed so
+      // that no face lies on top of another face.
+      const offBox = loopsBox([off2]);
+      const siblings: CoplanarSibling[] = [];
+      for (const g of m.faces.values()) {
+        if (g.id === faceId) continue;
+        if (!coplanarSameFacing(m, targetFace, g)) continue;
+        const loops2D = g.loops.map((l) => cleanLoop(l.map((id) => toPt(frame, m.position(id)))));
+        if (!loops2D.some((l) => l.length >= 3)) continue;
+        const gBox = loopsBox(loops2D);
+        if (!boxesOverlap(gBox, offBox)) continue;
+        if (!overlapsRing(loops2D, off2, outer2)) continue;
+        siblings.push({ face: g, loops2D, bbox: gBox });
+      }
+      if (siblings.length > 0) {
+        return trimAroundOutwardRing(m, frame, targetFace, faceId, outer2, holes2, off2, siblings);
+      }
+
       const outerIds = off3.map((p) => vertexNearOrAdd(m, p));
       if (new Set(outerIds).size < 3) return false;
       // Keep the original face and its edges fixed. Add a coplanar ring

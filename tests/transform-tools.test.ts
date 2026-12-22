@@ -62,6 +62,9 @@ function makeMockApp(gridSnap = false) {
     setSelection(selection: SelectionView) {
       state.selection = selection;
     },
+    get snapIndex() {
+      return state.index;
+    },
     rotateAxis: 'z' as 'x' | 'y' | 'z',
     selectedGroupId: null as number | null,
     get selectedGroup() {
@@ -214,6 +217,9 @@ function makeGroupMockApp(
     },
     setSelection(selection: SelectionView) {
       state.selection = selection;
+    },
+    get snapIndex() {
+      return state.snapIndex;
     },
     selectedGroupId: group.id as number | null,
     get selectedGroup() {
@@ -748,6 +754,51 @@ describe('Move, Rotate and Scale tools', () => {
     expect(hasVertex(30, 6, 48)).toBe(true);
     expect(hasVertex(30, 30, 48)).toBe(true);
     expect(state.ghost).toBeNull();
+  });
+
+  it('snaps a drag rotation to grid points when Snap Grid is on', () => {
+    const { app, state, setCursor, selectFace, hasVertex } = makeMockApp(true);
+    const tool = new RotateTool();
+    tool.activate();
+    selectFace(faceIdByNormal(state.model, V(0, 0, 1)));
+    app.pivotMode = 'origin';
+
+    // Reference and cursor points snap to grid points on the rotation plane z = 0.
+    setCursor(V(23, 1, 0));
+    tool.onPointerDown(app);
+    setCursor(V(13, 11, 0));
+    tool.onMove(app);
+    expect(state.lastSnap?.kind).toBe('grid');
+    expect(state.lastSnap?.point.distanceTo(V(12, 12, 0))).toBeLessThan(1e-6);
+    expect(state.ghost).not.toBeNull();
+    expect(state.lastTip).toBe('45\u00b0');
+    tool.onPointerUp(app);
+
+    // Top corner (24, 0, 48) turns 45 degrees around the world Z axis.
+    expect(hasVertex(24 * Math.SQRT1_2, 24 * Math.SQRT1_2, 48)).toBe(true);
+    expect(state.ghost).toBeNull();
+  });
+
+  it('snaps a drag rotation reference and angle to key points when Snap Grid is off', () => {
+    const { app, state, setCursor, selectFace, hasVertex } = makeMockApp();
+    const tool = new RotateTool();
+    tool.activate();
+    selectFace(faceIdByNormal(state.model, V(0, 0, 1)));
+
+    // Near the midpoint of the top face front edge (12, 0, 48); pivot is the face center.
+    setCursor(V(12.6, 0, 48));
+    tool.onPointerDown(app);
+    // Near the midpoint of the top face right edge (24, 18, 48).
+    setCursor(V(24, 18.6, 48));
+    tool.onMove(app);
+    expect(state.lastSnap?.kind).toBe('midpoint');
+    expect(state.lastSnap?.point.distanceTo(V(24, 18, 48))).toBeLessThan(1e-4);
+    expect(state.lastTip).toBe('90\u00b0');
+    tool.onPointerUp(app);
+
+    // Top face rotated 90 degrees around its center (12, 18, 48).
+    expect(hasVertex(30, 6, 48)).toBe(true);
+    expect(hasVertex(30, 30, 48)).toBe(true);
   });
 
   it('previews and commits a non-uniform drag scale along chosen axes', () => {

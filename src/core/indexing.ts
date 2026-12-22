@@ -182,15 +182,38 @@ export function rayTriangle(ray: Ray, a: Vector3, b: Vector3, c: Vector3): numbe
   return t > 0 ? t : null;
 }
 
-/** Nearest face hit along a ray. */
+/**
+ * Nearest face hit along a ray. When two coplanar faces overlap at the same depth
+ * (for example a copied face lying on a wall), the smaller face wins so the detail
+ * face on top can be picked.
+ */
 export function raycastFaces(index: ModelIndex, ray: Ray): FaceHit | null {
   let bestT = Infinity;
   let bestFace = -1;
+  let bestArea = Infinity;
+  const areaOf = (faceId: number): number => index.faces.get(faceId)?.area ?? Infinity;
   for (const tri of index.tris) {
     const t = rayTriangle(ray, tri.a, tri.b, tri.c);
-    if (t !== null && t < bestT) {
+    if (t === null) continue;
+    if (bestFace < 0) {
       bestT = t;
       bestFace = tri.faceId;
+      bestArea = areaOf(tri.faceId);
+      continue;
+    }
+    const tol = 1e-6 * Math.max(1, Math.abs(bestT));
+    if (t < bestT - tol) {
+      bestT = t;
+      bestFace = tri.faceId;
+      bestArea = areaOf(tri.faceId);
+      continue;
+    }
+    if (t > bestT + tol) continue;
+    const area = areaOf(tri.faceId);
+    if (area < bestArea - 1e-9) {
+      bestT = Math.min(bestT, t);
+      bestFace = tri.faceId;
+      bestArea = area;
     }
   }
   if (bestFace < 0) return null;

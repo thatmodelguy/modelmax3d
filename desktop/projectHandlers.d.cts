@@ -14,6 +14,17 @@ export interface ProjectFileFs {
   writeFile(path: string, text: string, encoding: 'utf8' | 'base64'): Promise<void>;
 }
 
+export interface ProjectFileHandle {
+  write(buffer: Uint8Array, offset: number, length: number): Promise<{ bytesWritten: number }>;
+  close(): Promise<void>;
+}
+
+export interface ProjectStreamFs extends ProjectFileFs {
+  open(path: string, flags: string): Promise<ProjectFileHandle>;
+  rename(oldPath: string, newPath: string): Promise<void>;
+  rm(path: string, options?: { force?: boolean }): Promise<void>;
+}
+
 export interface SaveProjectRequest {
   text: string;
   suggestedName?: string;
@@ -67,3 +78,29 @@ export function saveExportFiles(
   fs: ProjectFileFs,
   request: ExportRequest,
 ): Promise<ExportResult | null>;
+
+export interface ProjectSaveStartRequest {
+  suggestedName?: string;
+  existingPath?: string | null;
+  saveAs?: boolean;
+}
+
+export interface ProjectSaveStartResult {
+  id: number;
+  path: string;
+}
+
+export interface ProjectSaveController {
+  begin(
+    win: unknown,
+    dialog: ProjectFileDialog,
+    fs: ProjectStreamFs,
+    request: ProjectSaveStartRequest,
+  ): Promise<ProjectSaveStartResult | null>;
+  write(fs: ProjectStreamFs, id: number, chunk: string): Promise<void>;
+  finish(fs: ProjectStreamFs, id: number): Promise<{ path: string }>;
+  cancel(fs: ProjectStreamFs, id: number): Promise<void>;
+  cancelAll(fs: ProjectStreamFs): Promise<void>;
+}
+
+export function createProjectSaveController(): ProjectSaveController;

@@ -1,5 +1,6 @@
 import type { App } from '../app';
 import { raycastFaces, rayPlane } from '../core/indexing';
+import { snapLengthToGrid } from '../core/infer';
 import { edgeKey } from '../core/model';
 import { prepareOffset, type OffsetTarget } from '../core/offset';
 import { selectionVertexIds } from '../core/transform';
@@ -97,6 +98,13 @@ export class OffsetTool extends TransformTool {
     return Math.abs(d) < 1e-4 ? 0 : d;
   }
 
+  /** Cursor distance for previews and clicks, snapped to the grid step when Snap Grid is on. */
+  private snappedCursorDistance(app: App, target: OffsetTarget): number | null {
+    const d = this.cursorDistance(app, target);
+    if (d === null || !app.gridSnap) return d;
+    return snapLengthToGrid(d, app.gridStep);
+  }
+
   private typedDistance(app: App, target: OffsetTarget, length: number): number {
     const side = this.cursorDistance(app, target);
     const sign = side === null || Math.abs(side) < 1e-4 ? 1 : Math.sign(side);
@@ -115,7 +123,7 @@ export class OffsetTool extends TransformTool {
   }
 
   private previewAtCursor(app: App, target: OffsetTarget): void {
-    const d = this.cursorDistance(app, target);
+    const d = this.snappedCursorDistance(app, target);
     if (d === null || Math.abs(d) < 1e-4) {
       this.preview.clear(app);
       return;
@@ -146,7 +154,7 @@ export class OffsetTool extends TransformTool {
   onPointerDown(app: App): void {
     if (this.session) {
       const target = this.session.target;
-      const d = this.cursorDistance(app, target);
+      const d = this.snappedCursorDistance(app, target);
       if (d === null || Math.abs(d) < 1e-4) return;
       this.commitOffset(app, target, d);
       return;
@@ -172,7 +180,7 @@ export class OffsetTool extends TransformTool {
     this.down = false;
     const target = this.ensureSelectionTarget(app);
     if (!target) return;
-    const d = this.cursorDistance(app, target);
+    const d = this.snappedCursorDistance(app, target);
     if (d === null || Math.abs(d) < 1e-4) {
       this.preview.clear(app);
       return;

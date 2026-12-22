@@ -3,14 +3,15 @@ import { PerspectiveCamera, Ray, Vector3 } from 'three';
 import type { App } from '../src/app';
 import type { Pt } from '../src/core/arrange2d';
 import { inferSnap, rayFromClient, type SnapResult, type Viewport } from '../src/core/infer';
-import { ModelIndex } from '../src/core/indexing';
+import { ModelIndex, pointOnFace } from '../src/core/indexing';
 import { Model } from '../src/core/model';
 import {
   offsetClosedLoop2D,
   offsetOpenChain2D,
   prepareOffset,
 } from '../src/core/offset';
-import { addBox, addLooseEdge } from '../src/core/ops';
+import { eraseGeometry } from '../src/core/erase';
+import { addBox, addLooseEdge, drawSegmentsOnFace, vertexNearOrAdd } from '../src/core/ops';
 import { OffsetTool } from '../src/tools/offset';
 import { emptySelection, type SelectionView } from '../src/view/view';
 
@@ -58,7 +59,15 @@ function topAreas(model: Model): number[] {
     .sort((a, b) => a - b);
 }
 
-function makeMockApp(model: Model = makeBox()) {
+function addPlanarFace(model: Model, loops: Vector3[][]): void {
+  model.addFace(loops.map((loop) => loop.map((p) => vertexNearOrAdd(model, p))));
+}
+
+function totalArea(model: Model): number {
+  return topAreas(model).reduce((sum, area) => sum + area, 0);
+}
+
+function makeMockApp(model: Model = makeBox(), gridSnap = false) {
   const camera = new PerspectiveCamera(45, 800 / 600, 0.1, 10000);
   camera.up.set(0, 0, 1);
   camera.position.set(130, -170, 130);
@@ -102,6 +111,8 @@ function makeMockApp(model: Model = makeBox()) {
       };
     },
     mouse: { x: 0, y: 0 },
+    gridSnap,
+    gridStep: 12,
     ray,
     view: {
       camera,
@@ -254,6 +265,125 @@ describe('offset targets', () => {
     expect(ring.area).toBeCloseTo(56 * 56 - 48 * 48, 4);
     expect(hasVertex(m, -4, -4, 48)).toBe(true);
     expect(hasVertex(m, 52, 52, 48)).toBe(true);
+  });
+
+  it('trims a coplanar neighbour around an outward ring and splits the part outside the wall', () => {
+    const m = new Model();
+    addBox(m, V(0, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 120, 12, 120);
+    m.prune();
+    const front = [...m.faces.values()].find((f) => m.faceNormal(f).y < -0.99)!;
+    // A doorway face (40 wide, 60 high) touching the bottom edge of the wall.
+    drawSegmentsOnFace(m, front.id, [
+      [V(40, 0, 0), V(80, 0, 0)],
+      [V(80, 0, 0), V(80, 0, 60)],
+      [V(80, 0, 60), V(40, 0, 60)],
+      [V(40, 0, 60), V(40, 0, 0)],
+    ]);
+    const before = new ModelIndex(m);
+    const doorway = [...before.faces.values()].find(
+      (fi) => fi.normal.y < -0.99 && Math.abs(fi.area - 2400) < 1e-3,
+    )!;
+    expect(doorway).toBeTruthy();
+    const prep = prepareOffset(m, before, { faces: [doorway.face.id], edges: [] });
+    if (!('target' in prep)) throw new Error('target missing');
+    expect(prep.target.apply(m, -7)).toBe(true);
+    m.prune();
+
+    const index = new ModelIndex(m);
+    const frontFaces = [...index.faces.values()].filter((fi) => fi.normal.y < -0.99);
+    // Doorway (2400) + wall remnant (10782) + ring on the wall (1218) + strip below (378).
+    const areas = frontFaces.map((fi) => fi.area).sort((a, b) => a - b);
+    expect(areas).toHaveLength(4);
+    expect(areas[0]).toBeCloseTo(378, 3);
+    expect(areas[1]).toBeCloseTo(1218, 3);
+    expect(areas[2]).toBeCloseTo(2400, 3);
+    expect(areas[3]).toBeCloseTo(10782, 3);
+    expect(index.faces.get(doorway.face.id)!.area).toBeCloseTo(2400, 4);
+
+    // The part of the ring below the wall is its own face and can be erased.
+    const strip = frontFaces.find((fi) => fi.area < 400)!;
+    const stripZ = strip.face.loops[0].map((id) => m.position(id).z);
+    expect(Math.min(...stripZ)).toBeCloseTo(-7, 4);
+    expect(Math.max(...stripZ)).toBeCloseTo(0, 4);
+    expect(hasVertex(m, 33, 0, 0)).toBe(true);
+    expect(hasVertex(m, 87, 0, 0)).toBe(true);
+    const bottom = [...index.faces.values()].find((fi) => fi.normal.z < -0.99)!;
+    expect(
+      bottom.face.loops[0].some(
+        (id) =>
+          Math.abs(m.position(id).x - 33) < 1e-3 &&
+          Math.abs(m.position(id).y) < 1e-3 &&
+          Math.abs(m.position(id).z) < 1e-3,
+      ),
+    ).toBe(true);
+
+    const faceCount = m.faces.size;
+    eraseGeometry(m, { faces: [strip.face.id], edges: [] });
+    m.prune();
+    expect(m.faces.size).toBe(faceCount - 1);
+    expect(m.faces.has(strip.face.id)).toBe(false);
+    expect(m.faces.has(doorway.face.id)).toBe(true);
+  });
+
+  it('keeps a hole open when an outward ring overlaps a coplanar neighbour of a holed face', () => {
+    const m = new Model();
+    addPlanarFace(m, [
+      [V(0, 0, 0), V(40, 0, 0), V(40, 40, 0), V(0, 40, 0)],
+      [V(10, 10, 0), V(10, 30, 0), V(30, 30, 0), V(30, 10, 0)],
+    ]);
+    addPlanarFace(m, [[V(-10, 0, 0), V(0, 0, 0), V(0, 40, 0), V(-10, 40, 0)]]);
+    m.prune();
+    const target = [...m.faces.values()].find((f) => f.loops.length > 1)!;
+    const prep = prepareOffset(m, new ModelIndex(m), { faces: [target.id], edges: [] });
+    if (!('target' in prep)) throw new Error('target missing');
+    expect(prep.target.apply(m, -5)).toBe(true);
+    m.prune();
+
+    // Target 1200 + ring 900 + the neighbour part left of the ring 200.
+    expect(totalArea(m)).toBeCloseTo(2300, 3);
+    // The hole stays open: no face covers its centre.
+    const centre = V(20, 20, 0);
+    const covering = [...new ModelIndex(m).faces.values()].filter(
+      (fi) => fi.normal.z > 0.99 && pointOnFace(fi, centre),
+    );
+    expect(covering).toHaveLength(0);
+  });
+
+  it('trims a coplanar neighbour that crosses the target edge around an outward ring', () => {
+    const m = new Model();
+    addPlanarFace(m, [
+      [V(0, 0, 0), V(40, 0, 0), V(40, 40, 0), V(0, 40, 0)],
+      [V(10, 10, 0), V(10, 30, 0), V(30, 30, 0), V(30, 10, 0)],
+    ]);
+    addPlanarFace(m, [[V(-10, 0, 0), V(5, 0, 0), V(5, 40, 0), V(-10, 40, 0)]]);
+    m.prune();
+    const target = [...m.faces.values()].find((f) => f.loops.length > 1)!;
+    const prep = prepareOffset(m, new ModelIndex(m), { faces: [target.id], edges: [] });
+    if (!('target' in prep)) throw new Error('target missing');
+    expect(prep.target.apply(m, -5)).toBe(true);
+    m.prune();
+
+    // Target 1200 + ring 900 + the neighbour part outside the ring 200.
+    expect(totalArea(m)).toBeCloseTo(2300, 3);
+  });
+
+  it('trims a coplanar neighbour that fully contains an outward ring', () => {
+    const m = new Model();
+    addPlanarFace(m, [[V(0, 0, 0), V(100, 0, 0), V(100, 100, 0), V(0, 100, 0)]]);
+    addPlanarFace(m, [[V(40, 40, 0), V(60, 40, 0), V(60, 60, 0), V(40, 60, 0)]]);
+    m.prune();
+    const target = [...m.faces.values()].find(
+      (f) =>
+        Math.abs(new ModelIndex(m).faces.get(f.id)!.area - 20 * 20) < 1e-3,
+    )!;
+    const prep = prepareOffset(m, new ModelIndex(m), { faces: [target.id], edges: [] });
+    if (!('target' in prep)) throw new Error('target missing');
+    expect(prep.target.apply(m, -5)).toBe(true);
+    m.prune();
+
+    // Target 400 + ring 500 + the rest of the neighbour 9100.
+    expect(totalArea(m)).toBeCloseTo(10000, 3);
+    expect(topAreas(m)).toHaveLength(3);
   });
 
   it('treats the selected outer face edges like the face outline', () => {
@@ -442,6 +572,44 @@ describe('Offset tool', () => {
       expect(hasVertex(state.model, -4, -4, 48)).toBe(true);
       expect(hasVertex(state.model, 52, 52, 48)).toBe(true);
     }
+  });
+
+  it('snaps the cursor offset distance to grid steps when Snap Grid is on', () => {
+    const { app, state, setCursor, selectFace } = makeMockApp(makeBox(), true);
+    const tool = new OffsetTool();
+    tool.activate();
+    selectFace(topFaceId(state.model));
+
+    setCursor(V(10, 24, 48));
+    tool.onMove(app);
+    expect(state.ghost).not.toBeNull();
+    expect(state.lastTip).toBe("1'");
+    tool.onPointerDown(app);
+    tool.onPointerUp(app);
+
+    const areas = topAreas(state.model);
+    expect(areas[0]).toBeCloseTo(24 * 24, 4);
+    expect(areas[1]).toBeCloseTo(48 * 48 - 24 * 24, 4);
+    expect(hasVertex(state.model, 12, 12, 48)).toBe(true);
+    expect(hasVertex(state.model, 36, 36, 48)).toBe(true);
+  });
+
+  it('keeps typed distances exact with Snap Grid on, even when the cursor snaps to zero', () => {
+    const { app, state, setCursor, selectFace } = makeMockApp(makeBox(), true);
+    const tool = new OffsetTool();
+    tool.activate();
+    selectFace(topFaceId(state.model));
+
+    setCursor(V(3, 24, 48));
+    tool.onMove(app);
+    expect(state.ghost).toBeNull();
+    tool.onInput(app, '-5');
+    expect(state.ghost).not.toBeNull();
+    expect(state.lastTip).toBe('5"');
+    expect(tool.onSubmit(app, '-5')).toBe(false);
+    expect(topAreas(state.model)[0]).toBeCloseTo(58 * 58 - 48 * 48, 4);
+    expect(hasVertex(state.model, -5, -5, 48)).toBe(true);
+    expect(hasVertex(state.model, 53, 53, 48)).toBe(true);
   });
 
   it('offsets selected loose edges with a typed distance', () => {

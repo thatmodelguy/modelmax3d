@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { PerspectiveCamera, Vector3 } from 'three';
+import { PerspectiveCamera, Ray, Vector3 } from 'three';
 import { projectToScreen, type Viewport } from '../src/core/infer';
-import { ModelIndex } from '../src/core/indexing';
+import { ModelIndex, raycastFaces } from '../src/core/indexing';
 import { Model } from '../src/core/model';
-import { addBox, addLooseEdge } from '../src/core/ops';
+import { addBox, addLooseEdge, drawSegmentsOnFace } from '../src/core/ops';
 import {
   clipPolygonToRect,
   clipSegmentToRect,
@@ -280,5 +280,53 @@ describe('visible-only picking', () => {
     const visible = makeVisibility(index, camera);
     expect(visible(V(12, 0, 24))).toBe(true);
     expect(visible(V(12, 36, 24))).toBe(false);
+  });
+});
+
+describe('coplanar overlap picking', () => {
+  it('picks the smaller face on top when two coplanar faces overlap', () => {
+    // Add the small face first and second: the pick must not depend on face order.
+    for (const smallFirst of [true, false]) {
+      const m = new Model();
+      const addQuad = (x0: number, x1: number): void => {
+        const a = m.addVertex(V(x0, 0, 0));
+        const b = m.addVertex(V(x1, 0, 0));
+        const c = m.addVertex(V(x1, 0, x1));
+        const d = m.addVertex(V(x0, 0, x1));
+        m.addFace([[a, b, c, d]]);
+      };
+      if (smallFirst) {
+        addQuad(2, 4);
+        addQuad(0, 10);
+      } else {
+        addQuad(0, 10);
+        addQuad(2, 4);
+      }
+      const index = new ModelIndex(m);
+      const small = [...index.faces.values()].find((fi) => fi.area < 10)!;
+      const big = [...index.faces.values()].find((fi) => fi.area > 10)!;
+      const inside = raycastFaces(index, new Ray(V(3, -10, 3), V(0, 1, 0)));
+      expect(inside?.faceId).toBe(small.face.id);
+      const outside = raycastFaces(index, new Ray(V(8, -10, 8), V(0, 1, 0)));
+      expect(outside?.faceId).toBe(big.face.id);
+    }
+  });
+
+  it('picks a small face that lies on a larger wall face', () => {
+    const m = new Model();
+    addBox(m, V(0, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 100, 100, 100);
+    m.prune();
+    const wall = [...m.faces.values()].find((f) => m.faceNormal(f).y < -0.99)!;
+    drawSegmentsOnFace(m, wall.id, [
+      [V(10, 0, 10), V(30, 0, 10)],
+      [V(30, 0, 10), V(30, 0, 30)],
+      [V(30, 0, 30), V(10, 0, 30)],
+      [V(10, 0, 30), V(10, 0, 10)],
+    ]);
+    const index = new ModelIndex(m);
+    const small = [...index.faces.values()].find((fi) => fi.normal.y < -0.99 && fi.area < 1000)!;
+    const big = [...index.faces.values()].find((fi) => fi.normal.y < -0.99 && fi.area > 9000)!;
+    expect(raycastFaces(index, new Ray(V(20, -50, 20), V(0, 1, 0)))?.faceId).toBe(small.face.id);
+    expect(raycastFaces(index, new Ray(V(80, -50, 80), V(0, 1, 0)))?.faceId).toBe(big.face.id);
   });
 });
