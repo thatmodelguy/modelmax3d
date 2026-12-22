@@ -1,7 +1,7 @@
 {
   "name": "modelmax3d",
   "private": true,
-  "version": "0.2.2",
+  "version": "0.2.3",
   "type": "module",
   "main": "desktop/main.cjs",
   "description": "Model Max 3-D desktop modeling app",
