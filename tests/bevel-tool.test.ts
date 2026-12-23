@@ -43,9 +43,14 @@ function makeBevelHarness(gridSnap = false) {
 }
 
 function dragUnit(tool: BevelTool): number {
-  const drag = (tool as unknown as { drag: { unit: number } | null }).drag;
-  if (!drag) throw new Error('drag did not start');
-  return drag.unit;
+  const session = (tool as unknown as { session: { unit: number } | null }).session;
+  if (!session) throw new Error('bevel did not start');
+  return session.unit;
+}
+
+/** Second click: finish the bevel at the current cursor position. */
+function finishClick(app: Parameters<BevelTool['onPointerDown']>[0], tool: BevelTool): void {
+  tool.onPointerDown(app);
 }
 
 describe('BevelTool preview', () => {
@@ -142,7 +147,7 @@ describe('BevelTool preview', () => {
     expect(state.lastTip).toBe("1'");
     const expected = state.model.clone();
     expect(bevelEdges(expected, [edge], 12, { angle: 45, round: false, segments: 6 })).toBe(true);
-    tool.onPointerUp(app);
+    finishClick(app, tool);
     expect(state.model.serialize()).toBe(expected.serialize());
   });
 
@@ -172,7 +177,7 @@ describe('BevelTool preview', () => {
     expect(state.ghost!.model.serialize()).toBe(expected.serialize());
     expect(state.lastTip).toBe('4"');
 
-    tool.onPointerUp(app);
+    finishClick(app, tool);
     expect(state.model.serialize()).toBe(expected.serialize());
     expect(state.model.faces.size).toBe(10);
     const idx = new ModelIndex(state.model);
@@ -198,7 +203,7 @@ describe('BevelTool preview', () => {
     app.mouse.x = screen.x + 4 / dragUnit(tool);
     const dist = (app.mouse.x - screen.x) * dragUnit(tool);
     tool.onMove(app);
-    tool.onPointerUp(app);
+    finishClick(app, tool);
 
     const edges: [number, number][] = [];
     for (const loop of top.loops) {
@@ -230,7 +235,7 @@ describe('BevelTool preview', () => {
     app.mouse.x = screen.x + 4 / dragUnit(tool);
     const dist = (app.mouse.x - screen.x) * dragUnit(tool);
     tool.onMove(app);
-    tool.onPointerUp(app);
+    finishClick(app, tool);
 
     const expected = makeBox();
     expect(bevelEdges(expected, [edge], dist, { angle: 45, round: false, segments: 6 })).toBe(true);
@@ -286,10 +291,84 @@ describe('BevelTool preview', () => {
     expect(bevelEdges(expected, [edge], dist, { angle: 30, round: true, segments: 4 })).toBe(true);
     expect(state.ghost!.model.serialize()).toBe(expected.serialize());
 
-    tool.onPointerUp(app);
+    finishClick(app, tool);
     expect(state.model.serialize()).toBe(expected.serialize());
     expect(state.ghost).toBeNull();
     expect(state.lastTip).toBeNull();
+  });
+
+  it('starts on one click, previews in any direction, and finishes on the next click', () => {
+    const { app, state, selectTopFrontEdge } = makeBevelHarness();
+    const tool = new BevelTool();
+    tool.activate();
+    const edge = selectTopFrontEdge();
+    const options: BevelOptions = { angle: 45, round: false, segments: 6 };
+    const before = state.model.serialize();
+
+    // The first click starts the bevel and does not change the model.
+    app.mouse.x = 200;
+    app.mouse.y = 150;
+    tool.onPointerDown(app);
+    expect(state.ghost).toBeNull();
+    expect(state.model.serialize()).toBe(before);
+    const unit = dragUnit(tool);
+
+    // Moving in any direction measures the distance from the click point.
+    for (const [dx, dy] of [
+      [4, 3],
+      [-4, 3],
+      [4, -3],
+      [-4, -3],
+    ]) {
+      app.mouse.x = 200 + dx;
+      app.mouse.y = 150 + dy;
+      tool.onMove(app);
+      const dist = 5 * unit;
+      const expected = state.model.clone();
+      expect(bevelEdges(expected, [edge], dist, options)).toBe(true);
+      expect(state.ghost).not.toBeNull();
+      expect(state.ghost!.model.serialize()).toBe(expected.serialize());
+    }
+
+    // A click back at the start point keeps the bevel open.
+    app.mouse.x = 200;
+    app.mouse.y = 150;
+    tool.onMove(app);
+    expect(state.ghost).toBeNull();
+    tool.onPointerDown(app);
+    expect(state.model.serialize()).toBe(before);
+
+    // Moving again and clicking finishes the bevel.
+    app.mouse.x = 200;
+    app.mouse.y = 160;
+    tool.onMove(app);
+    finishClick(app, tool);
+    const expected = makeBox();
+    expect(bevelEdges(expected, [edge], 10 * unit, options)).toBe(true);
+    expect(state.model.serialize()).toBe(expected.serialize());
+    expect(state.ghost).toBeNull();
+  });
+
+  it('cancels an open bevel with Esc', () => {
+    const { app, state, selectTopFrontEdge } = makeBevelHarness();
+    const tool = new BevelTool();
+    tool.activate();
+    selectTopFrontEdge();
+    const before = state.model.serialize();
+
+    app.mouse.x = 100;
+    app.mouse.y = 100;
+    tool.onPointerDown(app);
+    app.mouse.x = 108;
+    tool.onMove(app);
+    expect(state.ghost).not.toBeNull();
+
+    tool.onCancel(app);
+    expect(state.ghost).toBeNull();
+    expect(state.model.serialize()).toBe(before);
+    // A click after cancel needs a new target; it does not commit a bevel.
+    tool.onPointerDown(app);
+    expect(state.model.serialize()).toBe(before);
   });
 });
 
@@ -329,8 +408,9 @@ describe('BevelTool on a box edge under a rim face', () => {
     const dist = (app.mouse.x - screen.x) * dragUnit(tool);
     tool.onMove(app);
     expect(state.ghost).not.toBeNull();
-    tool.onPointerUp(app);
+    finishClick(app, tool);
 
+    // Six box faces, the flat bevel strip, and the rim.
     expect(state.model.faces.size).toBe(8);
     expect(state.model.faces.get(rimId)!.loops).toEqual(rimLoops);
     const expected = m.clone();
@@ -352,7 +432,8 @@ describe('BevelTool on a box edge under a rim face', () => {
     app.mouse.x = 4 / unit;
     tool.onMove(app);
     expect(state.ghost).not.toBeNull();
-    tool.onPointerUp(app);
+    finishClick(app, tool);
+    // Six box faces, four flat bevel strips, and the rim.
     expect(state.model.faces.size).toBe(11);
     expect(state.model.faces.get(rimId)!.loops).toEqual(rimLoops);
   });

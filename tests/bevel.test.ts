@@ -1221,6 +1221,12 @@ function boxWithoutRim(m: Model, rimId: number): Model {
   return sub;
 }
 
+/** True when two loops walk the same cycle, up to a starting point. */
+function sameLoop(a: number[], b: number[]): boolean {
+  if (a.length !== b.length) return false;
+  return a.some((_, shift) => a.every((id, i) => id === b[(i + shift) % b.length]));
+}
+
 describe('bevel on a box with a flat rim ring', () => {
   it('accepts every box edge that the rim shares and refuses rim-only edges', () => {
     const { m, rimId, boxEdges } = makeBoxWithRim();
@@ -1243,6 +1249,92 @@ describe('bevel on a box with a flat rim ring', () => {
     for (const id of rimVerts) expect(m.vertices.has(id)).toBe(true);
     const sub = boxWithoutRim(m, rimId);
     expectValidBevel(sub);
+    expect(volume(sub)).toBeLessThan(24 * 36 * 48);
+  });
+
+  it('closes the gap under the rim when the top edges get a large round bevel', () => {
+    const { m, rimId, rimLoops, topEdges, topId } = makeBoxWithRim();
+    const wallsBefore = [...m.faces.values()]
+      .filter((f) => f.id !== rimId && f.id !== topId && Math.abs(m.faceNormal(f).z) < 0.01)
+      .map((f) => ({ id: f.id, loop: [...f.loops[0]] }));
+    expect(wallsBefore).toHaveLength(4);
+    expect(bevelEdges(m, topEdges, 10, { round: true, segments: 6 })).toBe(true);
+    // The rim plate stays flat and unchanged.
+    expect(m.faces.get(rimId)!.loops).toEqual(rimLoops);
+    const idx = new ModelIndex(m);
+    // Only the rim's outer loop is open; the hole edges are sealed.
+    const open = idx.edgeList.filter((e) => e.faces.length === 1).map((e) => edgeKey(e.a, e.b));
+    const outer = loopEdges([rimLoops[0]]).map(([a, b]) => edgeKey(a, b));
+    expect(open.sort()).toEqual(outer.sort());
+    const centre = new Vector3(12, 18, 0);
+    // Each hole edge joins the rim, a full-height wall and a cove strip. The
+    // walls still reach the rim plane, so no slot is left under the rim.
+    for (const [a, b] of loopEdges([rimLoops[1]])) {
+      const rec = idx.edges.get(edgeKey(a, b))!;
+      expect(rec.faces).toContain(rimId);
+      const others = rec.faces.filter((id) => id !== rimId).map((id) => m.faces.get(id)!);
+      expect(others).toHaveLength(2);
+      const wall = others.find((f) => !f.smooth)!;
+      const cove = others.find((f) => f.smooth)!;
+      expect(wall).toBeDefined();
+      expect(cove).toBeDefined();
+      expect(Math.abs(m.faceNormal(wall).z)).toBeLessThan(0.01);
+      // The cove leaves the rim edge at a clear slope, not grazing the wall.
+      expect(m.faceNormal(cove).z).toBeGreaterThan(0.3);
+      const wallTop = wall.loops[0].filter((id) => Math.abs(m.position(id).z - 48) < 1e-3);
+      expect(wallTop.sort()).toEqual([a, b].sort());
+      // The strip at the hole edge dips below the rim plane.
+      const low = Math.min(...cove.loops[0].map((id) => m.position(id).z));
+      expect(low).toBeLessThan(48 - 0.2);
+      expect(low).toBeGreaterThan(48 - 3);
+    }
+    // Every wall keeps its full height and its four original corners.
+    for (const w of wallsBefore) {
+      const face = m.faces.get(w.id)!;
+      expect(face).toBeDefined();
+      expect(sameLoop(face.loops[0], w.loop)).toBe(true);
+      const zs = face.loops[0].map((id) => m.position(id).z).sort((p, q) => p - q);
+      expect(zs).toEqual([0, 0, 48, 48]);
+    }
+    // The rounded bevel is still there, tucked under the rim as an inward,
+    // upward cove so the faces point at a viewer above the rim.
+    const strips = [...m.faces.values()].filter((f) => f.smooth);
+    expect(strips).toHaveLength(4 * 6);
+    for (const f of strips) {
+      expect(f.loops[0]).toHaveLength(4);
+      const c = new Vector3();
+      for (const id of f.loops[0]) c.add(m.position(id));
+      c.multiplyScalar(1 / f.loops[0].length);
+      const n = m.faceNormal(f);
+      expect(n.z).toBeGreaterThan(0.1);
+      const inward = centre.clone().sub(c);
+      inward.z = 0;
+      expect(n.x * inward.x + n.y * inward.y).toBeGreaterThan(0);
+      for (const id of f.loops[0]) {
+        const p = m.position(id);
+        expect(p.z).toBeGreaterThan(38.6);
+        expect(p.z).toBeLessThan(48 + 1e-3);
+      }
+    }
+    // The top face drops below the rim, well inside the rim hole.
+    expect(m.faceNormal(m.faces.get(topId)!).z).toBeGreaterThan(0.99);
+    for (const id of m.faces.get(topId)!.loops[0]) {
+      const p = m.position(id);
+      expect(p.z).toBeLessThan(48 - 5);
+      expect(p.z).toBeGreaterThan(48 - 10.5);
+      expect(p.x).toBeGreaterThan(5);
+      expect(p.x).toBeLessThan(24 - 5);
+      expect(p.y).toBeGreaterThan(5);
+      expect(p.y).toBeLessThan(36 - 5);
+    }
+    // On its own the box is still a clean closed solid. (The strips of two
+    // edges meet at a miter fold, so only the flat-fold check is left out.)
+    const sub = boxWithoutRim(m, rimId);
+    expect(sub.faces.size).toBe(30);
+    expect(manifoldOK(sub)).toBe(true);
+    expect(windingConsistent(sub)).toBe(true);
+    expect(allFacesPlanar(sub)).toBe(true);
+    expect(volume(sub)).toBeGreaterThan(0);
     expect(volume(sub)).toBeLessThan(24 * 36 * 48);
   });
 
@@ -1440,6 +1532,32 @@ describe('bevel on an open shell with a twisted rim flange', () => {
     expect(bevelEdges(m, frontEdges, 1.5)).toBe(true);
     expect(shellValid(m)).toBe(true);
     expect(hasFaceWithNormal(m, V(0, 0, 1))).toBe(true);
+  });
+
+  it('turns a beveled wall corner at the rim hole toward the hole', () => {
+    // The wall faces run past the rim, so above the split corner the face is
+    // the inside wall of the hole. A round or flat bevel there must face the
+    // hole, not the outside of the wall below (that showed as a red fillet nub).
+    for (const options of [{}, { round: true, segments: 4 }]) {
+      for (const corner of [0, 24]) {
+        const { m, faces } = makeRimShell();
+        const frontEdges = loopEdges(m.faces.get(faces.front)!.loops);
+        expect(bevelEdges(m, frontEdges, 4, options)).toBe(true);
+        expect(shellValid(m)).toBe(true);
+        const inX = corner === 0 ? 1 : -1;
+        let checked = 0;
+        for (const f of m.faces.values()) {
+          const pts = f.loops.flat().map((id) => m.position(id));
+          if (pts.some((p) => p.z < 29.999)) continue;
+          if (pts.some((p) => Math.abs(p.x - corner) > 6 || p.y > 6)) continue;
+          const n = m.faceNormal(f);
+          expect(n.x * inX).toBeGreaterThan(-1e-6);
+          expect(n.y).toBeGreaterThan(-1e-6);
+          checked++;
+        }
+        expect(checked).toBeGreaterThan(1);
+      }
+    }
   });
 
   it('bevels the flange rim flat and round, and flange outer and skirt edges', () => {

@@ -8,7 +8,7 @@ import { pickEdge } from '../core/selection';
 import { formatLength, parseLength } from '../core/units';
 import { TransformTool } from './transform-common';
 
-interface DragState {
+interface BevelSession {
   startX: number;
   startY: number;
   /** World inches per screen pixel at the selected edge. */
@@ -27,13 +27,13 @@ export class BevelTool extends TransformTool {
   readonly placeholder = '6" or 3';
   readonly metricPlaceholder = '15 cm or 1 m';
   readonly hint =
-    'Select one or more faces or edges with Select (hold Shift to add more), or hover over a face or edge with nothing selected. Selected faces bevel all their edges. Choose an angle or Round, then drag in the view or type a size and press Enter. Esc cancels.';
+    'Select one or more faces or edges with Select (hold Shift to add more), or hover over a face or edge with nothing selected. Selected faces bevel all their edges. Choose an angle or Round, then click in the view, move the mouse to set the size, and click again. Or type a size and press Enter. Esc cancels.';
 
-  private drag: DragState | null = null;
+  private session: BevelSession | null = null;
   private hoverTarget: HoverTarget | null = null;
 
   protected resetState(): void {
-    this.drag = null;
+    this.session = null;
     this.hoverTarget = null;
   }
 
@@ -122,9 +122,10 @@ export class BevelTool extends TransformTool {
     app.view.setHoverFace(app.index, hit ? hit.faceId : null);
   }
 
-  private dragDistance(app: App, drag: DragState): number {
-    const travel = app.mouse.x - drag.startX - (app.mouse.y - drag.startY);
-    const raw = Math.max(0, travel * drag.unit);
+  /** Distance from the click point in any direction. */
+  private sessionDistance(app: App, session: BevelSession): number {
+    const travel = Math.hypot(app.mouse.x - session.startX, app.mouse.y - session.startY);
+    const raw = travel * session.unit;
     return app.gridSnap ? Math.max(0, snapLengthToGrid(raw, app.gridStep)) : raw;
   }
 
@@ -157,9 +158,9 @@ export class BevelTool extends TransformTool {
   }
 
   onMove(app: App): void {
-    const drag = this.drag;
-    if (drag) {
-      this.showPreview(app, drag.edges, this.dragDistance(app, drag));
+    const session = this.session;
+    if (session) {
+      this.showPreview(app, session.edges, this.sessionDistance(app, session));
       return;
     }
     if (this.selectedEdges(app).length > 0) {
@@ -172,12 +173,20 @@ export class BevelTool extends TransformTool {
   }
 
   onPointerDown(app: App): void {
+    const session = this.session;
+    if (session) {
+      // The second click finishes the bevel. A click at the start point keeps it open.
+      const dist = this.sessionDistance(app, session);
+      if (dist < 1e-4) return;
+      this.commitBevel(app, session.edges, dist);
+      return;
+    }
     const edges = this.targetEdges(app);
     if (edges.length === 0) {
       app.flash(this.emptyMessage(app));
       return;
     }
-    this.drag = {
+    this.session = {
       startX: app.mouse.x,
       startY: app.mouse.y,
       unit: this.unitsPerPixel(app, edges),
@@ -186,18 +195,6 @@ export class BevelTool extends TransformTool {
     this.preview.reset(app);
     app.view.setHoverFace(app.index, null);
     app.view.setHoverEdge(app.index, null);
-  }
-
-  onPointerUp(app: App): void {
-    const drag = this.drag;
-    if (!drag) return;
-    this.resetState();
-    const dist = this.dragDistance(app, drag);
-    if (dist < 1e-4) {
-      this.reset(app);
-      return;
-    }
-    this.commitBevel(app, drag.edges, dist);
   }
 
   private commitBevel(app: App, edges: [number, number][], dist: number): void {
@@ -224,7 +221,7 @@ export class BevelTool extends TransformTool {
       );
       return false;
     }
-    const edges = this.drag?.edges ?? this.targetEdges(app);
+    const edges = this.session?.edges ?? this.targetEdges(app);
     if (edges.length === 0) {
       app.flash(this.emptyMessage(app));
       return false;

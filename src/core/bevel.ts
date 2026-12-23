@@ -1769,6 +1769,14 @@ function bevelGeneralEdges(
         }
       }
     }
+    // A bevel face that ends at a flipped corner patch follows that patch.
+    // A wall face that runs past a rim (for example the inner wall of a
+    // collar) is twisted there: its hole corner must show the same side as
+    // the rim cut it meets, not the outside of the wall below the rim.
+    for (const face of work.faces.values()) {
+      if (faceKind.get(face.id) !== 'bevel' || flipped.has(face.id)) continue;
+      if (neighborsOf(face, ['cap']).some((id) => flipped.has(id))) flipped.add(face.id);
+    }
     for (const wid of flipped) {
       const face = work.faces.get(wid);
       if (face) face.loops = face.loops.map((loop) => [...loop].reverse());
@@ -2554,6 +2562,145 @@ function mergeComponent(target: Model, source: Model, comp: ModelComponent): voi
 }
 
 /**
+ * Flip the convex bevel of a whole top edge ring inside out under a rim. A
+ * normal bevel cuts the walls down and moves the top face inward, which leaves
+ * the rim hole edge floating above an open slot. Reflecting every vertex above
+ * the bottom in the rim normal about the middle of the cut lifts the wall tops
+ * back onto the hole edge and turns the cut into a cove that runs from the hole
+ * edge down to the lowered top face. The solid stays closed and the rounded
+ * bevel stays in view from above. Returns false, with `sub` unchanged, when
+ * `sub` is not a box top cut in the expected shape.
+ */
+function recessUnderRim(
+  sub: Model,
+  origin: Model,
+  rimFace: Face,
+  hole: number[],
+  topId: number,
+  wallIds: number[],
+): boolean {
+  const TOL = 2e-3;
+  const rimNormal = origin.faceNormal(rimFace);
+  const height = (p: Vector3): number => rimNormal.dot(p);
+  const pos = (id: number): Vector3 | null => {
+    const v = sub.vertices.get(id);
+    return v ? new Vector3(v.x, v.y, v.z) : null;
+  };
+  if (hole.length < 3 || wallIds.length !== hole.length) return false;
+  if (new Set(wallIds).size !== wallIds.length) return false;
+  const holePos: Vector3[] = [];
+  for (const id of hole) {
+    const v = origin.vertices.get(id);
+    if (!v) return false;
+    holePos.push(new Vector3(v.x, v.y, v.z));
+  }
+  const hTop = height(holePos[0]);
+  for (const p of holePos) if (Math.abs(height(p) - hTop) > TOL) return false;
+  for (let i = 0; i < holePos.length; i++) {
+    for (let j = i + 1; j < holePos.length; j++) {
+      if (holePos[i].distanceTo(holePos[j]) < TOL) return false;
+    }
+  }
+  // The top face must close the hole loop and face the same way as the rim.
+  const top = origin.faces.get(topId);
+  const topSub = sub.faces.get(topId);
+  if (!top || !topSub || top.loops.length !== 1 || topSub.loops.length !== 1) return false;
+  if (origin.faceNormal(top).dot(rimNormal) < 0.999) return false;
+  if (sub.faceNormal(topSub).dot(rimNormal) < 0.999) return false;
+  const topLoop = top.loops[0];
+  if (topLoop.length !== hole.length || topLoop.some((id) => !hole.includes(id))) return false;
+  for (const id of topSub.loops[0]) {
+    const p = pos(id);
+    if (!p || Math.abs(height(p) - hTop) > TOL) return false;
+  }
+  // Heights of the cut box: bottom plane, wall top ring, rim plane.
+  let hBot = Infinity;
+  for (const v of sub.vertices.values()) {
+    hBot = Math.min(hBot, height(new Vector3(v.x, v.y, v.z)));
+  }
+  let hWallTop = Infinity;
+  for (const v of sub.vertices.values()) {
+    const hv = height(new Vector3(v.x, v.y, v.z));
+    if (hv > hBot + TOL && hv < hWallTop) hWallTop = hv;
+  }
+  if (!(hTop - hWallTop > EPS) || !(hWallTop - hBot > EPS)) return false;
+  for (const v of sub.vertices.values()) {
+    const hv = height(new Vector3(v.x, v.y, v.z));
+    if (hv <= hBot + TOL) continue;
+    if (hv < hWallTop - TOL || hv > hTop + TOL) return false;
+  }
+  // Lift each wall top corner straight up to its rim hole vertex.
+  const rename = new Map<number, number>();
+  const spent = new Set<number>();
+  for (const id of wallIds) {
+    const wall = sub.faces.get(id);
+    if (!wall || wall.loops.length !== 1 || wall.loops[0].length !== 4) return false;
+    const loop = wall.loops[0];
+    const topIds: number[] = [];
+    for (const vid of loop) {
+      const p = pos(vid);
+      if (!p) return false;
+      const hv = height(p);
+      if (Math.abs(hv - hWallTop) <= TOL) topIds.push(vid);
+      else if (Math.abs(hv - hBot) > TOL) return false;
+    }
+    if (topIds.length !== 2) return false;
+    const i0 = loop.indexOf(topIds[0]);
+    const i1 = loop.indexOf(topIds[1]);
+    if ((i0 + 1) % 4 !== i1 && (i1 + 1) % 4 !== i0) return false;
+    const hits: number[] = [];
+    for (const vid of topIds) {
+      const p = pos(vid)!;
+      const at = p.clone().addScaledVector(rimNormal, hTop + hWallTop - 2 * height(p));
+      const k = holePos.findIndex((q) => q.distanceTo(at) <= TOL);
+      if (k < 0) return false;
+      const had = rename.get(vid);
+      if (had !== undefined) {
+        // A top corner shared with the wall that was checked before.
+        if (had !== hole[k]) return false;
+      } else {
+        if (spent.has(k)) return false;
+        spent.add(k);
+        rename.set(vid, hole[k]);
+      }
+      hits.push(k);
+    }
+    const n = hole.length;
+    if ((hits[0] + 1) % n !== hits[1] && (hits[1] + 1) % n !== hits[0]) return false;
+  }
+  if (rename.size !== hole.length) return false;
+  for (const vid of hole) {
+    if (sub.vertices.has(vid) && !rename.has(vid)) return false;
+  }
+  // Apply: mirror all vertices above the bottom, then rename the wall top
+  // ring to the original rim hole vertices. Pull the cove rows toward the rim
+  // plane by the square of their depth, so the cove leaves the rim edge at a
+  // clear slope instead of grazing the wall behind it. The wall top and the
+  // lowered top face keep their places.
+  const depth = hTop - hWallTop;
+  for (const v of sub.vertices.values()) {
+    const p = new Vector3(v.x, v.y, v.z);
+    const hv = height(p);
+    if (hv <= hBot + TOL) continue;
+    const q = p.addScaledVector(rimNormal, hTop + hWallTop - 2 * hv);
+    const d = hTop - height(q);
+    q.addScaledVector(rimNormal, d - (d * d) / depth);
+    v.x = q.x;
+    v.y = q.y;
+    v.z = q.z;
+  }
+  for (const f of sub.faces.values()) {
+    f.loops = f.loops.map((loop) => loop.map((vid) => rename.get(vid) ?? vid));
+  }
+  for (const vid of rename.keys()) sub.vertices.delete(vid);
+  for (const vid of hole) {
+    const v = origin.vertices.get(vid);
+    if (v) sub.vertices.set(vid, { ...v });
+  }
+  return true;
+}
+
+/**
  * Bevel each given edge by `distance` inches. Connected convex solids use the
  * mitering cut path even when the model also holds other solids. Other solids
  * use the general trim path. Returns true when the model was changed.
@@ -2615,7 +2762,8 @@ export function bevelEdges(
     const sub = buildComponentModel(model, comp, combined.nextVertexId, combined.nextFaceId, rims);
     let ok = false;
     const fullSolid = componentFullySelected(sub, groupEdges);
-    if (isConvexSolid(sub)) {
+    const convex = isConvexSolid(sub);
+    if (convex) {
       if (settings.round && fullSolid) {
         // A full-solid rounded bevel is all or nothing. Do not fall back to
         // independent edge cuts, which can fold when the radius is too large.
@@ -2632,6 +2780,51 @@ export function bevelEdges(
       ok = bevelGeneralComponent(sub, groupEdges, distance, settings);
     }
     if (ok) {
+      if (convex) {
+        // A bevel of a whole top edge ring under a flat rim would leave the
+        // rim hole edge floating over the cut. Flip the cut inside out there
+        // instead, so the walls reach the rim again and the cut becomes a cove
+        // from the hole edge down to the lowered top face.
+        const chosen = new Set(groupEdges.map(([a, b]) => edgeKey(a, b)));
+        for (const id of rims) {
+          const rimFace = model.faces.get(id);
+          if (!rimFace || rimFace.loops.length !== 2) continue;
+          const hole = rimFace.loops[1];
+          const holeKeys = new Set<string>();
+          for (let i = 0; i < hole.length; i++) {
+            holeKeys.add(edgeKey(hole[i], hole[(i + 1) % hole.length]));
+          }
+          if (holeKeys.size !== hole.length || chosen.size !== hole.length) continue;
+          if (![...holeKeys].every((k) => chosen.has(k))) continue;
+          const rimNormal = model.faceNormal(rimFace);
+          let topId = -1;
+          const wallIds: number[] = [];
+          let ringOK = true;
+          for (let i = 0; i < hole.length && ringOK; i++) {
+            const pair = adjacentFaces(model, hole[i], hole[(i + 1) % hole.length]);
+            if (!pair) {
+              ringOK = false;
+              break;
+            }
+            let top: Face | undefined;
+            let wall: Face | undefined;
+            for (const f of pair) {
+              const d = model.faceNormal(f).dot(rimNormal);
+              if (d > 0.999) top = f;
+              else if (Math.abs(d) < 0.5) wall = f;
+            }
+            if (!top || !wall) {
+              ringOK = false;
+              break;
+            }
+            if (topId < 0) topId = top.id;
+            else if (topId !== top.id) ringOK = false;
+            if (!wallIds.includes(wall.id)) wallIds.push(wall.id);
+          }
+          if (!ringOK || topId < 0 || wallIds.length !== hole.length) continue;
+          if (recessUnderRim(sub, model, rimFace, hole, topId, wallIds)) break;
+        }
+      }
       mergeComponent(combined, sub, comp);
       // Rejoin the rim faces unchanged, keeping any vertex they still use.
       for (const id of rims) {
