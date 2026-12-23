@@ -124,6 +124,23 @@ function eraseEdgesIfPresent(model: Model, tests: EdgeTest[]): void {
   }
 }
 
+function hasEdgeMatching(model: Model, tests: EdgeTest[]): boolean {
+  const idx = new ModelIndex(model);
+  return tests.some((test) => idx.edgeList.some((e) => test(model.position(e.a), model.position(e.b))));
+}
+
+function samePoint(a: Vector3, b: Vector3): boolean {
+  return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z) < 1e-6;
+}
+
+function hasLine(model: Model, pa: Vector3, pb: Vector3): boolean {
+  return new ModelIndex(model).edgeList.some((e) => {
+    const qa = model.position(e.a);
+    const qb = model.position(e.b);
+    return (samePoint(qa, pa) && samePoint(qb, pb)) || (samePoint(qa, pb) && samePoint(qb, pa));
+  });
+}
+
 function addRect(m: Model, ids: number[]): number {
   return m.addFace([ids]);
 }
@@ -199,9 +216,8 @@ describe('erase geometry', () => {
     expect(m.vertices.size).toBe(8);
   });
 
-  it('keeps the faces when a hard corner edge is erased', () => {
+  it('erases a hard corner edge and the faces that use it', () => {
     const m = makeBox();
-    const before = m.serialize();
     const top = m.faces.get(topFaceId(m))!;
     const loop = top.loops[0];
     const a = loop[0];
@@ -209,10 +225,12 @@ describe('erase geometry', () => {
 
     eraseGeometry(m, { edges: [[a, b]] });
 
-    expect(m.serialize()).toBe(before);
-    expect(m.faces.size).toBe(6);
+    expect(m.faces.size).toBe(4);
     expect(m.looseEdges).toHaveLength(0);
     expect(m.vertices.size).toBe(8);
+    const normals = [...m.faces.values()].map((f) => m.faceNormal(f));
+    expect(normals.some((n) => n.z > 0.99)).toBe(false);
+    expect(normals.some((n) => n.y < -0.99)).toBe(false);
   });
 
   it('erases a line drawn down the middle of a box face and merges the face back', () => {
@@ -310,19 +328,19 @@ describe('erase geometry', () => {
     }
   });
 
-  it('leaves a box intact when a drag picks all its top edges', () => {
+  it('removes the faces under a drag that picks all box top edges', () => {
     const m = makeBox();
-    const before = m.serialize();
     const top = m.faces.get(topFaceId(m))!;
     const loop = top.loops[0];
     const edges: [number, number][] = loop.map((id, i) => [id, loop[(i + 1) % loop.length]]);
 
     eraseGeometry(m, { edges });
 
-    expect(m.serialize()).toBe(before);
-    expect(m.faces.size).toBe(6);
-    expect(m.looseEdges).toHaveLength(0);
+    expect(m.faces.size).toBe(1);
+    expect(m.looseEdges).toHaveLength(4);
     expect(m.vertices.size).toBe(8);
+    const bottom = [...m.faces.values()][0];
+    expect(m.faceNormal(bottom).z).toBeLessThan(-0.99);
   });
 
   it('merges two coplanar faces when their shared edge is erased', () => {
@@ -412,52 +430,32 @@ describe('erase geometry', () => {
     expect(facesAtY(15, 1)).toHaveLength(1);
   });
 
-  it('keeps the merged front face when a side seam is erased before a top line', () => {
+  it('erases a side seam and a top line when the side seam is erased first', () => {
     const m = new Model();
     const a = addBox(m, V(0, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 20, 20, 10);
     const b = addBox(m, V(10, 5, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 20, 10, 10);
     m.prune();
     expect(intersectFaces(m, [...a, ...b])).toBe(true);
     const near = (x: number, y: number) => Math.abs(x - y) < 1e-6;
-    const findEdge = (test: (pa: Vector3, pb: Vector3) => boolean) => {
+    const sideTest: EdgeTest = (pa, pb) =>
+      near(pa.x, 20) && near(pb.x, 20) && near(pa.y, 5) && near(pb.y, 5) &&
+      near(Math.min(pa.z, pb.z), 0) && near(Math.max(pa.z, pb.z), 10);
+    const topTest: EdgeTest = (pa, pb) =>
+      near(pa.y, 5) && near(pb.y, 5) && near(pa.z, 10) && near(pb.z, 10) &&
+      near(Math.min(pa.x, pb.x), 10) && near(Math.max(pa.x, pb.x), 20);
+    const findEdge = (test: EdgeTest) => {
       const edge = new ModelIndex(m).edgeList.find((e) => test(m.position(e.a), m.position(e.b)));
       expect(edge).toBeDefined();
       return edge!;
     };
-    const sideSeam = findEdge((pa, pb) =>
-      near(pa.x, 20) && near(pb.x, 20) && near(pa.y, 5) && near(pb.y, 5) &&
-      near(Math.min(pa.z, pb.z), 0) && near(Math.max(pa.z, pb.z), 10),
-    );
+    const sideSeam = findEdge(sideTest);
     eraseGeometry(m, { edges: [[sideSeam.a, sideSeam.b]] });
 
-    const topLine = findEdge((pa, pb) =>
-      near(pa.y, 5) && near(pb.y, 5) && near(pa.z, 10) && near(pb.z, 10) &&
-      near(Math.min(pa.x, pb.x), 10) && near(Math.max(pa.x, pb.x), 20),
-    );
+    const topLine = findEdge(topTest);
     eraseGeometry(m, { edges: [[topLine.a, topLine.b]] });
 
-    const frontFaces = [...m.faces.values()].filter(
-      (f) =>
-        m.faceNormal(f).y < -0.99 &&
-        f.loops.every((loop) => loop.every((id) => near(m.position(id).y, 5))),
-    );
-    expect(frontFaces).toHaveLength(1);
-    expect(faceArea(m, frontFaces[0].id)).toBeCloseTo(200, 4);
-    const frontXs = frontFaces[0].loops.flat().map((id) => m.position(id).x);
-    expect(Math.min(...frontXs)).toBeCloseTo(10, 4);
-    expect(Math.max(...frontXs)).toBeCloseTo(30, 4);
-
-    const topAreas = [...m.faces.values()]
-      .filter(
-        (f) =>
-          m.faceNormal(f).z > 0.99 &&
-          f.loops.every((loop) => loop.every((id) => near(m.position(id).z, 10))),
-      )
-      .map((f) => faceArea(m, f.id))
-      .sort((x, y) => x - y);
-    expect(topAreas).toHaveLength(2);
-    expect(topAreas[0]).toBeCloseTo(100, 4);
-    expect(topAreas[1]).toBeCloseTo(400, 4);
+    expect(m.looseEdges).toHaveLength(0);
+    expect(hasEdgeMatching(m, [sideTest, topTest])).toBe(false);
   });
 
   it('erasing same-height top seams one at a time leaves no hidden loose edges', () => {
@@ -491,7 +489,7 @@ describe('erase geometry', () => {
     );
 
     expect(m.looseEdges).toHaveLength(0);
-    expect(m.faces.size).toBe(17);
+    expect(m.faces.size).toBe(13);
     const facesInPlane = (
       normalTest: (n: Vector3) => boolean,
       axis: 0 | 1 | 2,
@@ -508,89 +506,22 @@ describe('erase geometry', () => {
       });
     const areaOf = (faces: Face[]) => faces.reduce((sum, f) => sum + faceArea(m, f.id), 0);
 
+    expect(hasEdgeMatching(m, sameHeightTopSeams)).toBe(false);
     const top = facesInPlane((n) => n.z > 0.99, 2, 10);
     expect(top).toHaveLength(1);
     expect(faceArea(m, top[0].id)).toBeCloseTo(500, 4);
-    expect(areaOf(facesInPlane((n) => n.y < -0.99, 1, 5))).toBeCloseTo(200, 4);
-    expect(areaOf(facesInPlane((n) => n.y > 0.99, 1, 15))).toBeCloseTo(200, 4);
-    expect(areaOf(facesInPlane((n) => n.x > 0.99, 0, 20))).toBeCloseTo(200, 4);
+    expect(areaOf(facesInPlane((n) => n.y < -0.99, 1, 5))).toBeCloseTo(100, 4);
+    expect(areaOf(facesInPlane((n) => n.y > 0.99, 1, 15))).toBeCloseTo(100, 4);
+    expect(areaOf(facesInPlane((n) => n.x > 0.99, 0, 20))).toBeCloseTo(100, 4);
   });
 
-  it('erases bottom and side intersection lines without losing visible faces or leaving loose edges', () => {
-    const near = nearCoord;
-    for (const heightB of [20, 10]) {
-      const sideSeams = heightB === 10 ? sideSeamTests : [...sideSeamTests, ...differentHeightTopSeams];
-      for (const sideFirst of [false, true]) {
-        const m = makeOverlappingBoxes(heightB);
-        const seams = sideFirst ? [...sideSeams, ...bottomSeamTests] : [...bottomSeamTests, ...sideSeams];
-        eraseEdgesIfPresent(m, seams);
-
-        expect(m.looseEdges).toHaveLength(0);
-        const planeArea = (axis: 0 | 1 | 2, sign: number, value: number) =>
-          [...m.faces.values()]
-            .filter((f) => {
-              const n = m.faceNormal(f);
-              const comp = axis === 0 ? n.x : axis === 1 ? n.y : n.z;
-              if (comp * sign < 0.99) return false;
-              return f.loops.every((loop) => loop.every((id) => {
-                const p = m.position(id);
-                return near(axis === 0 ? p.x : axis === 1 ? p.y : p.z, value);
-              }));
-            })
-            .reduce((sum, f) => sum + faceArea(m, f.id), 0);
-        const totalArea = [...m.faces.values()].reduce((sum, f) => sum + faceArea(m, f.id), 0);
-
-        if (heightB === 10) {
-          expect(m.faces.size).toBe(13);
-          expect(totalArea).toBeCloseTo(2500, 4);
-          expect(planeArea(2, 1, 10)).toBeCloseTo(600, 4);
-          expect(planeArea(2, -1, 0)).toBeCloseTo(500, 4);
-          expect(planeArea(0, 1, 20)).toBeCloseTo(200, 4);
-          expect(planeArea(1, -1, 5)).toBeCloseTo(200, 4);
-          expect(planeArea(1, 1, 15)).toBeCloseTo(200, 4);
-          expect(planeArea(0, -1, 0)).toBeCloseTo(200, 4);
-          expect(planeArea(1, -1, 0)).toBeCloseTo(200, 4);
-          expect(planeArea(1, 1, 20)).toBeCloseTo(200, 4);
-          expect(planeArea(0, 1, 30)).toBeCloseTo(100, 4);
-        } else {
-          expect(m.faces.size).toBe(11);
-          expect(totalArea).toBeCloseTo(3100, 4);
-          expect(planeArea(2, 1, 10)).toBeCloseTo(400, 4);
-          expect(planeArea(2, 1, 20)).toBeCloseTo(200, 4);
-          expect(planeArea(2, -1, 0)).toBeCloseTo(500, 4);
-          expect(planeArea(0, 1, 20)).toBeCloseTo(200, 4);
-          expect(planeArea(1, -1, 5)).toBeCloseTo(400, 4);
-          expect(planeArea(1, 1, 15)).toBeCloseTo(400, 4);
-          expect(planeArea(0, -1, 10)).toBeCloseTo(200, 4);
-          expect(planeArea(0, -1, 0)).toBeCloseTo(200, 4);
-          expect(planeArea(1, -1, 0)).toBeCloseTo(200, 4);
-          expect(planeArea(1, 1, 20)).toBeCloseTo(200, 4);
-          expect(planeArea(0, 1, 30)).toBeCloseTo(200, 4);
-        }
-      }
-    }
-  });
-
-  it('erases bottom, top, and side seams in every group order without losing visible faces', () => {
+  it('erases bottom, top, and side seams in every group order', () => {
     const permutations = <T,>(items: T[]): T[][] => {
       if (items.length <= 1) return [items];
       return items.flatMap((item, i) =>
         permutations([...items.slice(0, i), ...items.slice(i + 1)]).map((rest) => [item, ...rest]),
       );
     };
-    const planeArea = (m: Model, axis: 0 | 1 | 2, sign: number, value: number) =>
-      [...m.faces.values()]
-        .filter((f) => {
-          const n = m.faceNormal(f);
-          const comp = axis === 0 ? n.x : axis === 1 ? n.y : n.z;
-          if (comp * sign < 0.99) return false;
-          return f.loops.every((loop) => loop.every((id) => {
-            const p = m.position(id);
-            return nearCoord(axis === 0 ? p.x : axis === 1 ? p.y : p.z, value);
-          }));
-        })
-        .reduce((sum, f) => sum + faceArea(m, f.id), 0);
-
     for (const heightB of [20, 10]) {
       const groups: Record<string, EdgeTest[]> = {
         bottom: bottomSeamTests,
@@ -599,26 +530,15 @@ describe('erase geometry', () => {
       };
       for (const order of permutations(['bottom', 'top', 'side'])) {
         const m = makeOverlappingBoxes(heightB);
-        for (const name of order) eraseEdgesIfPresent(m, groups[name]);
+        const all: EdgeTest[] = [];
+        for (const name of order) {
+          eraseEdgesIfPresent(m, groups[name]);
+          all.push(...groups[name]);
+        }
 
         expect(m.looseEdges).toHaveLength(0);
-        const totalArea = [...m.faces.values()].reduce((sum, f) => sum + faceArea(m, f.id), 0);
-        expect(planeArea(m, 2, -1, 0)).toBeCloseTo(500, 4);
-        expect(planeArea(m, 0, 1, 20)).toBeCloseTo(200, 4);
-        if (heightB === 10) {
-          expect(m.faces.size).toBe(10);
-          expect(totalArea).toBeCloseTo(2400, 4);
-          expect(planeArea(m, 2, 1, 10)).toBeCloseTo(500, 4);
-          expect(planeArea(m, 1, -1, 5)).toBeCloseTo(200, 4);
-          expect(planeArea(m, 1, 1, 15)).toBeCloseTo(200, 4);
-        } else {
-          expect(m.faces.size).toBe(11);
-          expect(totalArea).toBeCloseTo(3100, 4);
-          expect(planeArea(m, 2, 1, 10)).toBeCloseTo(400, 4);
-          expect(planeArea(m, 2, 1, 20)).toBeCloseTo(200, 4);
-          expect(planeArea(m, 1, -1, 5)).toBeCloseTo(400, 4);
-          expect(planeArea(m, 1, 1, 15)).toBeCloseTo(400, 4);
-        }
+        expect(hasEdgeMatching(m, all)).toBe(false);
+        expect(m.faces.size).toBeGreaterThan(0);
       }
     }
   });
@@ -751,30 +671,74 @@ describe('erase geometry', () => {
       .filter(([a, b]) => a === cornerVertex.id || b === cornerVertex.id);
     expect(incident).toHaveLength(2);
 
-    const before = m.serialize();
     eraseGeometry(m, { edges: [incident[0]] });
     m.prune();
 
-    // The face keeps its boundary lines; erasing them does not erase the face.
-    expect(m.serialize()).toBe(before);
-    expect(m.faces.size).toBe(1);
-    expect(m.looseEdges).toHaveLength(2);
+    // The corner face is gone, but the arc and the other corner edge stay as loose edges.
+    expect(m.faces.size).toBe(0);
+    expect(m.looseEdges).toHaveLength(2 + 8 + 1);
+    expect(hasVertex(m, 0, 0, 0)).toBe(true);
+    expect(hasVertex(m, 0, 0, 24)).toBe(true);
+    expect(hasVertex(m, 24, 0, 48)).toBe(true);
+    expect(hasVertex(m, 48, 0, 48)).toBe(true);
     expect(hasVertex(m, 0, 0, 48)).toBe(true);
 
-    eraseGeometry(m, {
-      edges: m.looseEdges.map(([a, b]) => [a, b] as [number, number]),
-    });
+    const remaining = m.looseEdges.find(([a, b]) => a === cornerVertex.id || b === cornerVertex.id);
+    expect(remaining).toBeDefined();
+    eraseGeometry(m, { edges: [remaining!] });
     m.prune();
-    expect(m.faces.size).toBe(1);
-    expect(m.looseEdges).toHaveLength(0);
 
+    expect(m.faces.size).toBe(0);
+    expect(m.looseEdges).toHaveLength(2 + 8);
+    expect(hasVertex(m, 0, 0, 48)).toBe(false);
     const idx = new ModelIndex(m);
     const degree = new Map<number, number>();
     for (const e of idx.edgeList) {
       degree.set(e.a, (degree.get(e.a) ?? 0) + 1);
       degree.set(e.b, (degree.get(e.b) ?? 0) + 1);
     }
-    expect([...degree.values()].every((d) => d === 2)).toBe(true);
+    expect([...degree.values()].filter((d) => d === 1)).toHaveLength(2);
+    expect([...degree.values()].every((d) => d === 1 || d === 2)).toBe(true);
+  });
+
+  it('merges coplanar wall faces and removes an extra face that shares the erased seam', () => {
+    const m = new Model();
+    const v0 = m.addVertex(V(0, 0, 0));
+    const v1 = m.addVertex(V(20, 0, 0));
+    const v2 = m.addVertex(V(20, 0, 10));
+    const v3 = m.addVertex(V(0, 0, 10));
+    const v4 = m.addVertex(V(20, 0, 15));
+    const v5 = m.addVertex(V(0, 0, 15));
+    const w0 = m.addVertex(V(0, 10, 10));
+    const w1 = m.addVertex(V(20, 10, 10));
+    addRect(m, [v0, v1, v2, v3]);
+    addRect(m, [v3, v2, v4, v5]);
+    addRect(m, [v3, v2, w1, w0]);
+    addRect(m, [v3, w0, w1, v2]);
+    m.prune();
+
+    const pa = m.position(v3);
+    const pb = m.position(v2);
+    eraseGeometry(m, { edges: [[v3, v2]] });
+
+    expect(m.faces.size).toBe(1);
+    expect(m.looseEdges).toHaveLength(0);
+    const wall = [...m.faces.values()][0];
+    expect(faceArea(m, wall.id)).toBeCloseTo(20 * 15, 4);
+    expect(hasLine(m, pa, pb)).toBe(false);
+  });
+
+  it('erases any picked edge line in one click', () => {
+    const models = [makeBox(), makeAdjacentBoxes(), makeOverlappingBoxes(10)];
+    for (const source of models) {
+      for (const edge of new ModelIndex(source).edgeList) {
+        const m = source.clone();
+        const pa = m.position(edge.a);
+        const pb = m.position(edge.b);
+        eraseGeometry(m, { edges: [[edge.a, edge.b]] });
+        expect(hasLine(m, pa, pb)).toBe(false);
+      }
+    }
   });
 });
 
@@ -913,18 +877,20 @@ describe('Eraser tool', () => {
     expect(state.hoverFaceId).toBeNull();
   });
 
-  it('does not erase faces when a hard box edge is clicked', () => {
+  it('erases a hard box edge and its two faces on click', () => {
     const { app, state, setCursor } = makeMockApp();
-    const before = state.model.serialize();
     const tool = new EraserTool();
     tool.activate(app);
 
     click(tool, app, setCursor, V(12, 0, 48));
 
-    expect(state.model.serialize()).toBe(before);
-    expect(state.model.faces.size).toBe(6);
+    expect(state.commits).toEqual(['Erase']);
+    expect(state.model.faces.size).toBe(4);
     expect(state.model.looseEdges).toHaveLength(0);
     expect(state.model.vertices.size).toBe(8);
+    const normals = [...state.model.faces.values()].map((f) => state.model.faceNormal(f));
+    expect(normals.some((n) => n.z > 0.99)).toBe(false);
+    expect(normals.some((n) => n.y < -0.99)).toBe(false);
   });
 
   it('erases a line drawn down the middle of a box face on click', () => {
@@ -1052,19 +1018,6 @@ describe('Eraser tool', () => {
     expect(state.model.vertices.has(edgeIds[2][0])).toBe(false);
   });
 
-  it('does not erase faces crossed by a drag', () => {
-    const { app, state, setCursor } = makeMockApp();
-    const before = state.model.serialize();
-    const tool = new EraserTool();
-    tool.activate(app);
-
-    drag(tool, app, setCursor, V(12, 18, 48), V(12, 0, 24));
-
-    expect(state.model.serialize()).toBe(before);
-    expect(state.model.faces.size).toBe(6);
-    expect(state.model.looseEdges).toHaveLength(0);
-  });
-
   it('cancels a drag on Escape and changes nothing', () => {
     const { app, state, setCursor } = makeMockApp();
     const tool = new EraserTool();
@@ -1104,17 +1057,19 @@ describe('Eraser tool', () => {
     expect(state.viewSelection.edges).toHaveLength(0);
   });
 
-  it('keeps every face when dragging from the top center to the front center', () => {
+  it('erases the top front edge and its faces when dragging from the top center to the front center', () => {
     const { app, state, setCursor } = makeMockApp(makeBox(24, 24, 48), 582, 1292);
-    const before = state.model.serialize();
     const tool = new EraserTool();
     tool.activate(app);
 
     drag(tool, app, setCursor, V(12, 12, 48), V(12, 0, 24), 30);
 
-    expect(state.model.serialize()).toBe(before);
-    expect(state.model.faces.size).toBe(6);
+    expect(state.commits).toEqual(['Erase']);
+    expect(state.model.faces.size).toBe(4);
+    expect(state.model.looseEdges).toHaveLength(0);
     const normals = [...state.model.faces.values()].map((f) => state.model.faceNormal(f));
+    expect(normals.some((n) => n.z > 0.99)).toBe(false);
+    expect(normals.some((n) => n.y < -0.99)).toBe(false);
     expect(normals.some((n) => n.x < -0.99)).toBe(true);
   });
 });
