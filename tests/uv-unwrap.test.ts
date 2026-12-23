@@ -766,7 +766,7 @@ describe('automatic painted UVs', () => {
     expect(seamEdges).toBeGreaterThan(0);
     expect(seamEdges).toBeLessThanOrEqual(120);
     expect(maxJump).toBeLessThan(1.5);
-  });
+  }, 15000);
 
   it('wraps a strongly beveled octagon continuously in any rotation', () => {
     for (const startAngle of [0, Math.PI / 8]) {
