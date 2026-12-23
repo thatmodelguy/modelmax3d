@@ -41,7 +41,6 @@ export interface WindowParams {
   cols: number;
   muntin_width: number;
   muntin_depth: number;
-  glass_thickness: number;
   glass_inset_z: number;
   cut_wall_opening: boolean;
   /** Also cut a matching hole in a thin parallel back wall face and add reveal faces. */
@@ -59,7 +58,6 @@ export const DEFAULT_WINDOW_PARAMS: WindowParams = {
   cols: 2,
   muntin_width: m(0.02),
   muntin_depth: m(0.025),
-  glass_thickness: m(0.008),
   glass_inset_z: 0,
   cut_wall_opening: true,
   cut_through_wall: false,
@@ -75,7 +73,6 @@ export const WINDOW_NUMERIC_KEYS = [
   'cols',
   'muntin_width',
   'muntin_depth',
-  'glass_thickness',
   'glass_inset_z',
 ] as const;
 export type WindowNumericKey = (typeof WINDOW_NUMERIC_KEYS)[number];
@@ -147,11 +144,6 @@ export function clampWindowParams(raw: Partial<WindowParams>, width: number, hei
     cols,
     muntin_width: Math.max(0, muntin_width),
     muntin_depth: clamp(finite(raw.muntin_depth, DEFAULT_WINDOW_PARAMS.muntin_depth), 0.01, 10000),
-    glass_thickness: clamp(
-      finite(raw.glass_thickness, DEFAULT_WINDOW_PARAMS.glass_thickness),
-      0.001,
-      10000,
-    ),
     glass_inset_z: clamp(finite(raw.glass_inset_z, DEFAULT_WINDOW_PARAMS.glass_inset_z), -10000, 10000),
     cut_wall_opening,
     cut_through_wall,
@@ -316,7 +308,7 @@ function addRing(
   );
 }
 
-/** Build all axis-aligned part boxes in definition-local window coordinates. */
+/** Build all axis-aligned frame boxes and flat glass panes in definition-local window coordinates. */
 export function buildWindowParts(raw: Partial<WindowParams>, width: number, height: number): WindowPart[] {
   const params = clampWindowParams(raw, width, height);
   const parts: WindowPart[] = [];
@@ -384,8 +376,6 @@ export function buildWindowParts(raw: Partial<WindowParams>, width: number, heig
   }
 
   const zGlass = zCenter + params.glass_inset_z;
-  const zGlass0 = zGlass - params.glass_thickness / 2;
-  const zGlass1 = zGlass + params.glass_thickness / 2;
   for (let r = 0; r < params.rows; r++) {
     const v0 = glassV0 + r * (paneH + muntinWidth);
     for (let c = 0; c < params.cols; c++) {
@@ -396,8 +386,8 @@ export function buildWindowParts(raw: Partial<WindowParams>, width: number, heig
         u1: u0 + paneW,
         v0,
         v1: v0 + paneH,
-        z0: zGlass0,
-        z1: zGlass1,
+        z0: zGlass,
+        z1: zGlass,
       });
     }
   }
@@ -411,6 +401,16 @@ export function buildWindowModel(raw: Partial<WindowParams>, width: number, heig
   const unitY = new Vector3(0, 1, 0);
   const unitZ = new Vector3(0, 0, 1);
   for (const part of buildWindowParts(raw, width, height)) {
+    if (part.slot === 'glass') {
+      const ids = [
+        new Vector3(part.u0, part.v0, part.z0),
+        new Vector3(part.u1, part.v0, part.z0),
+        new Vector3(part.u1, part.v1, part.z0),
+        new Vector3(part.u0, part.v1, part.z0),
+      ].map((point) => model.addVertex(point));
+      model.addFace([ids], false, 1, WINDOW_GLASS_MATERIAL_ID);
+      continue;
+    }
     const faceIds = addBox(
       model,
       new Vector3(part.u0, part.v0, part.z0),
@@ -421,10 +421,9 @@ export function buildWindowModel(raw: Partial<WindowParams>, width: number, heig
       part.v1 - part.v0,
       part.z1 - part.z0,
     );
-    const materialId = part.slot === 'glass' ? WINDOW_GLASS_MATERIAL_ID : WINDOW_FRAME_MATERIAL_ID;
     for (const faceId of faceIds) {
       const face = model.faces.get(faceId);
-      if (face) face.materialId = materialId;
+      if (face) face.materialId = WINDOW_FRAME_MATERIAL_ID;
     }
   }
   return model;

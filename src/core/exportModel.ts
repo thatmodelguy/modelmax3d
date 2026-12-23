@@ -56,6 +56,16 @@ export const EXPORT_TEXTURE_MAP_KEYS: readonly ExportTextureMapKey[] = [
   'height',
 ];
 
+/** Suffix added to exported texture names so each map type is easy to identify. */
+export const EXPORT_TEXTURE_MAP_SUFFIX: Record<ExportTextureMapKey, string> = {
+  baseColor: 'color',
+  normal: 'normal',
+  roughness: 'roughness',
+  metalness: 'metallic',
+  ao: 'ambient_occlusion',
+  height: 'height',
+};
+
 export interface ExportMaterialInfo {
   name: string;
   color: [number, number, number];
@@ -235,8 +245,13 @@ function createMaterialCollector(source: ExportMaterialSource): {
             ? (info.texture ?? info.maps?.baseColor)
             : info.maps?.[mapKey];
         if (!textureInfo) continue;
-        const fallback = mapKey === 'baseColor' ? name : `${name}_${mapKey}`;
-        const resolved = takeTextureName(textureInfo, fallback, usedTextureNames);
+        const stem = `${name}_${EXPORT_TEXTURE_MAP_SUFFIX[mapKey]}`;
+        const ext = `.${textureExtension(textureInfo.mimeType)}`;
+        const resolved = takeTextureName(
+          { ...textureInfo, filename: `${stem}${ext}` },
+          stem,
+          usedTextureNames,
+        );
         if (resolved) maps[mapKey] = resolved;
       }
       const rawOpacity = info.opacity;

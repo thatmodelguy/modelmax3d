@@ -3244,14 +3244,14 @@ describe('App open, save and export', () => {
       await actions.confirmExportDialog();
       expect(h.exportErrorEl.textContent).toBe('');
       const objAnchors = h.body.children.filter((child) => child.tagName === 'a').slice(beforeAnchors);
-      expect(objAnchors.map((anchor) => anchor.download)).toEqual(['Room.mtl', 'Brick.png', 'Room.obj']);
+      expect(objAnchors.map((anchor) => anchor.download)).toEqual(['Room.mtl', 'Brick_color.png', 'Room.obj']);
       const objText = await blobByUrl.get(objAnchors[2].href)!.text();
       const mtlText = await blobByUrl.get(objAnchors[0].href)!.text();
       expect(objText).toContain('mtllib Room.mtl');
       expect(objText).toContain('usemtl Brick');
       expect(objText.split('\n').some((line) => line.startsWith('vt '))).toBe(true);
       expect(mtlText).toContain('newmtl Brick');
-      expect(mtlText).toContain('map_Kd Brick.png');
+      expect(mtlText).toContain('map_Kd Brick_color.png');
       expect([...new Uint8Array(await blobByUrl.get(objAnchors[1].href)!.arrayBuffer())]).toEqual([
         ...png,
       ]);
@@ -3263,11 +3263,11 @@ describe('App open, save and export', () => {
       h.exportScopeInput.value = 'all';
       await actions.confirmExportDialog();
       const fbxAnchors = h.body.children.filter((child) => child.tagName === 'a').slice(beforeFbxAnchors);
-      expect(fbxAnchors.map((anchor) => anchor.download)).toEqual(['Room.fbx', 'Brick.png']);
+      expect(fbxAnchors.map((anchor) => anchor.download)).toEqual(['Room.fbx', 'Brick_color.png']);
       const fbxBytes = new Uint8Array(await blobByUrl.get(fbxAnchors[0].href)!.arrayBuffer());
       expect(fbxBytes.length).toBeGreaterThan(0);
       const fbxText = new TextDecoder('latin1').decode(fbxBytes);
-      expect(fbxText).toContain('Brick.png');
+      expect(fbxText).toContain('Brick_color.png');
       expect(fbxText).toContain('LayerElementUV');
       expect(fbxBytes.some((_, i) => fbxBytes[i] === 137 && fbxBytes[i + 1] === 80 && fbxBytes[i + 2] === 78 && fbxBytes[i + 3] === 71)).toBe(true);
       expect(blobByUrl.get(fbxAnchors[1].href)!.type).toBe('image/png');
@@ -3284,7 +3284,7 @@ describe('App open, save and export', () => {
       await actions.confirmExportDialog();
       expect(h.exportErrorEl.textContent).toBe('');
       const ddsAnchors = h.body.children.filter((child) => child.tagName === 'a').slice(beforeDdsAnchors);
-      expect(ddsAnchors.map((anchor) => anchor.download)).toEqual(['Room.fbx', 'Brick.dds']);
+      expect(ddsAnchors.map((anchor) => anchor.download)).toEqual(['Room.fbx', 'Brick_color.dds']);
       const ddsBytes = new Uint8Array(await blobByUrl.get(ddsAnchors[1].href)!.arrayBuffer());
       expect(blobByUrl.get(ddsAnchors[1].href)!.type).toBe('image/vnd-ms.dds');
       expect(ddsBytes.length).toBe(128 + 4);
@@ -3296,7 +3296,7 @@ describe('App open, save and export', () => {
       expect(ddsView.getUint32(88, true)).toBe(32);
       const ddsFbxBytes = new Uint8Array(await blobByUrl.get(ddsAnchors[0].href)!.arrayBuffer());
       const ddsFbxText = new TextDecoder('latin1').decode(ddsFbxBytes);
-      expect(ddsFbxText).toContain('Brick.dds');
+      expect(ddsFbxText).toContain('Brick_color.dds');
       expect(ddsFbxText.indexOf('DDS ')).toBeGreaterThan(0);
       h.exportTextureFormatInput.value = 'png';
     } finally {
@@ -3385,21 +3385,21 @@ describe('App open, save and export', () => {
     const request = saveExportFiles.mock.calls[0][0];
     expect(request.extras.map((extra) => extra.filename)).toEqual([
       'Room.mtl',
-      'Brick_Base.png',
-      'Brick_Normal.png',
-      'Brick_Roughness.png',
-      'Brick_Metalness.png',
-      'Brick_AO.png',
-      'Brick_Height.png',
+      'PBR_Brick_color.png',
+      'PBR_Brick_normal.png',
+      'PBR_Brick_roughness.png',
+      'PBR_Brick_metallic.png',
+      'PBR_Brick_ambient_occlusion.png',
+      'PBR_Brick_height.png',
     ]);
     const mtl = request.extras[0].data;
     for (const line of [
-      'map_Kd Brick_Base.png',
-      'norm Brick_Normal.png',
-      'map_Pr Brick_Roughness.png',
-      'map_Pm Brick_Metalness.png',
-      'map_Ka Brick_AO.png',
-      'disp Brick_Height.png',
+      'map_Kd PBR_Brick_color.png',
+      'norm PBR_Brick_normal.png',
+      'map_Pr PBR_Brick_roughness.png',
+      'map_Pm PBR_Brick_metallic.png',
+      'map_Ka PBR_Brick_ambient_occlusion.png',
+      'disp PBR_Brick_height.png',
     ]) {
       expect(mtl).toContain(line);
     }
@@ -3680,10 +3680,10 @@ describe('App open, save and export', () => {
     expect(objRequest.main.encoding).toBe('utf8');
     expect(objRequest.main.data).toContain('mtllib Room.mtl');
     expect(objRequest.main.data).toContain('usemtl Brick');
-    expect(objRequest.extras.map((file) => file.filename)).toEqual(['Room.mtl', 'Brick.png']);
+    expect(objRequest.extras.map((file) => file.filename)).toEqual(['Room.mtl', 'Brick_color.png']);
     expect(objRequest.extras[0].encoding).toBe('utf8');
     expect(objRequest.extras[0].data).toContain('newmtl Brick');
-    expect(objRequest.extras[0].data).toContain('map_Kd Brick.png');
+    expect(objRequest.extras[0].data).toContain('map_Kd Brick_color.png');
     expect(objRequest.extras[1].encoding).toBe('base64');
     expect(objRequest.extras[1].data).toBe(bytesToBase64(png));
     expect(h.exportDialog.classList.contains('hidden')).toBe(true);
@@ -3706,7 +3706,7 @@ describe('App open, save and export', () => {
     expect(new TextDecoder().decode(fbxBytes.slice(0, 23))).toBe(
       'Kaydara FBX Binary  \u0000\u001a\u0000',
     );
-    expect(fbxRequest.extras.map((file) => file.filename)).toEqual(['Brick.png']);
+    expect(fbxRequest.extras.map((file) => file.filename)).toEqual(['Brick_color.png']);
     expect(fbxRequest.extras[0].data).toBe(bytesToBase64(png));
     expect(h.exportDialog.classList.contains('hidden')).toBe(true);
     expect(h.hintEl.textContent).toContain('Exported Room.fbx.');
@@ -4584,7 +4584,7 @@ function makeSettingsHarness(scene: Scene, initialStorage: Record<string, string
   const settingsErrorEl = make('span');
   const gridSpacingBtn = make('button');
   gridSpacingBtn.textContent = "1'";
-  const windowUnitLabels = Array.from({ length: 9 }, () => make('span'));
+  const windowUnitLabels = Array.from({ length: 8 }, () => make('span'));
   const windowNumericInputs = Object.fromEntries(
     WINDOW_NUMERIC_KEYS.map((key) => [key, make('input')]),
   ) as Record<string, FakeElement>;
@@ -4742,7 +4742,7 @@ describe('App settings dialog', () => {
     h.api.applySettingsDialog();
 
     expect(h.app.unitSystem).toBe('metric');
-    expect(h.windowUnitLabels.map((label) => label.textContent)).toEqual(Array(9).fill('cm'));
+    expect(h.windowUnitLabels.map((label) => label.textContent)).toEqual(Array(8).fill('cm'));
     expect(h.windowNumericInputs.frame_width.value).toBe('76.2');
     expect(h.windowNumericInputs.frame_depth.value).toBe('30.48');
     expect(h.windowNumericInputs.frame_offset.value).toBe('-15.24');

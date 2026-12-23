@@ -240,7 +240,6 @@ const WINDOW_LENGTH_KEYS = new Set<WindowNumericKey>([
   'sash_depth',
   'muntin_width',
   'muntin_depth',
-  'glass_thickness',
   'glass_inset_z',
 ]);
 const LINE_CHAIN_KEY = 'modelmax3d.lineChain';
@@ -889,7 +888,6 @@ export class App {
       cols: 'windowCols',
       muntin_width: 'windowMuntinWidth',
       muntin_depth: 'windowMuntinDepth',
-      glass_thickness: 'windowGlassThickness',
       glass_inset_z: 'windowGlassInset',
     };
     this.windowNumericInputs = Object.fromEntries(
@@ -3049,7 +3047,6 @@ export class App {
       cols: numberValue('cols'),
       muntin_width: numberValue('muntin_width'),
       muntin_depth: numberValue('muntin_depth'),
-      glass_thickness: numberValue('glass_thickness'),
       glass_inset_z: numberValue('glass_inset_z'),
       cut_wall_opening: this.windowToggleInputs.cut_wall_opening.checked,
       cut_through_wall: this.windowToggleInputs.cut_through_wall.checked,

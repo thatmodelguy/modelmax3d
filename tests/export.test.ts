@@ -15,6 +15,12 @@ import { exportFbx } from '../src/core/fbxExport';
 import { addBox } from '../src/core/ops';
 import { Model } from '../src/core/model';
 import { Scene, visibleNodeBounds } from '../src/core/scene';
+import {
+  DEFAULT_WINDOW_PARAMS,
+  WINDOW_GLASS_MATERIAL_ID,
+  WINDOW_MATERIALS,
+  buildWindowModel,
+} from '../src/core/window';
 
 function addCube(mesh: Model, size: number): void {
   addBox(mesh, new Vector3(), new Vector3(1, 0, 0), new Vector3(0, 1, 0), new Vector3(0, 0, 1), size, size, size);
@@ -562,10 +568,10 @@ describe('texture export', () => {
 
     const mtl = exportMtl(data);
     expect(mtl).toContain('newmtl Brick');
-    expect(mtl).toContain('map_Kd Brick_Photo.PNG');
+    expect(mtl).toContain('map_Kd Brick_color.png');
     expect(mtl).toContain('d 0.4');
     const files = exportedTextureFiles(data);
-    expect(files.map((file) => file.filename)).toEqual(['Brick_Photo.PNG']);
+    expect(files.map((file) => file.filename)).toEqual(['Brick_color.png']);
     expect([...new Uint8Array(await new Blob([files[0].bytes as BlobPart]).arrayBuffer())]).toEqual([
       ...TEXTURE_PNG,
     ]);
@@ -574,20 +580,20 @@ describe('texture export', () => {
   it('exports all material maps in MTL, OBJ and FBX', async () => {
     const data = buildExportScene(makeTexturedScene('tex-pbr'), { materialSource: pbrMaterialSource });
     const mtl = exportMtl(data);
-    expect(mtl).toContain('map_Kd Brick_Base.png');
-    expect(mtl).toContain('norm Brick_Normal.png');
-    expect(mtl).toContain('map_Pr Brick_Roughness.png');
-    expect(mtl).toContain('map_Pm Brick_Metalness.png');
-    expect(mtl).toContain('map_Ka Brick_AO.png');
-    expect(mtl).toContain('disp Brick_Height.png');
+    expect(mtl).toContain('map_Kd PBR_Brick_color.png');
+    expect(mtl).toContain('norm PBR_Brick_normal.png');
+    expect(mtl).toContain('map_Pr PBR_Brick_roughness.png');
+    expect(mtl).toContain('map_Pm PBR_Brick_metallic.png');
+    expect(mtl).toContain('map_Ka PBR_Brick_ambient_occlusion.png');
+    expect(mtl).toContain('disp PBR_Brick_height.png');
     const files = exportedTextureFiles(data);
     expect(files.map((file) => file.filename)).toEqual([
-      'Brick_Base.png',
-      'Brick_Normal.png',
-      'Brick_Roughness.png',
-      'Brick_Metalness.png',
-      'Brick_AO.png',
-      'Brick_Height.png',
+      'PBR_Brick_color.png',
+      'PBR_Brick_normal.png',
+      'PBR_Brick_roughness.png',
+      'PBR_Brick_metallic.png',
+      'PBR_Brick_ambient_occlusion.png',
+      'PBR_Brick_height.png',
     ]);
 
     const bytes = exportFbx(data, 'in');
@@ -626,10 +632,10 @@ describe('texture export', () => {
           displacementMap: Texture | null;
         };
       };
-      expect(panel.material.map?.name).toBe('PBR Brick_Texture');
-      expect(panel.material.normalMap?.name).toBe('PBR Brick_normal_Texture');
-      expect(panel.material.aoMap?.name).toBe('PBR Brick_ao_Texture');
-      expect(panel.material.displacementMap?.name).toBe('PBR Brick_height_Texture');
+      expect(panel.material.map?.name).toBe('PBR Brick_color');
+      expect(panel.material.normalMap?.name).toBe('PBR Brick_normal');
+      expect(panel.material.aoMap?.name).toBe('PBR Brick_ambient_occlusion');
+      expect(panel.material.displacementMap?.name).toBe('PBR Brick_height');
     } finally {
       loadSpy.mockRestore();
       createSpy.mockRestore();
@@ -694,7 +700,7 @@ describe('texture export', () => {
       expect(mesh.material.name).toBe('Brick');
       expect(mesh.material.opacity).toBeCloseTo(0.4, 5);
       expect(mesh.material.transparent).toBe(true);
-      expect(mesh.material.map?.name).toBe('Brick_Texture');
+      expect(mesh.material.map?.name).toBe('Brick_color');
       expect(loadedUrls).toEqual(['blob:fbx-texture']);
       expect(createdBlobs).toHaveLength(1);
       expect(createdBlobs[0].type).toBe('image/png');
@@ -703,5 +709,70 @@ describe('texture export', () => {
       loadSpy.mockRestore();
       createSpy.mockRestore();
     }
+  });
+});
+
+describe('texture export names', () => {
+  it('keeps dots in texture names and uses the chosen format extension', () => {
+    const makeSource = (mimeType: string): ExportMaterialSource => (id) => {
+      if (id !== 'tex-dot') return { name: id ?? 'Default', color: [0.9, 0.9, 0.9] };
+      const map = (filename: string) => ({
+        filename,
+        bytes: TEXTURE_PNG,
+        mimeType,
+        tileWidth: 10,
+        tileHeight: 20,
+      });
+      return {
+        name: 'Brick 1.2',
+        color: [1, 1, 1],
+        maps: {
+          baseColor: map('Brick 1.2'),
+          normal: map('Brick 1.2'),
+        },
+      };
+    };
+    const png = buildExportScene(makeTexturedScene('tex-dot'), {
+      materialSource: makeSource('image/png'),
+    });
+    expect(exportedTextureFiles(png).map((file) => file.filename)).toEqual([
+      'Brick_1.2_color.png',
+      'Brick_1.2_normal.png',
+    ]);
+    const dds = buildExportScene(makeTexturedScene('tex-dot'), {
+      materialSource: makeSource('image/vnd-ms.dds'),
+    });
+    expect(exportedTextureFiles(dds).map((file) => file.filename)).toEqual([
+      'Brick_1.2_color.dds',
+      'Brick_1.2_normal.dds',
+    ]);
+  });
+});
+
+describe('window glass export', () => {
+  it('exports each flat glass pane with one opacity value', () => {
+    const scene = new Scene();
+    const windowNode = scene.addGroup(scene.root, 'Window');
+    windowNode.definition.mesh = buildWindowModel(DEFAULT_WINDOW_PARAMS, 48, 60);
+    const glassMaterial = WINDOW_MATERIALS.find((m) => m.id === WINDOW_GLASS_MATERIAL_ID)!;
+    const data = buildExportScene(scene, {
+      materialSource: (id) =>
+        id === WINDOW_GLASS_MATERIAL_ID
+          ? { name: glassMaterial.name, color: [0.6, 0.75, 1], opacity: glassMaterial.opacity }
+          : { name: 'Window Frame', color: [0.3, 0.3, 0.3] },
+    });
+    const glassFaces = [...windowNode.mesh.faces.values()].filter(
+      (face) => face.materialId === WINDOW_GLASS_MATERIAL_ID,
+    );
+    expect(glassFaces).toHaveLength(4);
+    for (const face of glassFaces) {
+      expect(face.loops).toHaveLength(1);
+      expect(face.loops[0]).toHaveLength(4);
+      expect(windowNode.mesh.faceNormal(face).z).toBeCloseTo(1, 5);
+    }
+    expect(data.materials.find((m) => m.name === 'Window Glass')?.opacity).toBeCloseTo(0.35);
+    const mtl = exportMtl(data);
+    expect(mtl).toContain('newmtl Window Glass');
+    expect(mtl).toContain('d 0.35');
   });
 });

@@ -1,4 +1,5 @@
 import {
+  EXPORT_TEXTURE_MAP_SUFFIX,
   EXPORT_UNITS,
   fbxTransformValues,
   materialTextureEntries,
@@ -368,8 +369,7 @@ export function exportFbx(data: ExportSceneData, units: ExportUnit = 'in'): Uint
       const videoId = nextId++;
       const textureId = nextId++;
       videoNodes.push(makeVideo(videoId, texture.filename, texture.bytes));
-      const textureName =
-        mapKey === 'baseColor' ? `${material.name}_Texture` : `${material.name}_${mapKey}_Texture`;
+      const textureName = `${material.name}_${EXPORT_TEXTURE_MAP_SUFFIX[mapKey]}`;
       textureNodes.push(makeTexture(textureId, textureName, texture.filename));
       connection(videoId, textureId);
       connectionNodes.push(

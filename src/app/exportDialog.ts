@@ -1,6 +1,7 @@
 import {
   buildExportScene,
   DEFAULT_EXPORT_COLOR,
+  EXPORT_TEXTURE_MAP_SUFFIX,
   exportMtl,
   exportObj,
   exportedTextureFiles,
@@ -13,11 +14,7 @@ import {
 import { exportFbx } from '../core/fbxExport';
 import { bytesToBase64 } from '../core/projectFile';
 import type { Scene } from '../core/scene';
-import {
-  convertTextureForExport,
-  exportTextureFileName,
-  type ExportTextureFormat,
-} from '../core/textureExport';
+import { convertTextureForExport, type ExportTextureFormat } from '../core/textureExport';
 import { TEXTURE_MAP_KEYS, type TextureMapKey, type TexturePalette } from '../view/textures';
 import type {
   DesktopBridge,
@@ -64,22 +61,6 @@ function hexToRgb(hex: string): [number, number, number] {
   ];
 }
 
-function textureFileExtension(mimeType: string | undefined): string {
-  switch ((mimeType ?? '').toLowerCase()) {
-    case 'image/jpeg':
-    case 'image/jpg':
-      return 'jpg';
-    case 'image/webp':
-      return 'webp';
-    case 'image/bmp':
-      return 'bmp';
-    case 'image/tga':
-      return 'tga';
-    default:
-      return 'png';
-  }
-}
-
 type ExportTextureMapSet = Partial<Record<TextureMapKey, ExportTextureInfo>>;
 
 function exportMaterialInfo(
@@ -116,24 +97,18 @@ async function collectExportTextures(
       const blob = entry.files[key];
       if (!blob) continue;
       const sourceMime = blob.type || 'image/png';
-      const named = blob as Blob & { name?: unknown };
-      const rawName =
-        typeof named.name === 'string' && named.name.trim()
-          ? named.name
-          : key === 'baseColor'
-            ? `${entry.name}.${textureFileExtension(sourceMime)}`
-            : `${entry.name}_${key}.${textureFileExtension(sourceMime)}`;
+      const suffix = EXPORT_TEXTURE_MAP_SUFFIX[key];
       const bytes = new Uint8Array(await blob.arrayBuffer());
       const encoded = await convertTextureForExport(bytes, sourceMime, format);
       if (!encoded) {
         const label =
           key === 'baseColor'
             ? `texture "${entry.name}"`
-            : `texture "${entry.name}" ${key} map`;
+            : `texture "${entry.name}" ${suffix} map`;
         throw new Error(`Could not convert ${label} to ${format.toUpperCase()}.`);
       }
       maps[key] = {
-        filename: exportTextureFileName(rawName, format),
+        filename: entry.name,
         bytes: encoded.bytes,
         mimeType: encoded.mimeType,
         tileWidth: entry.tileWidth,

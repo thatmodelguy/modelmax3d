@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { Box3, Matrix4, Vector3 } from 'three';
 import { History } from '../src/core/history';
 import { ModelIndex } from '../src/core/indexing';
-import { Model, newellNormal } from '../src/core/model';
+import { Model, newellNormal, type Face } from '../src/core/model';
 import { addBox } from '../src/core/ops';
 import { Scene, faceMaterial, type SceneNode } from '../src/core/scene';
 import { buildProjectFile, parseProjectFile } from '../src/core/projectFile';
@@ -104,9 +104,13 @@ function faceCenter(model: Model, faceId: number): Vector3 {
 }
 
 /** Split boxes by connected vertices and check every face normal points out of its box. */
-function expectOutwardBoxes(model: Model): number {
+function expectOutwardBoxes(
+  model: Model,
+  includeFace: (face: Face) => boolean = () => true,
+): number {
+  const faces = [...model.faces.values()].filter(includeFace);
   const adjacency = new Map<number, Set<number>>();
-  for (const face of model.faces.values()) {
+  for (const face of faces) {
     const ids = face.loops[0];
     for (const id of ids) {
       if (!adjacency.has(id)) adjacency.set(id, new Set());
@@ -114,7 +118,7 @@ function expectOutwardBoxes(model: Model): number {
     }
   }
   const vertexFace = new Map<number, number[]>();
-  for (const face of model.faces.values()) {
+  for (const face of faces) {
     for (const id of face.loops[0]) {
       const list = vertexFace.get(id) ?? [];
       list.push(face.id);
@@ -123,7 +127,8 @@ function expectOutwardBoxes(model: Model): number {
   }
   const seenFaces = new Set<number>();
   let boxes = 0;
-  for (const faceId of model.faces.keys()) {
+  for (const face of faces) {
+    const faceId = face.id;
     if (seenFaces.has(faceId)) continue;
     const componentFaces: number[] = [];
     const stack = [faceId];
@@ -270,7 +275,6 @@ describe('Window parameters and procedural geometry', () => {
     expect(params.cols).toBe(2);
     closeTo(params.muntin_width / METERS_TO_INCHES, 0.02);
     closeTo(params.muntin_depth / METERS_TO_INCHES, 0.025);
-    closeTo(params.glass_thickness / METERS_TO_INCHES, 0.008);
     expect(params.glass_inset_z).toBe(0);
     expect(params.cut_wall_opening).toBe(true);
     expect(params.cut_through_wall).toBe(false);
@@ -325,15 +329,17 @@ describe('Window parameters and procedural geometry', () => {
     );
     const zCenter = params.frame_offset + params.frame_depth / 2;
     for (const pane of glassParts) {
-      closeTo((pane.z0 + pane.z1) / 2, zCenter);
-      closeTo(pane.z1 - pane.z0, params.glass_thickness);
+      closeTo(pane.z0, zCenter);
+      closeTo(pane.z1, zCenter);
       expect(pane.u0).toBeGreaterThanOrEqual(params.frame_width + params.sash_width - 1e-6);
       expect(pane.u1).toBeLessThanOrEqual(width - params.frame_width - params.sash_width + 1e-6);
     }
 
     const model = buildWindowModel(params, width, height);
-    expect(model.faces.size).toBe(parts.length * 6);
-    expect(expectOutwardBoxes(model)).toBe(parts.length);
+    expect(model.faces.size).toBe(frameParts.length * 6 + glassParts.length);
+    expect(expectOutwardBoxes(model, (face) => face.materialId === WINDOW_FRAME_MATERIAL_ID)).toBe(
+      frameParts.length,
+    );
     const frameFaces = [...model.faces.values()].filter(
       (face) => face.materialId === WINDOW_FRAME_MATERIAL_ID,
     );
@@ -341,7 +347,13 @@ describe('Window parameters and procedural geometry', () => {
       (face) => face.materialId === WINDOW_GLASS_MATERIAL_ID,
     );
     expect(frameFaces).toHaveLength(11 * 6);
-    expect(glassFaces).toHaveLength(4 * 6);
+    expect(glassFaces).toHaveLength(4);
+    for (const face of glassFaces) {
+      expect(face.loops).toHaveLength(1);
+      expect(face.loops[0]).toHaveLength(4);
+      expect(model.faceNormal(face).z).toBeCloseTo(1, 5);
+      for (const id of face.loops[0]) closeTo(model.position(id).z, zCenter);
+    }
     expect(windowDefinitionName(width, height)).toBe('Window_48x60');
   });
 
@@ -359,11 +371,14 @@ describe('Window parameters and procedural geometry', () => {
     for (const part of parts) {
       expect(part.u1 - part.u0).toBeGreaterThan(0);
       expect(part.v1 - part.v0).toBeGreaterThan(0);
-      expect(part.z1 - part.z0).toBeGreaterThan(0);
+      if (part.slot === 'frame') expect(part.z1 - part.z0).toBeGreaterThan(0);
+      else expect(part.z1 - part.z0).toBe(0);
     }
     expectNoOverlaps(parts);
+    const frameCount = parts.filter((part) => part.slot === 'frame').length;
+    const glassCount = parts.filter((part) => part.slot === 'glass').length;
     const model = buildWindowModel(params, width, height);
-    expect(model.faces.size).toBe(parts.length * 6);
+    expect(model.faces.size).toBe(frameCount * 6 + glassCount);
   });
 
   it('skips zero-width muntins instead of returning empty parts', () => {
@@ -377,7 +392,8 @@ describe('Window parameters and procedural geometry', () => {
     for (const part of parts) {
       expect(part.u1 - part.u0).toBeGreaterThan(0);
       expect(part.v1 - part.v0).toBeGreaterThan(0);
-      expect(part.z1 - part.z0).toBeGreaterThan(0);
+      if (part.slot === 'frame') expect(part.z1 - part.z0).toBeGreaterThan(0);
+      else expect(part.z1 - part.z0).toBe(0);
     }
     expectNoOverlaps(parts);
     const model = buildWindowModel(
@@ -385,7 +401,7 @@ describe('Window parameters and procedural geometry', () => {
       48,
       60,
     );
-    expect(expectOutwardBoxes(model)).toBe(16);
+    expect(expectOutwardBoxes(model, (face) => face.materialId === WINDOW_FRAME_MATERIAL_ID)).toBe(4);
   });
 
   it('builds a plain glass opening and a non-overlapping muntin grid without a sash', () => {
@@ -396,7 +412,6 @@ describe('Window parameters and procedural geometry', () => {
       cols: 4,
       muntin_width: 0.5,
       muntin_depth: 0.3,
-      glass_thickness: 0.2,
       glass_inset_z: 0.1,
     };
     const parts = buildWindowParts(params, 48, 60);
@@ -405,7 +420,8 @@ describe('Window parameters and procedural geometry', () => {
     expectNoOverlaps(parts);
     const center = params.frame_offset + params.frame_depth / 2;
     for (const pane of parts.filter((part) => part.slot === 'glass')) {
-      closeTo((pane.z0 + pane.z1) / 2, center + 0.1);
+      closeTo(pane.z0, center + 0.1);
+      closeTo(pane.z1, center + 0.1);
     }
   });
 });
