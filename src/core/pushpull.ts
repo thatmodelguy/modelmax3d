@@ -11,6 +11,9 @@ import {
 import { ModelIndex, raycastFaces } from './indexing';
 import { insertTJunctions } from './tjunction';
 import {
+  boxesOverlap,
+  faceBox,
+  faceNormalCached,
   loopsArea2D,
   loopsToSegs,
   makeVertexFor,
@@ -18,6 +21,7 @@ import {
   pushLoopSegs,
   regionsInside,
   toPt,
+  type FaceBox,
 } from './merge';
 import {
   arrange,
@@ -167,8 +171,34 @@ function segsMeet(a: Pt, b: Pt, c: Pt, d: Pt): boolean {
 
 /** True when loops cross, touch or overlap, or a loop touches itself. */
 function faceTouchesItself(model: Model, face: Face): boolean {
-  const frame = model.faceFrame(face);
-  const loops = face.loops.map((loop) => loop.map((id) => toPt(frame, model.position(id))));
+  // Project along the dominant normal axis. This is an invertible map on the
+  // face plane, so crossings and overlaps stay the same and we skip building a
+  // full plane frame for every face in the model.
+  let nx = 0;
+  let ny = 0;
+  let nz = 0;
+  const outer = face.loops[0] ?? [];
+  for (let i = 0; i < outer.length; i++) {
+    const a = model.vertices.get(outer[i]);
+    const b = model.vertices.get(outer[(i + 1) % outer.length]);
+    if (!a || !b) continue;
+    nx += (a.y - b.y) * (a.z + b.z);
+    ny += (a.z - b.z) * (a.x + b.x);
+    nz += (a.x - b.x) * (a.y + b.y);
+  }
+  const ax = Math.abs(nx);
+  const ay = Math.abs(ny);
+  const az = Math.abs(nz);
+  const drop = ax >= ay && ax >= az ? 0 : ay >= az ? 1 : 2;
+  const loops = face.loops.map((loop) =>
+    loop.map((id) => {
+      const v = model.vertices.get(id);
+      if (!v) return { x: 0, y: 0 };
+      if (drop === 0) return { x: v.y, y: v.z };
+      if (drop === 1) return { x: v.z, y: v.x };
+      return { x: v.x, y: v.y };
+    }),
+  );
   const edges: Array<{ a: Pt; b: Pt; loop: number; i: number; n: number }> = [];
   loops.forEach((loop, li) => {
     const n = loop.length;
@@ -200,6 +230,8 @@ function faceTouchesItself(model: Model, face: Face): boolean {
  */
 function healTouchingLoops(model: Model): void {
   for (const f of [...model.faces.values()]) {
+    // A clean triangle cannot touch itself.
+    if (f.loops.length === 1 && f.loops[0].length <= 3) continue;
     if (!faceTouchesItself(model, f)) continue;
     const frame = model.faceFrame(f);
     const loops2D = f.loops.map((loop) => loop.map((id) => toPt(frame, model.position(id))));
@@ -310,13 +342,19 @@ interface TrimResult {
  * Two coplanar faces with opposite normals overlap: remove the overlap from both.
  * If both face completely into each other, both vanish (zero-thickness cancellation).
  */
-function trimPair(model: Model, aId: number, bId: number): TrimResult {
+function trimPair(
+  model: Model,
+  aId: number,
+  bId: number,
+  boxes?: Map<number, FaceBox>,
+): TrimResult {
   const a = model.faces.get(aId);
   const b = model.faces.get(bId);
   if (!a || !b || aId === bId) return { aIds: a ? [aId] : [], overlap: false };
   const none: TrimResult = { aIds: [aId], overlap: false };
-  const nA = model.faceNormal(a);
-  const nB = model.faceNormal(b);
+  if (boxes && !boxesOverlap(faceBox(model, boxes, a), faceBox(model, boxes, b), 1e-4)) return none;
+  const nA = boxes ? faceNormalCached(model, boxes, a) : model.faceNormal(a);
+  const nB = boxes ? faceNormalCached(model, boxes, b) : model.faceNormal(b);
   if (nA.dot(nB) > -PARALLEL_DOT) return none;
   const frame = model.faceFrame(a);
   for (const loop of b.loops) {
@@ -509,8 +547,19 @@ export function pushPull(
       boundaryEdges.push({ a: loop[i], b: loop[(i + 1) % loop.length] });
     }
   }
-  const others = [...model.faces.values()].filter((f) => f.id !== faceId);
-  const edgeAdj = boundaryEdges.map(({ a, b }) => others.filter((f) => faceUsesEdge(f, a, b)));
+  const edgeFaces = new Map<string, Face[]>();
+  for (const f of model.faces.values()) {
+    if (f.id === faceId) continue;
+    for (const loop of f.loops) {
+      for (let i = 0; i < loop.length; i++) {
+        const key = edgeKey(loop[i], loop[(i + 1) % loop.length]);
+        const list = edgeFaces.get(key);
+        if (!list) edgeFaces.set(key, [f]);
+        else if (!list.includes(f)) list.push(f);
+      }
+    }
+  }
+  const edgeAdj = boundaryEdges.map(({ a, b }) => edgeFaces.get(edgeKey(a, b)) ?? []);
 
   // Case 1: the face is alone (no neighbouring faces).
   if (edgeAdj.every((list) => list.length === 0)) {
@@ -550,19 +599,40 @@ export function pushPull(
   const move = n.clone().multiplyScalar(eff);
 
   // Moved vertices: reuse an existing vertex when the moved point lands on one.
+  // A grid lookup keeps this fast on big models.
   const moved = new Map<number, number>();
+  const cellSize = Math.max(WELD_EPS * 2, 1e-6);
+  const existing = new Map<string, number[]>();
+  for (const u of model.vertices.values()) {
+    if (vset.has(u.id)) continue;
+    const key = `${Math.floor(u.x / cellSize)},${Math.floor(u.y / cellSize)},${Math.floor(u.z / cellSize)}`;
+    const list = existing.get(key);
+    if (list) list.push(u.id);
+    else existing.set(key, [u.id]);
+  }
   for (const v of vset) {
     const p = model.position(v).add(move);
+    const ix = Math.floor(p.x / cellSize);
+    const iy = Math.floor(p.y / cellSize);
+    const iz = Math.floor(p.z / cellSize);
     let id: number | null = null;
-    for (const u of model.vertices.values()) {
-      if (vset.has(u.id)) continue;
-      if (
-        Math.abs(u.x - p.x) <= WELD_EPS &&
-        Math.abs(u.y - p.y) <= WELD_EPS &&
-        Math.abs(u.z - p.z) <= WELD_EPS
-      ) {
-        id = u.id;
-        break;
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dz = -1; dz <= 1; dz++) {
+          const list = existing.get(`${ix + dx},${iy + dy},${iz + dz}`);
+          if (!list) continue;
+          for (const uid of list) {
+            const u = model.vertices.get(uid)!;
+            if (
+              Math.abs(u.x - p.x) <= WELD_EPS &&
+              Math.abs(u.y - p.y) <= WELD_EPS &&
+              Math.abs(u.z - p.z) <= WELD_EPS &&
+              (id === null || uid < id)
+            ) {
+              id = uid;
+            }
+          }
+        }
       }
     }
     if (id === null) id = model.addVertex(p);
@@ -601,16 +671,13 @@ export function pushPull(
   // Keeping them would bend a stretched face when the pushed face is not parallel
   // to its old position (for example after scaling the face first).
   const stretchedFaces = new Set(stretchEdits.map((e) => e.face.id));
-  const keptVertices = new Set<number>();
-  for (const v of vset) {
-    for (const g of model.faces.values()) {
-      if (g.id === faceId || stretchedFaces.has(g.id)) continue;
-      if (g.loops.some((loop) => loop.includes(v))) {
-        keptVertices.add(v);
-        break;
-      }
-    }
+  const usedByOthers = new Set<number>();
+  for (const g of model.faces.values()) {
+    if (g.id === faceId || stretchedFaces.has(g.id)) continue;
+    for (const loop of g.loops) for (const v of loop) usedByOthers.add(v);
   }
+  const keptVertices = new Set<number>();
+  for (const v of vset) if (usedByOthers.has(v)) keptVertices.add(v);
   const stretchByFace = new Map<Face, Map<string, { a: number; b: number }>>();
   for (const { face: A, a, b } of stretchEdits) {
     let edges = stretchByFace.get(A);
@@ -678,6 +745,7 @@ export function pushPull(
   }
 
   // Side walls that land on a coplanar face facing the other way cancel or trim it.
+  const boxes = new Map<number, FaceBox>();
   const wallSeeds: number[] = [];
   for (const wid of createdWalls) {
     const queue: number[] = [wid];
@@ -687,9 +755,9 @@ export function pushPull(
       let changed = true;
       while (changed && cur >= 0 && model.faces.has(cur)) {
         changed = false;
-        for (const g of [...model.faces.values()]) {
+        for (const g of model.faces.values()) {
           if (g.id === cur) continue;
-          const res = trimPair(model, cur, g.id);
+          const res = trimPair(model, cur, g.id, boxes);
           if (!res.overlap) continue;
           changed = true;
           if (res.aIds.length === 0) {
@@ -707,7 +775,7 @@ export function pushPull(
 
   // Merge coplanar, same-facing neighbours into single faces.
   for (const sid of [...mergeSeeds, ...wallSeeds]) {
-    if (model.faces.has(sid)) mergeCoplanarWithSeed(model, sid);
+    if (model.faces.has(sid)) mergeCoplanarWithSeed(model, sid, boxes);
   }
 
   // Fuse self-touching loops (holes that opened onto the outer boundary) first, then

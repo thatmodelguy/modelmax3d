@@ -27,6 +27,8 @@ interface Drag {
 const DRAG_PIXELS = 4;
 /** Two presses closer than this (milliseconds) on a face repeat the last distance. */
 const DOUBLE_CLICK_MS = 450;
+/** Models with at least this many faces build the preview ghost once per frame at most. */
+const DEFERRED_PREVIEW_FACES = 1500;
 
 export class PushPullTool implements Tool {
   readonly id = 'pushpull';
@@ -43,8 +45,11 @@ export class PushPullTool implements Tool {
   private lastDistance: number | null = null;
   /** Key of the preview shape on screen, so the ghost is only rebuilt when it changes. */
   private previewKey = '';
+  /** Pending animation frame for a deferred preview ghost. */
+  private pendingFrame: number | null = null;
 
   activate(): void {
+    this.cancelPendingPreview();
     this.hoverFaceId = null;
     this.drag = null;
     this.copy.reset();
@@ -58,6 +63,7 @@ export class PushPullTool implements Tool {
   }
 
   private reset(app: App): void {
+    this.cancelPendingPreview();
     this.drag = null;
     this.hoverFaceId = null;
     this.previewKey = '';
@@ -129,11 +135,28 @@ export class PushPullTool implements Tool {
     this.showPreview(app, pull.distance, pull.snap !== null);
   }
 
+  private cancelPendingPreview(): void {
+    if (this.pendingFrame !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.pendingFrame);
+    }
+    this.pendingFrame = null;
+  }
+
+  private previewFor(app: App, rawH: number, snapped: boolean): { eff: number; copy: boolean; key: string; text: string } {
+    const eff = clampPushDistance(app.model, this.drag!.faceId, rawH);
+    const copy = this.copyActive && eff > 0;
+    const key = `${eff.toFixed(4)}|${copy ? 1 : 0}`;
+    const lengthText = formatLength(eff, 2, app.unitSystem);
+    const baseText = copy ? `${lengthText} · copy` : lengthText;
+    const text = snapped ? `${baseText} · snap` : baseText;
+    return { eff, copy, key, text };
+  }
+
   private showPreview(app: App, rawH: number, snapped: boolean): void {
     if (!this.drag) return;
-    const eff = clampPushDistance(app.model, this.drag.faceId, rawH);
-    const copy = this.copyActive && eff > 0;
-    if (Math.abs(eff) < 1e-6) {
+    const preview = this.previewFor(app, rawH, snapped);
+    if (Math.abs(preview.eff) < 1e-6) {
+      this.cancelPendingPreview();
       if (this.previewKey !== 'zero') {
         this.previewKey = 'zero';
         app.view.setGhost(null);
@@ -141,17 +164,55 @@ export class PushPullTool implements Tool {
       }
       return;
     }
-    const key = `${eff.toFixed(4)}|${copy ? 1 : 0}`;
-    const lengthText = formatLength(eff, 2, app.unitSystem);
-    const baseText = copy ? `${lengthText} · copy` : lengthText;
-    const text = snapped ? `${baseText} · snap` : baseText;
-    if (key === this.previewKey) {
+    app.showTip(preview.text);
+    if (preview.key === this.previewKey) {
       // Same shape: only move the tip with the cursor.
-      app.showTip(text);
+      this.cancelPendingPreview();
       return;
     }
+    if (app.model.faces.size >= DEFERRED_PREVIEW_FACES) {
+      // Big model: paint the ghost once per frame with the latest mouse position,
+      // so quick drags do not queue up one full rebuild for every mouse move.
+      this.schedulePreview(app);
+      return;
+    }
+    this.buildGhost(app, preview.eff, preview.copy, preview.key);
+  }
+
+  private schedulePreview(app: App): void {
+    if (this.pendingFrame !== null) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      this.refreshDeferredPreview(app);
+      return;
+    }
+    this.pendingFrame = requestAnimationFrame(() => {
+      this.pendingFrame = null;
+      this.refreshDeferredPreview(app);
+    });
+  }
+
+  private refreshDeferredPreview(app: App): void {
+    const drag = this.drag;
+    if (!drag) return;
+    const pull = this.resolvePull(app, drag);
+    this.showSnap(app, pull.snap);
+    const preview = this.previewFor(app, pull.distance, pull.snap !== null);
+    if (Math.abs(preview.eff) < 1e-6) {
+      this.previewKey = 'zero';
+      app.view.setGhost(null);
+      app.hideTip();
+      return;
+    }
+    app.showTip(preview.text);
+    if (preview.key === this.previewKey) return;
+    this.buildGhost(app, preview.eff, preview.copy, preview.key);
+  }
+
+  private buildGhost(app: App, eff: number, copy: boolean, key: string): void {
+    const drag = this.drag;
+    if (!drag) return;
     const clone = app.model.clone();
-    if (!pushPull(clone, this.drag.faceId, eff, { copy })) {
+    if (!pushPull(clone, drag.faceId, eff, { copy })) {
       this.previewKey = 'failed';
       app.view.setGhost(null);
       app.hideTip();
@@ -160,7 +221,6 @@ export class PushPullTool implements Tool {
     }
     this.previewKey = key;
     app.view.setGhost(new ModelIndex(clone));
-    app.showTip(text);
   }
 
   onPointerDown(app: App, e: PointerEvent): void {

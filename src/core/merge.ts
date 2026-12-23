@@ -22,6 +22,60 @@ const MATCH_EPS = 1e-3;
 const PLANE_EPS = 1e-3;
 const SAME_DOT = 1 - 1e-6;
 
+/** Cached bounds and normal of a face, used to skip far faces quickly. */
+export interface FaceBox {
+  minX: number;
+  minY: number;
+  minZ: number;
+  maxX: number;
+  maxY: number;
+  maxZ: number;
+  normal?: Vector3;
+}
+
+export function faceBox(model: Model, cache: Map<number, FaceBox>, face: Face): FaceBox {
+  const known = cache.get(face.id);
+  if (known) return known;
+  let minX = Infinity;
+  let minY = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
+  for (const loop of face.loops) {
+    for (const id of loop) {
+      const v = model.vertices.get(id);
+      if (!v) continue;
+      if (v.x < minX) minX = v.x;
+      if (v.y < minY) minY = v.y;
+      if (v.z < minZ) minZ = v.z;
+      if (v.x > maxX) maxX = v.x;
+      if (v.y > maxY) maxY = v.y;
+      if (v.z > maxZ) maxZ = v.z;
+    }
+  }
+  const box: FaceBox = { minX, minY, minZ, maxX, maxY, maxZ };
+  cache.set(face.id, box);
+  return box;
+}
+
+export function faceNormalCached(model: Model, cache: Map<number, FaceBox>, face: Face): Vector3 {
+  const box = faceBox(model, cache, face);
+  if (!box.normal) box.normal = model.faceNormal(face);
+  return box.normal;
+}
+
+export function boxesOverlap(a: FaceBox, b: FaceBox, eps = 1e-3): boolean {
+  return (
+    a.minX <= b.maxX + eps &&
+    a.maxX >= b.minX - eps &&
+    a.minY <= b.maxY + eps &&
+    a.maxY >= b.minY - eps &&
+    a.minZ <= b.maxZ + eps &&
+    a.maxZ >= b.minZ - eps
+  );
+}
+
 export function toPt(frame: PlaneFrame, p: Vector3): Pt {
   const v = to2D(frame, p);
   return { x: v.x, y: v.y };
@@ -431,16 +485,26 @@ export function mergeCoplanarFaces(model: Model, ids: number[]): void {
  * Merge a face with the coplanar, same-facing neighbours that share an edge with it
  * into unified faces (shared seams are removed; holes are kept).
  */
-export function mergeCoplanarWithSeed(model: Model, seedId: number): void {
+export function mergeCoplanarWithSeed(
+  model: Model,
+  seedId: number,
+  boxes?: Map<number, FaceBox>,
+): void {
   const seed = model.faces.get(seedId);
   if (!seed) return;
-  const n = model.faceNormal(seed);
+  const n = boxes ? faceNormalCached(model, boxes, seed) : model.faceNormal(seed);
+  const seedBox = boxes ? faceBox(model, boxes, seed) : null;
   const frame = model.faceFrame(seed);
   const seed2D = seed.loops.map((loop) => loop.map((id) => toPt(frame, model.position(id))));
   const cluster: number[] = [seedId];
   for (const g of model.faces.values()) {
     if (g.id === seedId) continue;
-    if (model.faceNormal(g).dot(n) < SAME_DOT) continue;
+    if (seedBox && boxes) {
+      if (!boxesOverlap(seedBox, faceBox(model, boxes, g), 1e-4)) continue;
+      if (faceNormalCached(model, boxes, g).dot(n) < SAME_DOT) continue;
+    } else if (model.faceNormal(g).dot(n) < SAME_DOT) {
+      continue;
+    }
     if (!faceOnPlane(model, frame, g)) continue;
     const g2D = g.loops.map((loop) => loop.map((id) => toPt(frame, model.position(id))));
     if (!loopsShareEdge2D(seed2D, g2D)) continue;
