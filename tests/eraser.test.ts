@@ -28,6 +28,41 @@ function makeAdjacentBoxes(): Model {
   return m;
 }
 
+/** Two 24-unit boxes that touch at x=24 and share the four corner vertices there. */
+function makeWeldedAdjacentBoxes(): Model {
+  const m = new Model();
+  const q0 = m.addVertex(V(0, 0, 0));
+  const q1 = m.addVertex(V(0, 24, 0));
+  const q2 = m.addVertex(V(0, 24, 24));
+  const q3 = m.addVertex(V(0, 0, 24));
+  const p0 = m.addVertex(V(24, 0, 0));
+  const p1 = m.addVertex(V(24, 24, 0));
+  const p2 = m.addVertex(V(24, 24, 24));
+  const p3 = m.addVertex(V(24, 0, 24));
+  const r0 = m.addVertex(V(48, 0, 0));
+  const r1 = m.addVertex(V(48, 24, 0));
+  const r2 = m.addVertex(V(48, 24, 24));
+  const r3 = m.addVertex(V(48, 0, 24));
+  for (const loop of [
+    [q0, q3, q2, q1],
+    [q0, q1, p1, p0],
+    [q3, p3, p2, q2],
+    [q0, p0, p3, q3],
+    [q1, q2, p2, p1],
+    [p0, p1, p2, p3],
+    [p0, p3, p2, p1],
+    [r0, r1, r2, r3],
+    [p0, p1, r1, r0],
+    [p3, r3, r2, p2],
+    [p0, r0, r3, p3],
+    [p1, p2, r2, r1],
+  ]) {
+    m.addFace([loop]);
+  }
+  m.prune();
+  return m;
+}
+
 function makeOverlappingBoxes(heightB: number): Model {
   const m = new Model();
   const a = addBox(m, V(0, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 20, 20, 10);
@@ -246,6 +281,32 @@ describe('erase geometry', () => {
       expect(faceArea(m, faces[front].id)).toBeCloseTo(48 * 48, 4);
       expect(faceArea(m, faces[back].id)).toBeCloseTo(48 * 48, 4);
       expect(seamEdgesOf(m)).toHaveLength(0);
+    }
+  });
+
+  it('erases the seam between two touching boxes that share vertices', () => {
+    const seamEdgesOf = (m: Model) =>
+      new ModelIndex(m).edgeList.filter((e) =>
+        nearCoord(m.position(e.a).x, 24) && nearCoord(m.position(e.b).x, 24),
+      );
+    expect(seamEdgesOf(makeWeldedAdjacentBoxes())).toHaveLength(4);
+    for (let i = 0; i < 4; i++) {
+      const m = makeWeldedAdjacentBoxes();
+      const seam = seamEdgesOf(m)[i];
+
+      eraseGeometry(m, { edges: [[seam.a, seam.b]] });
+
+      expect(m.faces.size).toBe(6);
+      expect(m.looseEdges).toHaveLength(0);
+      expect(m.vertices.size).toBe(12);
+      expect(seamEdgesOf(m)).toHaveLength(0);
+      const normals = [...m.faces.values()].map((f) => m.faceNormal(f));
+      expect(normals.filter((n) => n.z > 0.99)).toHaveLength(1);
+      expect(normals.filter((n) => n.z < -0.99)).toHaveLength(1);
+      expect(normals.filter((n) => n.x > 0.99)).toHaveLength(1);
+      expect(normals.filter((n) => n.x < -0.99)).toHaveLength(1);
+      const top = [...m.faces.values()].find((f) => m.faceNormal(f).z > 0.99)!;
+      expect(faceArea(m, top.id)).toBeCloseTo(48 * 24, 4);
     }
   });
 

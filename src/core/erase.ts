@@ -160,16 +160,17 @@ function weldSeam(
 ): boolean {
   const own = edgeKey(a, b);
   const partners = coincidentEdgeKeys(model, byEdge, a, b);
-  if (partners.length === 0) return false;
   const ownFaces = byEdge.get(own) ?? [];
-  const partnerFaces = new Set<number>();
-  for (const key of partners) for (const id of byEdge.get(key) ?? []) partnerFaces.add(id);
+  // Opposite contact walls can use different vertex ids (copied parts) or the
+  // same vertex ids (parts already welded together), so look in both sets.
+  const nearbyFaces = new Set<number>(ownFaces);
+  for (const key of partners) for (const id of byEdge.get(key) ?? []) nearbyFaces.add(id);
 
   let contact: [Face, Face] | null = null;
   for (const idF of ownFaces) {
     const f = model.faces.get(idF);
     if (!f) continue;
-    for (const idG of partnerFaces) {
+    for (const idG of nearbyFaces) {
       if (idG === idF) continue;
       const g = model.faces.get(idG);
       if (!g) continue;
@@ -186,6 +187,10 @@ function weldSeam(
   const local = weldVerticesOf(model, f);
   combineRemap(targetRemap, local);
   const boundaryKeys = faceEdgeKeys(f);
+  const hasOuterFace = boundaryKeys.some((key) =>
+    (byEdge.get(key) ?? []).some((id) => id !== f.id && id !== g.id),
+  );
+  if (!hasOuterFace) return false;
   model.removeFace(f.id);
   model.removeFace(g.id);
 
