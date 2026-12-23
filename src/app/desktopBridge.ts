@@ -67,6 +67,8 @@ export interface DesktopTexture {
   lockTile: boolean;
   opacity?: number;
   tint?: string;
+  doubleSided?: boolean;
+  cutout?: boolean;
   files: Partial<Record<TextureMapKey, DesktopTextureFile>>;
 }
 

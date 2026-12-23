@@ -89,6 +89,8 @@ function cleanMetadata(item) {
     lockTile: item.lockTile === true,
     ...(opacity !== undefined ? { opacity } : {}),
     ...(tint ? { tint } : {}),
+    ...(item.doubleSided === true ? { doubleSided: true } : {}),
+    ...(item.cutout === true ? { cutout: true } : {}),
   };
 }
 
@@ -259,7 +261,7 @@ function createAppStorage(paths, fs) {
           }
         }
         if (!files.baseColor) continue;
-        const { id, name, category, tileWidth, tileHeight, lockTile, opacity, tint } = item;
+        const { id, name, category, tileWidth, tileHeight, lockTile, opacity, tint, doubleSided, cutout } = item;
         results.push({
           id,
           name,
@@ -269,6 +271,8 @@ function createAppStorage(paths, fs) {
           lockTile,
           ...(opacity !== undefined ? { opacity } : {}),
           ...(tint ? { tint } : {}),
+          ...(doubleSided === true ? { doubleSided: true } : {}),
+          ...(cutout === true ? { cutout: true } : {}),
           files,
         });
       }
@@ -292,7 +296,7 @@ function createAppStorage(paths, fs) {
           manifestFiles[key] = { name: file.name, type: file.type, file: diskName };
           written.add(diskName);
         }
-        const { id, name, category, tileWidth, tileHeight, lockTile, opacity, tint } = texture;
+        const { id, name, category, tileWidth, tileHeight, lockTile, opacity, tint, doubleSided, cutout } = texture;
         const entry = {
           id,
           name,
@@ -302,6 +306,8 @@ function createAppStorage(paths, fs) {
           lockTile,
           ...(opacity !== undefined ? { opacity } : {}),
           ...(tint ? { tint } : {}),
+          ...(doubleSided === true ? { doubleSided: true } : {}),
+          ...(cutout === true ? { cutout: true } : {}),
           files: manifestFiles,
         };
         const index = library.findIndex((item) => item.id === id);

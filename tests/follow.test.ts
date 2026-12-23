@@ -2,11 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { PerspectiveCamera, Ray, Vector3 } from 'three';
 import type { App } from '../src/app';
 import { addArcEdges } from '../src/core/arc';
-import { eraseGeometry } from '../src/core/erase';
 import { followMe } from '../src/core/follow';
 import { rayFromClient, type Viewport } from '../src/core/infer';
 import { ModelIndex } from '../src/core/indexing';
-import { edgeKey, Model } from '../src/core/model';
+import { edgeKey, faceUsesEdge, Model } from '../src/core/model';
 import { addBox, addCircleFace, addLooseEdge, drawLineOnFace } from '../src/core/ops';
 import { FollowTool } from '../src/tools/follow';
 import { emptySelection, type SelectionView } from '../src/view/view';
@@ -108,7 +107,31 @@ function roundedPathModel(arcSegments = 8, circleSegments = 12, removeCorners = 
   }
   expect(targets.size).toBe(4);
   if (removeCorners) {
-    eraseGeometry(m, { edges: [...targets.values()] });
+    // Delete the corner faces; the arcs and the other lines they owned stay as loose edges.
+    const cornerFaces = [...m.faces.values()].filter(
+      (face) =>
+        face.id !== profileId && [...targets.values()].some(([a, b]) => faceUsesEdge(face, a, b)),
+    );
+    const edgeCount = new Map<string, number>();
+    const keep = new Map<string, [number, number]>();
+    for (const face of cornerFaces) {
+      for (const loop of face.loops) {
+        for (let i = 0; i < loop.length; i++) {
+          const a = loop[i];
+          const b = loop[(i + 1) % loop.length];
+          if (a === b) continue;
+          const key = edgeKey(a, b);
+          edgeCount.set(key, (edgeCount.get(key) ?? 0) + 1);
+          keep.set(key, [a, b]);
+        }
+      }
+    }
+    const loose: [number, number][] = [];
+    for (const [key, edge] of keep) {
+      if (!targets.has(key) && edgeCount.get(key) === 1) loose.push(edge);
+    }
+    for (const face of cornerFaces) m.removeFace(face.id);
+    for (const [a, b] of loose) m.addLooseEdge(a, b);
     m.prune();
   }
   const cleanEdges = removeCorners

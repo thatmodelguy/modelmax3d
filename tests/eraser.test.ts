@@ -7,7 +7,8 @@ import { projectToScreen, rayFromClient, type Viewport } from '../src/core/infer
 import { ModelIndex } from '../src/core/indexing';
 import { Model, edgeKey, type Face, type LooseEdge } from '../src/core/model';
 import { intersectFaces } from '../src/core/intersect';
-import { addBox, addLooseEdge } from '../src/core/ops';
+import { addBox, addLooseEdge, drawLineOnFace } from '../src/core/ops';
+import { copySelectionTranslated } from '../src/core/transform';
 import { EraserTool } from '../src/tools/eraser';
 import { emptySelection, type SelectionView } from '../src/view/view';
 
@@ -16,6 +17,13 @@ const V = (x: number, y: number, z: number) => new Vector3(x, y, z);
 function makeBox(w = 24, d = 36, h = 48): Model {
   const m = new Model();
   addBox(m, V(0, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), w, d, h);
+  m.prune();
+  return m;
+}
+
+function makeAdjacentBoxes(): Model {
+  const m = makeBox();
+  copySelectionTranslated(m, { faces: [...m.faces.keys()], edges: [] }, V(24, 0, 0));
   m.prune();
   return m;
 }
@@ -156,8 +164,9 @@ describe('erase geometry', () => {
     expect(m.vertices.size).toBe(8);
   });
 
-  it('erases an edge and the two faces that use it', () => {
+  it('keeps the faces when a hard corner edge is erased', () => {
     const m = makeBox();
+    const before = m.serialize();
     const top = m.faces.get(topFaceId(m))!;
     const loop = top.loops[0];
     const a = loop[0];
@@ -165,25 +174,94 @@ describe('erase geometry', () => {
 
     eraseGeometry(m, { edges: [[a, b]] });
 
-    expect(m.faces.size).toBe(4);
+    expect(m.serialize()).toBe(before);
+    expect(m.faces.size).toBe(6);
     expect(m.looseEdges).toHaveLength(0);
     expect(m.vertices.size).toBe(8);
-    const normals = [...m.faces.values()].map((f) => m.faceNormal(f));
-    expect(normals.some((n) => n.z > 0.99)).toBe(false);
-    expect(normals.some((n) => n.y < -0.99)).toBe(false);
   });
 
-  it('cleans up a whole set of dragged edge targets in one pass', () => {
+  it('erases a line drawn down the middle of a box face and merges the face back', () => {
     const m = makeBox();
+    const front = [...m.faces.values()].find((f) => m.faceNormal(f).y < -0.99)!;
+    expect(drawLineOnFace(m, front.id, V(12, 0, 48), V(12, 0, 0)).changed).toBe(true);
+    expect(m.faces.size).toBe(7);
+    const line = [...m.faces.values()]
+      .filter((f) => m.faceNormal(f).y < -0.99)
+      .flatMap((f) => f.loops)
+      .flatMap((loop) => loop.map((id, i) => [id, loop[(i + 1) % loop.length]] as [number, number]))
+      .find(([a, b]) => {
+        const pa = m.position(a);
+        const pb = m.position(b);
+        return nearCoord(pa.x, 12) && nearCoord(pb.x, 12) && !nearCoord(pa.z, pb.z);
+      })!;
+    expect(line).toBeDefined();
+
+    eraseGeometry(m, { edges: [line] });
+
+    expect(m.faces.size).toBe(6);
+    expect(m.looseEdges).toHaveLength(0);
+    const fronts = [...m.faces.values()].filter((f) => m.faceNormal(f).y < -0.99);
+    expect(fronts).toHaveLength(1);
+    expect(faceArea(m, fronts[0].id)).toBeCloseTo(24 * 48, 4);
+    const seamLeft = new ModelIndex(m).edgeList.some((e) => {
+      const pa = m.position(e.a);
+      const pb = m.position(e.b);
+      return nearCoord(pa.x, 12) && nearCoord(pb.x, 12) && nearCoord(pa.y, 0) && nearCoord(pb.y, 0) &&
+        !nearCoord(pa.z, pb.z);
+    });
+    expect(seamLeft).toBe(false);
+  });
+
+  it('erases the seam between two touching copied boxes without erasing faces', () => {
+    const seamEdgesOf = (m: Model) =>
+      new ModelIndex(m).edgeList.filter((e) =>
+        nearCoord(m.position(e.a).x, 24) && nearCoord(m.position(e.b).x, 24),
+      );
+    expect(seamEdgesOf(makeAdjacentBoxes())).toHaveLength(8);
+    for (let i = 0; i < 8; i++) {
+      const m = makeAdjacentBoxes();
+      const seam = seamEdgesOf(m)[i];
+
+      eraseGeometry(m, { edges: [[seam.a, seam.b]] });
+
+      expect(m.faces.size).toBe(6);
+      expect(m.looseEdges).toHaveLength(0);
+      expect(m.vertices.size).toBe(8);
+      const normals = [...m.faces.values()].map((f) => m.faceNormal(f));
+      expect(normals.filter((n) => n.z > 0.99)).toHaveLength(1);
+      expect(normals.filter((n) => n.z < -0.99)).toHaveLength(1);
+      expect(normals.filter((n) => n.x > 0.99)).toHaveLength(1);
+      expect(normals.filter((n) => n.x < -0.99)).toHaveLength(1);
+      expect(normals.filter((n) => n.y > 0.99)).toHaveLength(1);
+      expect(normals.filter((n) => n.y < -0.99)).toHaveLength(1);
+      const [top, bottom, front, back] = [
+        normals.findIndex((n) => n.z > 0.99),
+        normals.findIndex((n) => n.z < -0.99),
+        normals.findIndex((n) => n.y < -0.99),
+        normals.findIndex((n) => n.y > 0.99),
+      ];
+      const faces = [...m.faces.values()];
+      expect(faceArea(m, faces[top].id)).toBeCloseTo(48 * 36, 4);
+      expect(faceArea(m, faces[bottom].id)).toBeCloseTo(48 * 36, 4);
+      expect(faceArea(m, faces[front].id)).toBeCloseTo(48 * 48, 4);
+      expect(faceArea(m, faces[back].id)).toBeCloseTo(48 * 48, 4);
+      expect(seamEdgesOf(m)).toHaveLength(0);
+    }
+  });
+
+  it('leaves a box intact when a drag picks all its top edges', () => {
+    const m = makeBox();
+    const before = m.serialize();
     const top = m.faces.get(topFaceId(m))!;
     const loop = top.loops[0];
     const edges: [number, number][] = loop.map((id, i) => [id, loop[(i + 1) % loop.length]]);
 
     eraseGeometry(m, { edges });
 
-    expect(m.faces.size).toBe(1);
+    expect(m.serialize()).toBe(before);
+    expect(m.faces.size).toBe(6);
     expect(m.looseEdges).toHaveLength(0);
-    expect(m.vertices.size).toBe(4);
+    expect(m.vertices.size).toBe(8);
   });
 
   it('merges two coplanar faces when their shared edge is erased', () => {
@@ -574,7 +652,7 @@ describe('erase geometry', () => {
     }
   });
 
-  it('removes faces that depend on an edge even when a clicked face is also in the stroke', () => {
+  it('removes only the listed faces when an edge is also in the same call', () => {
     const m = makeBox();
     const topId = topFaceId(m);
     const top = m.faces.get(topId)!;
@@ -582,8 +660,11 @@ describe('erase geometry', () => {
 
     eraseGeometry(m, { faces: [topId], edges: [[a, b]] });
 
-    expect(m.faces.size).toBe(4);
+    expect(m.faces.size).toBe(5);
+    expect(m.faces.has(topId)).toBe(false);
     expect(m.looseEdges).toHaveLength(0);
+    const normals = [...m.faces.values()].map((f) => m.faceNormal(f));
+    expect(normals.some((n) => n.y < -0.99)).toBe(true);
   });
 
   it('erasing one line of an arc corner keeps the arc and the rest of the lines', () => {
@@ -609,34 +690,30 @@ describe('erase geometry', () => {
       .filter(([a, b]) => a === cornerVertex.id || b === cornerVertex.id);
     expect(incident).toHaveLength(2);
 
+    const before = m.serialize();
     eraseGeometry(m, { edges: [incident[0]] });
     m.prune();
 
-    // The corner face is gone, but the arc and the other corner edge stay as loose edges.
-    expect(m.faces.size).toBe(0);
-    expect(m.looseEdges).toHaveLength(2 + 8 + 1);
-    expect(hasVertex(m, 0, 0, 0)).toBe(true);
-    expect(hasVertex(m, 0, 0, 24)).toBe(true);
-    expect(hasVertex(m, 24, 0, 48)).toBe(true);
-    expect(hasVertex(m, 48, 0, 48)).toBe(true);
+    // The face keeps its boundary lines; erasing them does not erase the face.
+    expect(m.serialize()).toBe(before);
+    expect(m.faces.size).toBe(1);
+    expect(m.looseEdges).toHaveLength(2);
     expect(hasVertex(m, 0, 0, 48)).toBe(true);
 
-    const remaining = m.looseEdges.find(([a, b]) => a === cornerVertex.id || b === cornerVertex.id);
-    expect(remaining).toBeDefined();
-    eraseGeometry(m, { edges: [remaining!] });
+    eraseGeometry(m, {
+      edges: m.looseEdges.map(([a, b]) => [a, b] as [number, number]),
+    });
     m.prune();
+    expect(m.faces.size).toBe(1);
+    expect(m.looseEdges).toHaveLength(0);
 
-    expect(m.faces.size).toBe(0);
-    expect(m.looseEdges).toHaveLength(2 + 8);
-    expect(hasVertex(m, 0, 0, 48)).toBe(false);
     const idx = new ModelIndex(m);
     const degree = new Map<number, number>();
     for (const e of idx.edgeList) {
       degree.set(e.a, (degree.get(e.a) ?? 0) + 1);
       degree.set(e.b, (degree.get(e.b) ?? 0) + 1);
     }
-    expect([...degree.values()].filter((d) => d === 1)).toHaveLength(2);
-    expect([...degree.values()].every((d) => d === 1 || d === 2)).toBe(true);
+    expect([...degree.values()].every((d) => d === 2)).toBe(true);
   });
 });
 
@@ -746,7 +823,7 @@ function drag(
 }
 
 describe('Eraser tool', () => {
-  it('highlights a hovered edge or face and clears the highlight', () => {
+  it('highlights a hovered edge only and clears the highlight', () => {
     const { app, state, setCursor } = makeMockApp();
     const tool = new EraserTool();
     tool.activate(app);
@@ -759,7 +836,7 @@ describe('Eraser tool', () => {
     setCursor(V(12, 18, 48));
     tool.onMove(app);
     expect(state.hoverEdge).toBeNull();
-    expect(state.hoverFaceId).toBe(topFaceId(state.model));
+    expect(state.hoverFaceId).toBeNull();
 
     app.mouse.x = 5;
     app.mouse.y = 5;
@@ -775,17 +852,55 @@ describe('Eraser tool', () => {
     expect(state.hoverFaceId).toBeNull();
   });
 
-  it('erases a clicked edge and the two faces around it in one commit', () => {
+  it('does not erase faces when a hard box edge is clicked', () => {
     const { app, state, setCursor } = makeMockApp();
+    const before = state.model.serialize();
     const tool = new EraserTool();
     tool.activate(app);
 
     click(tool, app, setCursor, V(12, 0, 48));
 
-    expect(state.commits).toEqual(['Erase']);
-    expect(state.model.faces.size).toBe(4);
+    expect(state.model.serialize()).toBe(before);
+    expect(state.model.faces.size).toBe(6);
     expect(state.model.looseEdges).toHaveLength(0);
     expect(state.model.vertices.size).toBe(8);
+  });
+
+  it('erases a line drawn down the middle of a box face on click', () => {
+    const m = makeBox();
+    const front = [...m.faces.values()].find((f) => m.faceNormal(f).y < -0.99)!;
+    expect(drawLineOnFace(m, front.id, V(12, 0, 48), V(12, 0, 0)).changed).toBe(true);
+    const { app, state, setCursor } = makeMockApp(m);
+    const tool = new EraserTool();
+    tool.activate(app);
+
+    click(tool, app, setCursor, V(12, 0, 24));
+
+    expect(state.commits).toEqual(['Erase']);
+    expect(state.model.faces.size).toBe(6);
+    expect(state.model.looseEdges).toHaveLength(0);
+    const fronts = [...state.model.faces.values()].filter(
+      (f) => state.model.faceNormal(f).y < -0.99,
+    );
+    expect(fronts).toHaveLength(1);
+    expect(faceArea(state.model, fronts[0].id)).toBeCloseTo(24 * 48, 4);
+  });
+
+  it('erases the seam between two touching copied boxes on click without erasing faces', () => {
+    const { app, state, setCursor } = makeMockApp(makeAdjacentBoxes());
+    const tool = new EraserTool();
+    tool.activate(app);
+
+    click(tool, app, setCursor, V(24, 18, 48));
+
+    expect(state.commits).toEqual(['Erase']);
+    expect(state.model.faces.size).toBe(6);
+    expect(state.model.looseEdges).toHaveLength(0);
+    const top = [...state.model.faces.values()].find(
+      (f) => state.model.faceNormal(f).z > 0.99,
+    )!;
+    expect(top).toBeDefined();
+    expect(faceArea(state.model, top.id)).toBeCloseTo(48 * 36, 4);
   });
 
   it('erases an intersection edge picked by the tool without deleting the whole face', () => {
@@ -811,7 +926,7 @@ describe('Eraser tool', () => {
     expect(faceArea(state.model, top!.id)).toBeCloseTo(400, 4);
   });
 
-  it('erases a clicked face only and shows it as pending before release', () => {
+  it('does not erase a face when it is clicked', () => {
     const { app, state, setCursor } = makeMockApp();
     const tool = new EraserTool();
     tool.activate(app);
@@ -820,17 +935,18 @@ describe('Eraser tool', () => {
     setCursor(V(12, 18, 48));
     tool.onMove(app);
     tool.onPointerDown(app);
-    expect(state.viewSelection.faces).toEqual([top]);
+    expect(state.viewSelection.faces).toEqual([]);
+    expect(state.viewSelection.edges).toEqual([]);
     expect(state.model.faces.size).toBe(6);
     tool.onPointerUp(app);
 
-    expect(state.commits).toEqual(['Erase']);
-    expect(state.model.faces.size).toBe(5);
-    expect(state.model.faces.has(top)).toBe(false);
+    expect(state.commits).toHaveLength(0);
+    expect(state.model.faces.size).toBe(6);
+    expect(state.model.faces.has(top)).toBe(true);
     expect(state.model.looseEdges).toHaveLength(0);
   });
 
-  it('erases a standalone face cleanly on click', () => {
+  it('does not erase a standalone face on click', () => {
     const m = new Model();
     const a = m.addVertex(V(0, 0, 0));
     const b = m.addVertex(V(24, 0, 0));
@@ -844,10 +960,10 @@ describe('Eraser tool', () => {
 
     click(tool, app, setCursor, V(12, 12, 0));
 
-    expect(state.commits).toEqual(['Erase']);
-    expect(state.model.faces.size).toBe(0);
+    expect(state.commits).toHaveLength(0);
+    expect(state.model.faces.size).toBe(1);
     expect(state.model.looseEdges).toHaveLength(0);
-    expect(state.model.vertices.size).toBe(0);
+    expect(state.model.vertices.size).toBe(4);
   });
 
   it('erases several loose edges along a drag path in one commit', () => {
@@ -875,15 +991,16 @@ describe('Eraser tool', () => {
     expect(state.model.vertices.has(edgeIds[2][0])).toBe(false);
   });
 
-  it('erases faces crossed by a drag in one commit', () => {
+  it('does not erase faces crossed by a drag', () => {
     const { app, state, setCursor } = makeMockApp();
+    const before = state.model.serialize();
     const tool = new EraserTool();
     tool.activate(app);
 
     drag(tool, app, setCursor, V(12, 18, 48), V(12, 0, 24));
 
-    expect(state.commits).toEqual(['Erase']);
-    expect(state.model.faces.size).toBe(4);
+    expect(state.model.serialize()).toBe(before);
+    expect(state.model.faces.size).toBe(6);
     expect(state.model.looseEdges).toHaveLength(0);
   });
 
@@ -926,14 +1043,16 @@ describe('Eraser tool', () => {
     expect(state.viewSelection.edges).toHaveLength(0);
   });
 
-  it('keeps the hidden left face when dragging from the top center to the front center', () => {
+  it('keeps every face when dragging from the top center to the front center', () => {
     const { app, state, setCursor } = makeMockApp(makeBox(24, 24, 48), 582, 1292);
+    const before = state.model.serialize();
     const tool = new EraserTool();
     tool.activate(app);
 
     drag(tool, app, setCursor, V(12, 12, 48), V(12, 0, 24), 30);
 
-    expect(state.model.faces.size).toBe(4);
+    expect(state.model.serialize()).toBe(before);
+    expect(state.model.faces.size).toBe(6);
     const normals = [...state.model.faces.values()].map((f) => state.model.faceNormal(f));
     expect(normals.some((n) => n.x < -0.99)).toBe(true);
   });

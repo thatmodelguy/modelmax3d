@@ -16,6 +16,8 @@ export interface StoredTexture {
   lockTile: boolean;
   opacity?: number;
   tint?: string;
+  doubleSided?: boolean;
+  cutout?: boolean;
   files: TextureFiles;
 }
 
@@ -131,6 +133,8 @@ function fromDesktopTexture(item: DesktopTexture): StoredTexture | null {
     lockTile: item.lockTile,
     ...(item.opacity !== undefined ? { opacity: item.opacity } : {}),
     ...(item.tint ? { tint: item.tint } : {}),
+    ...(item.doubleSided === true ? { doubleSided: true } : {}),
+    ...(item.cutout === true ? { cutout: true } : {}),
     files,
   };
 }
@@ -161,6 +165,8 @@ async function toDesktopTexture(item: StoredTexture): Promise<DesktopTexture> {
     lockTile: item.lockTile,
     ...(item.opacity !== undefined ? { opacity: item.opacity } : {}),
     ...(item.tint ? { tint: item.tint } : {}),
+    ...(item.doubleSided === true ? { doubleSided: true } : {}),
+    ...(item.cutout === true ? { cutout: true } : {}),
     files,
   };
 }

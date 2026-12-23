@@ -3722,7 +3722,7 @@ describe('App open, save and export', () => {
     expect(h.hintEl.textContent).toBe('Export cancelled.');
   });
 
-  it('removes old imported SketchUp palette entries when opening a project', async () => {
+  it('keeps program texture library entries when opening a project', async () => {
     const scene = new Scene();
     const box = scene.addGroup(scene.root, 'Box');
     addCubeMesh(box.mesh, 10);
@@ -3756,8 +3756,13 @@ describe('App open, save and export', () => {
       };
       await h.app.openProjectFile(fakeTextFile('painted.modelmax.json', JSON.stringify(data)));
 
-      expect([...h.app.palette.entries.keys()].sort()).toEqual(['custom', 'skp-material-1']);
-      expect(revokeSpy).toHaveBeenCalledWith('blob:old-import');
+      expect([...h.app.palette.entries.keys()].sort()).toEqual([
+        'custom',
+        'skp-material-1',
+        'skp-material-99',
+      ]);
+      expect(h.app.palette.entries.has('skp-material-99')).toBe(true);
+      expect(revokeSpy).not.toHaveBeenCalledWith('blob:old-import');
     } finally {
       createSpy.mockRestore();
       revokeSpy.mockRestore();

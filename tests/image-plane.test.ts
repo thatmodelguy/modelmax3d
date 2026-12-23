@@ -472,7 +472,7 @@ describe('image reference planes', () => {
     }
   });
 
-  it('stores reference image planes in a project file with cutout settings', () => {
+  it('stores reference image plane geometry in a project file without image data', () => {
     const scene = new Scene();
     const node = scene.addGroup(scene.root, 'Image: Reference');
     node.definition.mesh = buildImagePlaneModel({
@@ -497,10 +497,8 @@ describe('image reference planes', () => {
       },
     ]);
     const parsed = parseProjectFile(text);
-    expect(parsed.textures).toHaveLength(1);
-    expect(parsed.textures[0].doubleSided).toBe(true);
-    expect(parsed.textures[0].cutout).toBe(true);
-    expect(parsed.textures[0].opacity).toBe(0.75);
+    expect(parsed.textures).toEqual([]);
+    expect(text).not.toContain('iVBORw0KGgo=');
     const restored = parsed.scene.findGroup(node.id)!;
     expect(restored.mesh.faces.size).toBe(1);
     const face = [...restored.mesh.faces.values()][0];

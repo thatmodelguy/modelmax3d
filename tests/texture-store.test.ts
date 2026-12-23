@@ -96,6 +96,32 @@ describe('desktop texture store', () => {
     });
   });
 
+  it('keeps double-sided and cutout flags for stored library textures', async () => {
+    const stored: DesktopTexture = {
+      id: 'image-plane-abc',
+      name: 'Reference',
+      category: 'Reference Images',
+      tileWidth: 48,
+      tileHeight: 27,
+      lockTile: false,
+      doubleSided: true,
+      cutout: true,
+      files: {
+        baseColor: { name: 'Reference.png', type: 'image/png', data: PNG_BASE64 },
+      },
+    };
+    const bridge = installBridge({ loadTextureLibrary: vi.fn(async () => [stored]) });
+
+    const loaded = await loadStoredTextures();
+    expect(loaded[0].doubleSided).toBe(true);
+    expect(loaded[0].cutout).toBe(true);
+
+    await saveStoredTexture(loaded[0]);
+    expect(bridge.saveTexture).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'image-plane-abc', doubleSided: true, cutout: true }),
+    );
+  });
+
   it('deletes textures through the bridge', async () => {
     const bridge = installBridge();
     await deleteStoredTexture('tex-brick');

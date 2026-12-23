@@ -1,8 +1,5 @@
-import { Ray } from 'three';
 import type { App } from '../app';
 import { eraseGeometry } from '../core/erase';
-import { rayFromClient } from '../core/infer';
-import { raycastFaces } from '../core/indexing';
 import { edgeKey, type LooseEdge } from '../core/model';
 import { pickEdge } from '../core/selection';
 import type { SelectionView } from '../view/view';
@@ -13,7 +10,6 @@ const SAMPLE_STEP = 4;
 interface Stroke {
   x: number;
   y: number;
-  faces: Set<number>;
   edges: Map<string, LooseEdge>;
 }
 
@@ -22,10 +18,9 @@ export class EraserTool implements Tool {
   readonly name = 'Eraser';
   readonly measurementLabel = null;
   readonly hint =
-    'Click an edge or a face to erase it. Drag across edges or faces to erase them together. Blue items erase when you release the mouse button. Press Esc to cancel a drag.';
+    'Click an edge or a seam line to erase it. Drag across edges to erase them together. Blue edges erase when you release the mouse button. To erase a face, select it and press Delete. Press Esc to cancel a drag.';
 
   private stroke: Stroke | null = null;
-  private readonly ray = new Ray();
 
   private setCursor(app: App, onModel: boolean): void {
     app.view.canvas?.classList.toggle('cursor-eraser', onModel);
@@ -47,15 +42,12 @@ export class EraserTool implements Tool {
     this.setCursor(app, false);
   }
 
-  private targets(stroke: Stroke): SelectionView {
-    return { faces: [...stroke.faces], edges: [...stroke.edges.values()] };
-  }
-
   private showPending(app: App, stroke: Stroke): void {
     app.view.setHoverFace(app.index, null);
     app.view.setHoverEdge(app.index, null);
-    if (stroke.faces.size > 0 || stroke.edges.size > 0) {
-      app.view.setSelection(app.index, this.targets(stroke));
+    if (stroke.edges.size > 0) {
+      const pending: SelectionView = { faces: [], edges: [...stroke.edges.values()] };
+      app.view.setSelection(app.index, pending);
     } else {
       app.view.setSelection(app.index, app.selection);
     }
@@ -64,24 +56,17 @@ export class EraserTool implements Tool {
   private updateHover(app: App): void {
     const edge = pickEdge(app.model, app.index, app.localCamera, app.vp, app.mouse.x, app.mouse.y);
     app.view.setHoverEdge(app.index, edge);
-    const hit = edge ? null : raycastFaces(app.index, app.ray);
-    app.view.setHoverFace(app.index, hit ? hit.faceId : null);
-    this.setCursor(app, !!edge || !!hit);
+    app.view.setHoverFace(app.index, null);
+    this.setCursor(app, !!edge);
   }
 
-  /** Add the visible edge or face under one screen point. Return true when it is new. */
+  /** Add the visible edge under one screen point. Return true when it is new. */
   private pickAt(app: App, x: number, y: number, stroke: Stroke): boolean {
     const edge = pickEdge(app.model, app.index, app.localCamera, app.vp, x, y);
-    if (edge) {
-      const key = edgeKey(edge[0], edge[1]);
-      if (stroke.edges.has(key)) return false;
-      stroke.edges.set(key, edge);
-      return true;
-    }
-    rayFromClient(x, y, app.localCamera, app.vp, this.ray);
-    const hit = raycastFaces(app.index, this.ray);
-    if (!hit || stroke.faces.has(hit.faceId)) return false;
-    stroke.faces.add(hit.faceId);
+    if (!edge) return false;
+    const key = edgeKey(edge[0], edge[1]);
+    if (stroke.edges.has(key)) return false;
+    stroke.edges.set(key, edge);
     return true;
   }
 
@@ -117,7 +102,6 @@ export class EraserTool implements Tool {
     const stroke: Stroke = {
       x: app.mouse.x,
       y: app.mouse.y,
-      faces: new Set<number>(),
       edges: new Map<string, LooseEdge>(),
     };
     this.setCursor(app, this.pickAt(app, app.mouse.x, app.mouse.y, stroke));
@@ -133,15 +117,14 @@ export class EraserTool implements Tool {
     app.view.setHoverFace(app.index, null);
     app.view.setHoverEdge(app.index, null);
 
-    if (stroke.faces.size === 0 && stroke.edges.size === 0) {
+    if (stroke.edges.size === 0) {
       app.view.setSelection(app.index, app.selection);
       this.updateHover(app);
       return;
     }
 
-    const faces = [...stroke.faces];
     const edges = [...stroke.edges.values()];
-    const changed = app.commit('Erase', (m) => eraseGeometry(m, { faces, edges }));
+    const changed = app.commit('Erase', (m) => eraseGeometry(m, { edges }));
     if (!changed) app.view.setSelection(app.index, app.selection);
     this.updateHover(app);
   }

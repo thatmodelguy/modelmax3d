@@ -1,256 +1,297 @@
 import type { Vector3 } from 'three';
-import { distPointToSegment2D, edgeKey, Model, to2D, type Face } from './model';
-import { ModelIndex, pointOnFace, type FaceInfo } from './indexing';
+import { edgeKey, Model, type Face, type LooseEdge } from './model';
 import { coplanarSameFacing, mergeCoplanarFaces } from './merge';
+
+const SEAM_EPS = 1e-4;
 
 export interface EraseTargets {
   faces?: Iterable<number>;
   edges?: Iterable<[number, number]>;
 }
 
-function collinearThrough(a: Vector3, b: Vector3, c: Vector3): boolean {
-  const x1 = b.x - a.x;
-  const y1 = b.y - a.y;
-  const z1 = b.z - a.z;
-  const x2 = c.x - b.x;
-  const y2 = c.y - b.y;
-  const z2 = c.z - b.z;
-  const l1 = Math.hypot(x1, y1, z1);
-  const l2 = Math.hypot(x2, y2, z2);
-  if (l1 < 1e-9 || l2 < 1e-9) return false;
-  const cx = y1 * z2 - z1 * y2;
-  const cy = z1 * x2 - x1 * z2;
-  const cz = x1 * y2 - y1 * x2;
-  const cross = Math.hypot(cx, cy, cz);
-  return cross <= 1e-5 * l1 * l2 && x1 * x2 + y1 * y2 + z1 * z2 > 0;
+function parseEdgeKey(key: string): [number, number] {
+  const [a, b] = key.split('-').map(Number);
+  return [a, b];
 }
 
-/** True when the edge is a straight sub-segment of a longer side of the face. */
-function edgeContinuesStraight(model: Model, face: Face, a: number, b: number): boolean {
-  const key = edgeKey(a, b);
-  for (const loop of face.loops) {
-    const n = loop.length;
-    for (let i = 0; i < n; i++) {
-      const u = loop[i];
-      const v = loop[(i + 1) % n];
-      if (edgeKey(u, v) !== key) continue;
-      const prev = loop[(i - 1 + n) % n];
-      const next = loop[(i + 2) % n];
-      if (collinearThrough(model.position(prev), model.position(u), model.position(v))) return true;
-      if (collinearThrough(model.position(u), model.position(v), model.position(next))) return true;
-    }
-  }
-  return false;
-}
-
-function pointInsideFace(info: FaceInfo, p: Vector3): boolean {
-  if (!pointOnFace(info, p, 0.01)) return false;
-  const p2 = to2D(info.frame, p);
-  for (const loop of info.loops2D) {
-    for (let i = 0; i < loop.length; i++) {
-      if (distPointToSegment2D(p2, loop[i], loop[(i + 1) % loop.length]) <= 0.01) return false;
-    }
-  }
-  return true;
-}
-
-function hasCoplanarNeighbor(model: Model, face: Face): boolean {
-  const keys = new Set<string>();
+function faceEdgeKeys(face: Face): string[] {
+  const keys: string[] = [];
+  const seen = new Set<string>();
   for (const loop of face.loops) {
     for (let i = 0; i < loop.length; i++) {
-      keys.add(edgeKey(loop[i], loop[(i + 1) % loop.length]));
+      const a = loop[i];
+      const b = loop[(i + 1) % loop.length];
+      if (a === b) continue;
+      const key = edgeKey(a, b);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      keys.push(key);
     }
   }
-  for (const other of model.faces.values()) {
-    if (other.id === face.id) continue;
-    if (!coplanarSameFacing(model, face, other)) continue;
-    for (const loop of other.loops) {
-      for (let i = 0; i < loop.length; i++) {
-        if (keys.has(edgeKey(loop[i], loop[(i + 1) % loop.length]))) return true;
-      }
-    }
-  }
-  return false;
+  return keys;
 }
 
-function collectEdgeFaces(model: Model): Map<string, number[]> {
+function facesByEdge(model: Model): Map<string, number[]> {
   const out = new Map<string, number[]>();
   for (const face of model.faces.values()) {
-    const seen = new Set<string>();
-    for (const loop of face.loops) {
-      for (let i = 0; i < loop.length; i++) {
-        const key = edgeKey(loop[i], loop[(i + 1) % loop.length]);
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const list = out.get(key);
-        if (list) list.push(face.id);
-        else out.set(key, [face.id]);
-      }
+    for (const key of faceEdgeKeys(face)) {
+      const list = out.get(key);
+      if (list) list.push(face.id);
+      else out.set(key, [face.id]);
     }
   }
   return out;
 }
 
+function samePosition(a: Vector3, b: Vector3): boolean {
+  return (
+    Math.abs(a.x - b.x) <= SEAM_EPS &&
+    Math.abs(a.y - b.y) <= SEAM_EPS &&
+    Math.abs(a.z - b.z) <= SEAM_EPS
+  );
+}
+
+/** Edges of other faces that cover the same line segment as (a, b) with different vertices. */
+function coincidentEdgeKeys(
+  model: Model,
+  byEdge: Map<string, number[]>,
+  a: number,
+  b: number,
+): string[] {
+  const pa = model.position(a);
+  const pb = model.position(b);
+  const own = edgeKey(a, b);
+  const out: string[] = [];
+  for (const other of byEdge.keys()) {
+    if (other === own) continue;
+    const [c, d] = parseEdgeKey(other);
+    const pc = model.position(c);
+    const pd = model.position(d);
+    if (
+      (samePosition(pa, pc) && samePosition(pb, pd)) ||
+      (samePosition(pa, pd) && samePosition(pb, pc))
+    ) {
+      out.push(other);
+    }
+  }
+  return out;
+}
+
+/** True when two simple faces lie on the same plane, face opposite ways and have the same outline. */
+function coincidentOppositeFaces(model: Model, f: Face, g: Face): boolean {
+  if (f.loops.length !== 1 || g.loops.length !== 1) return false;
+  const nf = model.faceNormal(f);
+  const ng = model.faceNormal(g);
+  if (nf.dot(ng) > -0.99) return false;
+  const a = f.loops[0];
+  const b = g.loops[0];
+  if (a.length < 3 || a.length !== b.length) return false;
+  const origin = model.position(a[0]);
+  for (const id of b) {
+    if (Math.abs(model.position(id).clone().sub(origin).dot(nf)) > SEAM_EPS) return false;
+  }
+  const used = new Set<number>();
+  for (const id of a) {
+    const p = model.position(id);
+    let found = -1;
+    for (let i = 0; i < b.length; i++) {
+      if (!used.has(i) && samePosition(p, model.position(b[i]))) {
+        found = i;
+        break;
+      }
+    }
+    if (found < 0) return false;
+    used.add(found);
+  }
+  return true;
+}
+
 /**
- * Erase faces and edges cleanly.
+ * Weld every vertex that shares a position with a vertex of `face` into one vertex id.
+ * The remap is applied to all faces and loose edges. Return the local remap.
+ */
+function weldVerticesOf(model: Model, face: Face): Map<number, number> {
+  const remap = new Map<number, number>();
+  const allVerts = [...model.vertices.values()];
+  const seen = new Set<number>();
+  for (const loop of face.loops) {
+    for (const id of loop) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const p = model.position(id);
+      const same = allVerts.filter((v) => samePosition(p, model.position(v.id)));
+      if (same.length < 2) continue;
+      const canonical = Math.min(...same.map((v) => v.id));
+      for (const v of same) remap.set(v.id, canonical);
+    }
+  }
+  if (remap.size === 0) return remap;
+  for (const f of model.faces.values()) {
+    f.loops = f.loops.map((loop) => loop.map((id) => remap.get(id) ?? id));
+  }
+  model.looseEdges = model.looseEdges
+    .map(([a, b]): LooseEdge => [remap.get(a) ?? a, remap.get(b) ?? b])
+    .filter(([a, b]) => a !== b);
+  return remap;
+}
+
+function combineRemap(target: Map<number, number>, local: Map<number, number>): void {
+  const resolve = (id: number): number => {
+    let cur = id;
+    let guard = 0;
+    while (target.has(cur) && target.get(cur) !== cur && guard++ < 1000) cur = target.get(cur)!;
+    return cur;
+  };
+  for (const [from, to] of local) target.set(from, resolve(to));
+}
+
+/**
+ * Erase an edge that is the seam between two solids that touch face to face.
+ * The edge belongs to a pair of coincident, opposite-facing contact walls. Weld the
+ * contact corners, drop the two hidden contact walls, then merge each coplanar face
+ * pair that now shares a boundary edge across the seam. Return true when it welds.
+ */
+function weldSeam(
+  model: Model,
+  byEdge: Map<string, number[]>,
+  a: number,
+  b: number,
+  targetRemap: Map<number, number>,
+): boolean {
+  const own = edgeKey(a, b);
+  const partners = coincidentEdgeKeys(model, byEdge, a, b);
+  if (partners.length === 0) return false;
+  const ownFaces = byEdge.get(own) ?? [];
+  const partnerFaces = new Set<number>();
+  for (const key of partners) for (const id of byEdge.get(key) ?? []) partnerFaces.add(id);
+
+  let contact: [Face, Face] | null = null;
+  for (const idF of ownFaces) {
+    const f = model.faces.get(idF);
+    if (!f) continue;
+    for (const idG of partnerFaces) {
+      if (idG === idF) continue;
+      const g = model.faces.get(idG);
+      if (!g) continue;
+      if (coincidentOppositeFaces(model, f, g)) {
+        contact = [f, g];
+        break;
+      }
+    }
+    if (contact) break;
+  }
+  if (!contact) return false;
+
+  const [f, g] = contact;
+  const local = weldVerticesOf(model, f);
+  combineRemap(targetRemap, local);
+  const boundaryKeys = faceEdgeKeys(f);
+  model.removeFace(f.id);
+  model.removeFace(g.id);
+
+  const after = facesByEdge(model);
+  for (const key of boundaryKeys) {
+    const incident = after.get(key) ?? [];
+    if (incident.length < 2) continue;
+    const groups: number[][] = [];
+    for (const id of incident) {
+      const face = model.faces.get(id);
+      if (!face) continue;
+      let placed = false;
+      for (const group of groups) {
+        const rep = model.faces.get(group[0]);
+        if (rep && coplanarSameFacing(model, rep, face)) {
+          group.push(id);
+          placed = true;
+          break;
+        }
+      }
+      if (!placed) groups.push([id]);
+    }
+    for (const group of groups) {
+      if (group.length >= 2) mergeCoplanarFaces(model, group);
+    }
+  }
+  return true;
+}
+
+/**
+ * Erase geometry without ever removing a face through an edge.
  *
  * - A loose edge is removed.
- * - An edge shared by coplanar, same-facing faces removes that seam and merges
- *   each coplanar group into one face. This also handles an intersection edge
- *   shared by split faces on two different surfaces.
- * - Any remaining single face that uses an erased edge is removed, unless that
- *   edge is only part of a longer straight side of the face. If only one
- *   removed face used another edge, that edge stays as a loose edge, unless an
- *   endpoint lies inside a remaining face; shared edges are cleaned up.
- * - A clicked face is removed on its own.
- * - Faces that can no longer exist are removed whole; unused vertices are pruned.
+ * - An edge whose seam joins two solids that touch face to face welds the solids:
+ *   the contact walls are dropped and the coplanar faces on both sides are merged,
+ *   so the seam line disappears and every outer face stays.
+ * - An edge shared by coplanar, same-facing faces removes that seam and merges the
+ *   coplanar group into one face (for example a line drawn across a flat face).
+ * - Any other edge (a real corner between faces that are not coplanar) is left
+ *   alone. Faces are only removed when they are listed in `faces`.
  */
 export function eraseGeometry(model: Model, targets: EraseTargets): void {
   const explicitFaces = new Set<number>();
   for (const id of targets.faces ?? []) {
     if (model.faces.has(id)) explicitFaces.add(id);
   }
-  const edges = new Map<string, [number, number]>();
+  const targetEdges: Array<[number, number]> = [];
+  const seen = new Set<string>();
   for (const [a, b] of targets.edges ?? []) {
-    if (a !== b) edges.set(edgeKey(a, b), [a, b]);
+    if (a === b) continue;
+    const key = edgeKey(a, b);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    targetEdges.push([a, b]);
   }
-  if (explicitFaces.size === 0 && edges.size === 0) return;
+  if (explicitFaces.size === 0 && targetEdges.length === 0) return;
 
-  const edgeFaces = collectEdgeFaces(model);
-  const doomed = new Set<number>(explicitFaces);
-  const healing: number[][] = [];
+  const remap = new Map<number, number>();
+  const resolve = (id: number): number => {
+    let cur = id;
+    let guard = 0;
+    while (remap.has(cur) && remap.get(cur) !== cur && guard++ < 1000) cur = remap.get(cur)!;
+    return cur;
+  };
 
-  for (const [key, edgeEnds] of edges) {
-    const incident = edgeFaces.get(key) ?? [];
+  for (const [rawA, rawB] of targetEdges) {
+    const a = resolve(rawA);
+    const b = resolve(rawB);
+    if (a === b || !model.vertices.has(a) || !model.vertices.has(b)) continue;
+    const byEdge = facesByEdge(model);
+    const incident = byEdge.get(edgeKey(a, b)) ?? [];
     if (incident.length === 0) continue;
-    if (incident.some((id) => explicitFaces.has(id))) {
-      for (const id of incident) doomed.add(id);
-      continue;
-    }
-    const coplanarGroups: number[][] = [];
+
+    if (weldSeam(model, byEdge, a, b, remap)) continue;
+
+    const groups: number[][] = [];
     for (const id of incident) {
       const face = model.faces.get(id);
       if (!face) continue;
-      let group: number[] | null = null;
-      for (const candidate of coplanarGroups) {
-        const rep = model.faces.get(candidate[0]);
-        if (rep && coplanarSameFacing(model, face, rep)) {
-          group = candidate;
+      let placed = false;
+      for (const group of groups) {
+        const rep = model.faces.get(group[0]);
+        if (rep && coplanarSameFacing(model, rep, face)) {
+          group.push(id);
+          placed = true;
           break;
         }
       }
-      if (group) group.push(id);
-      else coplanarGroups.push([id]);
+      if (!placed) groups.push([id]);
     }
-    const hasHealing = coplanarGroups.some((group) => group.length >= 2);
-    for (const group of coplanarGroups) {
-      if (group.length >= 2) healing.push(group);
-      else {
-        for (const id of group) {
-          const face = model.faces.get(id);
-          if (!face) continue;
-          if (
-            hasHealing ||
-            edgeContinuesStraight(model, face, edgeEnds[0], edgeEnds[1]) ||
-            hasCoplanarNeighbor(model, face)
-          ) {
-            continue;
-          }
-          doomed.add(id);
-        }
-      }
+    for (const group of groups) {
+      if (group.length >= 2) mergeCoplanarFaces(model, group);
     }
   }
 
-  const parent = new Map<number, number>();
-  const find = (x: number): number => {
-    let root = x;
-    while (parent.get(root) !== root) root = parent.get(root)!;
-    let cur = x;
-    while (parent.get(cur) !== root) {
-      const next = parent.get(cur)!;
-      parent.set(cur, root);
-      cur = next;
-    }
-    return root;
-  };
-  const add = (id: number) => {
-    if (!parent.has(id)) parent.set(id, id);
-  };
-  for (const group of healing) {
-    for (const id of group) add(id);
-    for (let i = 1; i < group.length; i++) {
-      const r1 = find(group[0]);
-      const r2 = find(group[i]);
-      if (r1 !== r2) parent.set(r2, r1);
-    }
+  const looseKeys = new Set<string>();
+  for (const [rawA, rawB] of targetEdges) {
+    const a = resolve(rawA);
+    const b = resolve(rawB);
+    if (a !== b) looseKeys.add(edgeKey(a, b));
   }
-  const groups = new Map<number, number[]>();
-  for (const id of parent.keys()) {
-    const root = find(id);
-    const list = groups.get(root);
-    if (list) list.push(id);
-    else groups.set(root, [id]);
+  if (looseKeys.size > 0) {
+    model.looseEdges = model.looseEdges.filter(
+      ([a, b]) => !looseKeys.has(edgeKey(resolve(a), resolve(b))),
+    );
   }
-  // A seam group that touches a face that is already doomed cannot merge; remove every face in it.
-  for (const group of groups.values()) {
-    if (!group.some((id) => doomed.has(id))) continue;
-    for (const id of group) doomed.add(id);
-  }
-
-  // When an erased edge removes a face, keep that face's other edges as loose
-  // edges if only that face used them. For example, erasing one corner line of
-  // a face bounded by an arc keeps the arc in the model. Edges shared by two
-  // doomed faces are cleaned up with the group instead.
-  const doomedEdgeFaces = new Map<string, { count: number; edge: [number, number] }>();
-  for (const id of doomed) {
-    if (explicitFaces.has(id)) continue;
-    const face = model.faces.get(id);
-    if (!face) continue;
-    for (const loop of face.loops) {
-      for (let i = 0; i < loop.length; i++) {
-        const a = loop[i];
-        const b = loop[(i + 1) % loop.length];
-        const key = edgeKey(a, b);
-        if (a === b || edges.has(key)) continue;
-        const entry = doomedEdgeFaces.get(key);
-        if (entry) entry.count++;
-        else doomedEdgeFaces.set(key, { count: 1, edge: [a, b] });
-      }
-    }
-  }
-  const keepEdges = new Map<string, [number, number]>();
-  for (const [key, entry] of doomedEdgeFaces) {
-    if (entry.count === 1) keepEdges.set(key, entry.edge);
-  }
-
-  for (const id of doomed) model.removeFace(id);
-  for (const group of groups.values()) {
-    if (group.length >= 2 && !group.some((id) => doomed.has(id))) {
-      mergeCoplanarFaces(model, group);
-    }
-  }
-  const usedKeys = new Set<string>();
-  for (const face of model.faces.values()) {
-    for (const loop of face.loops) {
-      for (let i = 0; i < loop.length; i++) {
-        usedKeys.add(edgeKey(loop[i], loop[(i + 1) % loop.length]));
-      }
-    }
-  }
-  const faceInfos = keepEdges.size > 0 ? [...new ModelIndex(model).faces.values()] : [];
-  for (const [key, [a, b]] of keepEdges) {
-    if (usedKeys.has(key) || edges.has(key)) continue;
-    if (!model.vertices.has(a) || !model.vertices.has(b)) continue;
-    const pa = model.position(a);
-    const pb = model.position(b);
-    if (faceInfos.some((info) => pointInsideFace(info, pa) || pointInsideFace(info, pb))) {
-      continue;
-    }
-    model.addLooseEdge(a, b);
-  }
-  if (edges.size > 0) {
-    model.looseEdges = model.looseEdges.filter(([a, b]) => !edges.has(edgeKey(a, b)));
-  }
+  for (const id of explicitFaces) model.removeFace(id);
   model.prune();
 }

@@ -77,6 +77,7 @@ import {
   visibleNodeBounds,
   type ArrayModifier,
   type MakeContainerOptions,
+  type SceneNode,
 } from './core/scene';
 import { toolShortcutFor } from './core/shortcuts';
 import {
@@ -2143,16 +2144,10 @@ export class App {
     }
   }
 
-  /** Clear project colors, SketchUp materials and reference images; keep the saved texture library. */
+  /** Clear project colors; keep the saved texture library. */
   private resetProjectPalette(): void {
     for (const entry of [...this.palette.entries.values()]) {
-      if (
-        entry.kind === 'color' ||
-        entry.id.startsWith('skp-material-') ||
-        entry.id.startsWith(IMAGE_PLANE_PREFIX)
-      ) {
-        this.removePaletteEntry(entry.id);
-      }
+      if (entry.kind === 'color') this.removePaletteEntry(entry.id);
     }
     this.addBuiltinColors();
     this.activeMaterialId = null;
@@ -2243,12 +2238,13 @@ export class App {
     let changed = false;
     for (const entry of [...this.palette.entries.values()]) {
       if (!entry.id.startsWith('skp-material-')) continue;
+      if (entry.kind === 'texture') void deleteStoredTexture(entry.id);
       this.removePaletteEntry(entry.id);
       changed = true;
     }
     for (const item of prepared) {
       if (item.kind === 'texture') {
-        this.palette.addTexture({
+        const entry = this.palette.addTexture({
           kind: 'texture',
           id: item.id,
           name: item.name,
@@ -2261,6 +2257,7 @@ export class App {
           opacity: item.opacity,
           tint: item.tint,
         });
+        this.persistTextureEntry(entry);
       } else {
         this.palette.addColor({
           kind: 'color',
@@ -2441,25 +2438,15 @@ export class App {
     return prepared;
   }
 
-  /** Replace palette entries with the colors and textures stored in the project. */
+  /**
+   * Restore project colors and any embedded textures from older project files.
+   * Textures that live in the program library stay in the palette.
+   */
   private restoreProjectPalette(
     colors: ProjectColorData[],
     textures: Array<{ texture: ProjectTextureData; files: TextureFiles; urls: TextureUrls }>,
   ): void {
     let changed = false;
-    const incomingIds = new Set<string>([
-      ...colors.map((color) => color?.id),
-      ...textures.map((item) => item.texture.id),
-    ]);
-    for (const entry of [...this.palette.entries.values()]) {
-      if (
-        (entry.id.startsWith('skp-material-') || entry.id.startsWith(IMAGE_PLANE_PREFIX)) &&
-        !incomingIds.has(entry.id)
-      ) {
-        this.removePaletteEntry(entry.id);
-        changed = true;
-      }
-    }
     for (const color of colors) {
       if (!color?.id) continue;
       const existing = this.palette.entries.get(color.id);
@@ -2500,12 +2487,7 @@ export class App {
         doubleSided: texture.doubleSided,
         cutout: texture.cutout,
       });
-      if (
-        !entry.id.startsWith('skp-material-') &&
-        !entry.id.startsWith(IMAGE_PLANE_PREFIX)
-      ) {
-        this.persistTextureEntry(entry);
-      }
+      this.persistTextureEntry(entry);
       changed = true;
     }
     if (changed) this.updateTexturePaletteUI();
@@ -3771,6 +3753,8 @@ export class App {
       lockTile: entry.lockTile,
       opacity: entry.opacity,
       tint: entry.tint,
+      doubleSided: entry.doubleSided,
+      cutout: entry.cutout,
       files: entry.files,
     });
   }
@@ -3918,13 +3902,7 @@ export class App {
     const saved = await loadStoredTextures();
     let changed = false;
     for (const item of saved) {
-      if (
-        this.palette.entries.has(item.id) ||
-        !item.files?.baseColor ||
-        item.id.startsWith(IMAGE_PLANE_PREFIX)
-      ) {
-        continue;
-      }
+      if (this.palette.entries.has(item.id) || !item.files?.baseColor) continue;
       const urls = {} as TextureUrls;
       for (const key of TEXTURE_MAP_KEYS) {
         const file = item.files[key];
@@ -3947,6 +3925,8 @@ export class App {
         files: item.files,
         opacity: item.opacity,
         tint: item.tint,
+        doubleSided: item.doubleSided,
+        cutout: item.cutout,
       });
       changed = true;
     }
@@ -4162,7 +4142,7 @@ export class App {
         URL.revokeObjectURL(newUrl);
       }
     }
-    if (!entry.id.startsWith(IMAGE_PLANE_PREFIX)) this.persistTextureEntry(entry);
+    this.persistTextureEntry(entry);
     this.closeTextureEdit();
     this.updateTexturePaletteUI();
     this.rebuild();
@@ -4177,8 +4157,20 @@ export class App {
     void deleteStoredTexture(id);
     this.palette.remove(id);
     if (this.activeMaterialId === id) this.activeMaterialId = null;
-    const changed = this.commit('Remove Texture', (m) => {
-      for (const face of m.faces.values()) if (face.materialId === id) face.materialId = null;
+    const changed = this.commitScene('Remove Texture', (scene) => {
+      const clearMesh = (mesh: Model): void => {
+        for (const face of mesh.faces.values()) if (face.materialId === id) face.materialId = null;
+      };
+      clearMesh(scene.root.mesh);
+      for (const def of scene.definitions.values()) clearMesh(def.mesh);
+      const clearNodes = (nodes: Iterable<SceneNode>): void => {
+        for (const node of nodes) {
+          if (node.defaultMaterial === id) node.defaultMaterial = null;
+          clearNodes(node.children);
+        }
+      };
+      clearNodes(scene.root.children);
+      for (const def of scene.definitions.values()) clearNodes(def.children);
     });
     if (!changed) this.rebuild();
     this.updateTexturePaletteUI();
@@ -5573,7 +5565,7 @@ export class App {
       .toString(36)
       .slice(2, 8)}`;
     const category = this.ensureCustomCategory(IMAGE_PLANE_CATEGORY);
-    this.palette.addTexture({
+    const entry = this.palette.addTexture({
       kind: 'texture',
       id: materialId,
       name: baseName,
@@ -5587,6 +5579,7 @@ export class App {
       doubleSided: true,
       cutout: options.cutout,
     });
+    this.persistTextureEntry(entry);
     const center = snap.point.clone();
     let placedId: number | null = null;
     const changed = this.commitScene('Import Image', (scene) => {

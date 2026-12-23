@@ -11,7 +11,6 @@ import { addBox } from '../src/core/ops';
 import {
   PROJECT_FORMAT,
   PROJECT_VERSION,
-  base64ToBytes,
   buildProjectFile,
   bytesToBase64,
   parseProjectFile,
@@ -86,8 +85,9 @@ describe('project files', () => {
     expect(mesh.looseEdges.filter(([a, b]) => a === start.id || b === start.id)).toHaveLength(3);
   });
 
-  it('stores and restores palette textures as base64 files', () => {
-    const scene = new Scene();
+  it('does not store texture images in a project file', () => {
+    const scene = makeProjectScene();
+    const before = scene.serialize();
     const images: Record<string, Uint8Array> = {
       baseColor: new Uint8Array([1, 2, 3, 250, 251, 252]),
       normal: new Uint8Array([9, 8, 7]),
@@ -106,11 +106,13 @@ describe('project files', () => {
         },
       },
     ];
-    const parsed = parseProjectFile(buildProjectFile(scene, 'Textured', textures));
+    const text = buildProjectFile(scene, 'Textured', textures);
+    const parsed = parseProjectFile(text);
     expect(parsed.name).toBe('Textured');
-    expect(parsed.textures).toEqual(textures);
-    expect([...base64ToBytes(parsed.textures[0].files.baseColor!.data)]).toEqual([...images.baseColor]);
-    expect([...base64ToBytes(parsed.textures[0].files.normal!.data)]).toEqual([...images.normal]);
+    expect(parsed.textures).toEqual([]);
+    expect(parsed.scene.serialize()).toBe(before);
+    expect(text).not.toContain(bytesToBase64(images.baseColor));
+    expect(text).not.toContain(bytesToBase64(images.normal));
   });
 
   it('stores and restores custom palette colors and drops invalid ones', () => {
@@ -239,20 +241,20 @@ describe('project files', () => {
 
       const chunks: string[] = [];
       for await (const chunk of projectFileChunks(scene, 'Stream "Test"', palette)) chunks.push(chunk);
-      expect(chunks.length).toBeGreaterThan(4);
+      expect(chunks.length).toBeGreaterThan(3);
       const streamed = chunks.join('');
       const { textures, colors } = await collectProjectPaletteData(palette);
-      const built = buildProjectFile(scene, 'Stream _Test_', textures, colors);
+      expect(textures).toEqual([]);
+      const built = buildProjectFile(scene, 'Stream _Test_', [], colors);
       expect(streamed).toBe(built);
-      const expected = parseProjectFile(built);
+      expect(streamed.length).toBeLessThan(base.length);
+      expect(streamed).not.toContain('blob:base');
 
       const parsed = parseProjectFile(streamed);
       expect(parsed.name).toBe('Stream _Test_');
-      expect(parsed.scene.serialize()).toBe(expected.scene.serialize());
-      expect(parsed.textures).toEqual(textures);
+      expect(parsed.scene.serialize()).toBe(scene.serialize());
+      expect(parsed.textures).toEqual([]);
       expect(parsed.colors).toEqual(colors);
-      expect([...base64ToBytes(parsed.textures[0].files.baseColor!.data)]).toEqual([...base]);
-      expect([...base64ToBytes(parsed.textures[0].files.normal!.data)]).toEqual([...normal]);
     } finally {
       loadSpy.mockRestore();
     }
@@ -272,8 +274,17 @@ describe('project files', () => {
         files: { baseColor: { type: 'image/png', data: base64 } },
       },
     ];
-    const parsed = parseProjectFile(buildProjectFile(scene, 'Tinted', textures));
-    expect(parsed.textures[0].tint).toBe('#ffcc00');
+    expect(parseProjectFile(buildProjectFile(scene, 'Tinted', textures)).textures).toEqual([]);
+    const legacy = parseProjectFile(
+      JSON.stringify({
+        format: PROJECT_FORMAT,
+        version: PROJECT_VERSION,
+        name: 'Tinted',
+        scene: JSON.parse(scene.serialize()),
+        textures,
+      }),
+    );
+    expect(legacy.textures[0].tint).toBe('#ffcc00');
 
     const data = {
       format: PROJECT_FORMAT,
@@ -316,8 +327,19 @@ describe('project files', () => {
       { id: 'skp-material-2', name: 'Clear', color: '#ffffff' },
     ];
     const parsed = parseProjectFile(buildProjectFile(scene, 'Glass', textures, colors));
-    expect(parsed.textures).toEqual(textures);
+    expect(parsed.textures).toEqual([]);
     expect(parsed.colors).toEqual(colors);
+    const legacy = parseProjectFile(
+      JSON.stringify({
+        format: PROJECT_FORMAT,
+        version: PROJECT_VERSION,
+        name: 'Glass',
+        scene: JSON.parse(scene.serialize()),
+        textures,
+        colors,
+      }),
+    );
+    expect(legacy.textures).toEqual(textures);
 
     const data = {
       format: PROJECT_FORMAT,

@@ -137,19 +137,25 @@ function parseColors(raw: unknown): ProjectColorData[] {
   return out;
 }
 
-/** Build the JSON text for a Model Max 3-D project file. */
+/**
+ * Build the JSON text for a Model Max 3-D project file. A project file stores
+ * only the scene geometry and custom colors. The `textures` argument is kept
+ * for callers of the old API and is ignored: texture images live in the
+ * program texture library, not in project files.
+ */
 export function buildProjectFile(
   scene: Scene,
   name: string,
   textures: ProjectTextureData[] = [],
   colors: ProjectColorData[] = [],
 ): string {
+  void textures;
   const data: ProjectFileData = {
     format: PROJECT_FORMAT,
     version: PROJECT_VERSION,
     name: cleanName(name, 'model'),
     scene: JSON.parse(scene.serialize()),
-    textures,
+    textures: [],
   };
   if (colors.length > 0) data.colors = colors;
   return JSON.stringify(data);
@@ -162,7 +168,11 @@ export interface ParsedProjectFile {
   colors: ProjectColorData[];
 }
 
-/** Read a project file. Throws an Error with a short message when the file is not valid. */
+/**
+ * Read a project file. Throws an Error with a short message when the file is not valid.
+ * Older project files can contain embedded texture images; read them so those
+ * files still open.
+ */
 export function parseProjectFile(text: string): ParsedProjectFile {
   let raw: unknown;
   try {
