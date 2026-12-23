@@ -461,6 +461,22 @@ describe('bevel on non-convex solids', () => {
     expect(bevelEdges(m, [[a, b]], 80)).toBe(false);
     expect(m.serialize()).toBe(before);
   });
+
+  it('bevels a local edge when another part of the solid has an open extra face', () => {
+    const m = makeBox(24, 36, 48);
+    const e0 = vertexId(m, 0, 0, 48);
+    const e1 = vertexId(m, 24, 0, 48);
+    const tip = m.addVertex(V(12, -12, 60));
+    m.addFace([[e0, e1, tip]]);
+    const back0 = vertexId(m, 0, 36, 48);
+    const back1 = vertexId(m, 24, 36, 48);
+    expect(bevelEdges(m, [[back0, back1]], 2)).toBe(true);
+    expect([...m.faces.values()].some((f) => f.loops.some((l) => l.includes(tip)))).toBe(true);
+    const idx = new ModelIndex(m);
+    const chamfer = [...idx.faces.values()].find((fi) => fi.normal.dot(V(0, 1, 1).normalize()) > 0.999);
+    expect(chamfer).toBeDefined();
+    expect(chamfer!.area).toBeCloseTo(24 * Math.hypot(2, 2), 4);
+  });
 });
 
 describe('bevel angle and rounding', () => {

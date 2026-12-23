@@ -22,6 +22,12 @@ import {
  */
 
 const EPS = 1e-4;
+const EDGE_PACK_BASE = 67108864;
+
+/** Numeric edge key for large-model scans (vertex ids stay below the base). */
+function packEdge(a: number, b: number): number {
+  return a < b ? a * EDGE_PACK_BASE + b : b * EDGE_PACK_BASE + a;
+}
 /** Smallest normal dot product accepted between smooth corner faces. */
 const MIN_SMOOTH_DOT = 0.5;
 const MIN_CAP_DOT = 0.05;
@@ -105,7 +111,17 @@ function edgeUsers(model: Model, a: number, b: number): Face[] {
  */
 function adjacentFaces(model: Model, a: number, b: number): [Face, Face] | null {
   if (a === b || !model.vertices.has(a) || !model.vertices.has(b)) return null;
-  const adjacent = edgeUsers(model, a, b);
+  return adjacentFacesFrom(model, a, b, edgeUsers(model, a, b));
+}
+
+/** Pick the bevel face pair from a known list of faces on edge a-b. */
+function adjacentFacesFrom(
+  model: Model,
+  a: number,
+  b: number,
+  adjacent: Face[],
+): [Face, Face] | null {
+  if (a === b || !model.vertices.has(a) || !model.vertices.has(b)) return null;
   let pair: [Face, Face] | null = null;
   if (adjacent.length === 2) {
     pair = [adjacent[0], adjacent[1]];
@@ -115,10 +131,16 @@ function adjacentFaces(model: Model, a: number, b: number): [Face, Face] | null 
         const f1 = adjacent[i];
         const f2 = adjacent[j];
         if (model.faceNormal(f1).dot(model.faceNormal(f2)) < 1 - 1e-6) continue;
-        if (!edgeDirectionsOpposite(f1, f2, a, b)) continue;
         const other = adjacent[3 - i - j];
-        if (edgePairConvex(model, f1, other, a, b)) pair = [f1, other];
-        else if (edgePairConvex(model, f2, other, a, b)) pair = [f2, other];
+        if (edgeDirectionsOpposite(f1, f2, a, b)) {
+          if (edgePairConvex(model, f1, other, a, b)) pair = [f1, other];
+          else if (edgePairConvex(model, f2, other, a, b)) pair = [f2, other];
+        } else {
+          // Overlapping coplanar faces on the same side of the edge: pair the
+          // corner face with the solid face next to the overlapping sheet.
+          if (edgePairConvex(model, f1, other, a, b)) pair = [f1, other];
+          else if (edgePairConvex(model, f2, other, a, b)) pair = [f2, other];
+        }
       }
     }
   }
@@ -510,6 +532,7 @@ function bevelGeneralEdges(
   settings: BevelSettings,
   restoreOrientation?: ReadonlySet<number>,
   removeFaceIds?: ReadonlySet<number>,
+  ignoredEdges?: ReadonlyArray<[number, number]>,
 ): boolean {
   const plans = new Map<string, GeneralEdgePlan>();
   for (const [a, b] of edges) {
@@ -557,10 +580,13 @@ function bevelGeneralEdges(
     return existing !== null ? existing : work.addVertex(p);
   };
   const cornersByFace = new Map<number, Map<number, number>>();
+  /** Work vertex for each original vertex that the bevel did not move. */
+  const origToWork = new Map<number, number>();
   const faceKind = new Map<number, 'orig' | 'bevel' | 'cap'>();
   const facePlanes = new Map<number, { normal: Vector3; c: number }>();
   /** Work face for each original face, and work faces of temporary closing caps. */
   const origWorkIds = new Map<number, number>();
+  const modifiedWorkIds = new Set<number>();
   const temporaryWorkIds = new Set<number>();
   /** The two original faces next to each new bevel face. */
   const bevelOrigins = new Map<number, [number, number]>();
@@ -589,9 +615,29 @@ function bevelGeneralEdges(
   };
 
   for (const face of model.faces.values()) {
+    let hasSelected = false;
+    for (const loop of face.loops) {
+      if (loop.length < 3) return false;
+      for (let i = 0; i < loop.length; i++) {
+        if (plans.has(edgeKey(loop[i], loop[(i + 1) % loop.length]))) {
+          hasSelected = true;
+          break;
+        }
+      }
+      if (hasSelected) break;
+    }
+    if (!hasSelected) {
+      cornersByFace.set(face.id, new Map());
+      for (const loop of face.loops) for (const id of loop) origToWork.set(id, id);
+      const workId = addWorkFace(face.loops, 'orig', face);
+      origWorkIds.set(face.id, workId);
+      if (removeFaceIds?.has(face.id)) temporaryWorkIds.add(workId);
+      continue;
+    }
     const normal = model.faceNormal(face);
     const newLoops: number[][] = [];
     const cornerMap = new Map<number, number>();
+    let faceHasSelected = false;
     for (const loop of face.loops) {
       const n = loop.length;
       if (n < 3) return false;
@@ -611,7 +657,14 @@ function bevelGeneralEdges(
         const plan = plans.get(edgeKey(u, v));
         if (plan) {
           anySelected = true;
-          const side = plan.f1.id === face.id ? 0 : plan.f2.id === face.id ? 1 : -1;
+          faceHasSelected = true;
+          let side = plan.f1.id === face.id ? 0 : plan.f2.id === face.id ? 1 : -1;
+          if (side < 0) {
+            // A second coplanar face can overlap the selected face on the
+            // same side of this edge. Move its edge with the matching side.
+            if (normal.dot(plan.n1) > 1 - 1e-6) side = 0;
+            else if (normal.dot(plan.n2) > 1 - 1e-6) side = 1;
+          }
           if (side < 0) return false;
           const dist = side === 0 ? plan.d1 : plan.d2;
           const inward = faceInward(normal, dir);
@@ -622,7 +675,8 @@ function bevelGeneralEdges(
         }
       }
       if (!anySelected) {
-        newLoops.push(loop.map((id) => addVertex(model.position(id))));
+        for (const id of loop) origToWork.set(id, id);
+        newLoops.push([...loop]);
         continue;
       }
       const buildLoop = (
@@ -635,9 +689,10 @@ function bevelGeneralEdges(
           const next = lines[k];
           const pv = model.position(loop[k]);
           if (!prev.selected && !next.selected) {
-            const vid = addVertex(pv);
+            const vid = loop[k];
             ids.push(vid);
             corners.set(loop[k], vid);
+            origToWork.set(loop[k], vid);
             continue;
           }
           const denom = new Vector3().crossVectors(prev.dir, next.dir).dot(normal);
@@ -709,6 +764,7 @@ function bevelGeneralEdges(
     cornersByFace.set(face.id, cornerMap);
     const workId = addWorkFace(newLoops, 'orig', face);
     origWorkIds.set(face.id, workId);
+    if (faceHasSelected) modifiedWorkIds.add(workId);
     if (removeFaceIds?.has(face.id)) temporaryWorkIds.add(workId);
   }
 
@@ -781,13 +837,56 @@ function bevelGeneralEdges(
     }
   }
 
+  // Pre-existing boundary and non-manifold edges away from the selection stay
+  // unchanged. Leave them out of the corner repair and final closed check.
+  const ignoredKeys = new Set<string>();
+  const openVerts = new Set<number>();
+  if (ignoredEdges) {
+    // A corner can move to a new vertex id, so ignore every copy of the edge.
+    const variants = new Map<number, Set<number>>();
+    const addVariant = (orig: number, workId: number): void => {
+      let set = variants.get(orig);
+      if (!set) {
+        set = new Set([orig]);
+        variants.set(orig, set);
+      }
+      set.add(workId);
+    };
+    for (const map of cornersByFace.values()) {
+      for (const [orig, workId] of map) addVariant(orig, workId);
+    }
+    for (const [a, b] of ignoredEdges) {
+      const as = variants.get(a) ?? new Set([a]);
+      const bs = variants.get(b) ?? new Set([b]);
+      for (const wa of as) {
+        for (const wb of bs) ignoredKeys.add(edgeKey(wa, wb));
+        openVerts.add(wa);
+      }
+      for (const wb of bs) openVerts.add(wb);
+    }
+  }
+
   // Insert vertices that lie on another face's edge so shared edges match.
   const usedIds = new Set<number>();
   for (const f of work.faces.values()) {
     for (const loop of f.loops) for (const id of loop) usedIds.add(id);
   }
-  const candidates = [...usedIds].map((id) => ({ id, p: work.position(id) }));
+  const candidates: Array<{ id: number; x: number; y: number; z: number }> = [];
+  for (const id of usedIds) {
+    const v = work.vertices.get(id);
+    if (v) candidates.push({ id, x: v.x, y: v.y, z: v.z });
+  }
+  // An untouched face never gains a new T-junction from an unchanged vertex.
+  // Scan all vertices only on the changed faces and the new bevel faces.
+  const originalWorkIds = new Set(origWorkIds.values());
+  const movedCandidates = candidates.filter((c) => !origToWork.has(c.id));
+  const nonProfileCandidates = candidates.filter((c) => !profileOwner.has(c.id));
   for (const f of work.faces.values()) {
+    const untouched = originalWorkIds.has(f.id) && !modifiedWorkIds.has(f.id);
+    const isBevel = faceKind.get(f.id) === 'bevel';
+    // Rounded profile points near a corner stay on their own strip and
+    // join through the corner patch, not by splitting a strip edge.
+    const cands = untouched ? movedCandidates : isBevel ? nonProfileCandidates : candidates;
     for (let li = 0; li < f.loops.length; li++) {
       const loop = f.loops[li];
       const out: number[] = [];
@@ -795,22 +894,30 @@ function bevelGeneralEdges(
         const u = loop[i];
         const v = loop[(i + 1) % loop.length];
         if (out.length === 0 || out[out.length - 1] !== u) out.push(u);
-        const pu = work.position(u);
-        const pv = work.position(v);
-        const d = pv.clone().sub(pu);
-        const len = d.length();
+        const uv = work.vertices.get(u);
+        const vv = work.vertices.get(v);
+        if (!uv || !vv) continue;
+        const dx = vv.x - uv.x;
+        const dy = vv.y - uv.y;
+        const dz = vv.z - uv.z;
+        const len = Math.sqrt(dx * dx + dy * dy + dz * dz);
         if (len < EPS) continue;
-        const unit = d.clone().multiplyScalar(1 / len);
+        const inv = 1 / len;
+        const ux = dx * inv;
+        const uy = dy * inv;
+        const uz = dz * inv;
         const mids: Array<{ id: number; t: number }> = [];
-        for (const cand of candidates) {
+        for (const cand of cands) {
           if (cand.id === u || cand.id === v || cand.id === loop[i]) continue;
-          // Rounded profile points near a corner stay on their own strip and
-          // join through the corner patch, not by splitting a strip edge.
-          if (profileOwner.has(cand.id) && faceKind.get(f.id) === 'bevel') continue;
-          const rel = cand.p.clone().sub(pu);
-          const t = rel.dot(unit);
+          const rx = cand.x - uv.x;
+          const ry = cand.y - uv.y;
+          const rz = cand.z - uv.z;
+          const t = rx * ux + ry * uy + rz * uz;
           if (t <= 1e-5 || t >= len - 1e-5) continue;
-          if (rel.addScaledVector(unit, -t).length() > 5e-4) continue;
+          const ox = rx - ux * t;
+          const oy = ry - uy * t;
+          const oz = rz - uz * t;
+          if (Math.sqrt(ox * ox + oy * oy + oz * oz) > 5e-4) continue;
           mids.push({ id: cand.id, t });
         }
         if (mids.length > 0) {
@@ -1390,36 +1497,58 @@ function bevelGeneralEdges(
     return true;
   };
 
+  const ignoredNumeric = new Set<number>();
+  for (const key of ignoredKeys) {
+    const dash = key.indexOf('-');
+    if (dash > 0) ignoredNumeric.add(packEdge(Number(key.slice(0, dash)), Number(key.slice(dash + 1))));
+  }
   let guard = 0;
   for (;;) {
     if (++guard > 2000) return false;
-    const byKey = new Map<string, EdgeOcc[]>();
+    const counts = new Map<number, number>();
+    for (const face of work.faces.values()) {
+      for (const loop of face.loops) {
+        for (let i = 0; i < loop.length; i++) {
+          const u = loop[i];
+          const v = loop[(i + 1) % loop.length];
+          if (u === v) break;
+          const k = packEdge(u, v);
+          const dirBit = u < v ? 1 : 2;
+          const prev = counts.get(k);
+          counts.set(
+            k,
+            prev === undefined
+              ? 4 | dirBit
+              : (((prev >> 2) + 1) << 2) | ((prev & 3) | dirBit),
+          );
+        }
+      }
+    }
+    const boundaryKeys = new Set<number>();
+    for (const [k, value] of counts) {
+      if (ignoredNumeric.has(k)) continue;
+      const count = value >> 2;
+      const mask = value & 3;
+      if (count === 1) boundaryKeys.add(k);
+      else if (count === 2) {
+        if (mask === 1 || mask === 2) return false;
+      } else {
+        return false;
+      }
+    }
+    if (boundaryKeys.size === 0) break;
+    const boundary: EdgeOcc[] = [];
     for (const face of work.faces.values()) {
       face.loops.forEach((loop, loopIndex) => {
         for (let i = 0; i < loop.length; i++) {
           const u = loop[i];
           const v = loop[(i + 1) % loop.length];
           if (u === v) return;
-          const k = edgeKey(u, v);
-          const list = byKey.get(k);
-          const occ = { faceId: face.id, loopIndex, index: i, u, v };
-          if (list) list.push(occ);
-          else byKey.set(k, [occ]);
+          if (!boundaryKeys.has(packEdge(u, v))) continue;
+          boundary.push({ faceId: face.id, loopIndex, index: i, u, v });
         }
       });
     }
-    const boundary: EdgeOcc[] = [];
-    for (const list of byKey.values()) {
-      if (list.length === 1) {
-        boundary.push(list[0]);
-      } else if (list.length === 2) {
-        const [x, y] = list;
-        if (x.u === y.u && x.v === y.v) return false;
-      } else {
-        return false;
-      }
-    }
-    if (boundary.length === 0) break;
 
     const unused = new Set<EdgeOcc>(boundary);
     const start = boundary[0];
@@ -1429,12 +1558,22 @@ function bevelGeneralEdges(
     let closed = cur.v === start.u;
     while (!closed) {
       const next = [...unused].find((o) => o.u === cur.v);
-      if (!next) return false;
+      if (!next || chain.length > boundary.length) break;
       chain.push(next);
       unused.delete(next);
       cur = next;
-      if (chain.length > boundary.length) return false;
       closed = cur.v === start.u;
+    }
+    if (!closed) {
+      // A cut next to pre-existing open edges can inherit their opening.
+      if (chain.some((o) => openVerts.has(o.u) || openVerts.has(o.v))) {
+        for (const o of chain) {
+          ignoredKeys.add(edgeKey(o.u, o.v));
+          ignoredNumeric.add(packEdge(o.u, o.v));
+        }
+        continue;
+      }
+      return false;
     }
 
     let trimmed = false;
@@ -1715,7 +1854,7 @@ function bevelGeneralEdges(
     }
   }
 
-  if (!closedManifold(work)) return false;
+  if (!closedManifold(work, ignoredKeys)) return false;
   // Shells with a twisted seam are made consistent for the trim. Restore their
   // original winding and give new faces the winding of the faces they sit on.
   if (restoreOrientation && restoreOrientation.size > 0) {
@@ -2072,7 +2211,7 @@ function clipSolidByPlane(
   return true;
 }
 
-function closedManifold(model: Model): boolean {
+function closedManifold(model: Model, ignored?: ReadonlySet<string>): boolean {
   if (model.faces.size === 0) return false;
   const counts = new Map<string, number>();
   for (const face of model.faces.values()) {
@@ -2085,7 +2224,10 @@ function closedManifold(model: Model): boolean {
       }
     }
   }
-  for (const count of counts.values()) if (count !== 2) return false;
+  for (const [k, count] of counts) {
+    if (ignored?.has(k)) continue;
+    if (count !== 2) return false;
+  }
   return true;
 }
 
@@ -2416,7 +2558,12 @@ function rimFacesOfComponent(model: Model, comp: ModelComponent): Set<number> {
   const rims = new Set<number>();
   for (const rec of users.values()) {
     if (rec.faces.length !== 3) continue;
-    const pair = adjacentFaces(model, rec.a, rec.b);
+    const adjacent: Face[] = [];
+    for (const id of rec.faces) {
+      const face = model.faces.get(id);
+      if (face) adjacent.push(face);
+    }
+    const pair = adjacentFacesFrom(model, rec.a, rec.b, adjacent);
     if (!pair) continue;
     for (const id of rec.faces) {
       if (id !== pair[0].id && id !== pair[1].id) rims.add(id);
@@ -2486,8 +2633,14 @@ function orientationFlips(model: Model): Set<number> | null {
   return flips;
 }
 
-/** Close each open boundary loop with a temporary flat face; null if a loop is not flat. */
-function closeBoundaryLoops(model: Model): number[] | null {
+/**
+ * Close each open boundary loop with a temporary flat face. Boundary loops that
+ * cannot close are collected in `ignored` and left open.
+ */
+function closeBoundaryLoops(
+  model: Model,
+  ignored: Array<[number, number]>,
+): number[] | null {
   const walks = new Map<string, { u: number; v: number; count: number }>();
   for (const f of model.faces.values()) {
     for (const loop of f.loops) {
@@ -2504,27 +2657,43 @@ function closeBoundaryLoops(model: Model): number[] | null {
   const boundary = [...walks.values()].filter((e) => e.count === 1);
   const used = new Set<(typeof boundary)[number]>();
   const caps: number[] = [];
+  const giveUp = (chain: Array<{ u: number; v: number }>): boolean => {
+    for (const e of chain) ignored.push([e.u, e.v]);
+    return false;
+  };
   for (const start of boundary) {
     if (used.has(start)) continue;
     const chain = [start];
     used.add(start);
     let cur = start;
-    while (cur.v !== start.u) {
+    let closed = cur.v === start.u;
+    while (!closed) {
       const next = boundary.find((e) => !used.has(e) && e.u === cur.v);
-      if (!next || chain.length > boundary.length) return null;
+      if (!next || chain.length > boundary.length) break;
       chain.push(next);
       used.add(next);
       cur = next;
+      closed = cur.v === start.u;
     }
-    if (chain.length < 3) return null;
+    if (!closed) {
+      if (giveUp(chain)) return null;
+      continue;
+    }
     const loop = chain.map((e) => e.u).reverse();
     const pts = loop.map((id) => model.position(id));
     const normal = newellNormal(pts);
-    if (normal.length() < 1e-9) return null;
-    const unit = normal.clone().normalize();
-    const origin = pts[0];
-    if (pts.some((p) => Math.abs(unit.dot(p.clone().sub(origin))) > 1e-3)) return null;
-    if (!isSimpleLoop2D(pts, unit)) return null;
+    let valid = chain.length >= 3 && normal.length() >= 1e-9;
+    if (valid) {
+      const unit = normal.clone().normalize();
+      const origin = pts[0];
+      valid =
+        !pts.some((p) => Math.abs(unit.dot(p.clone().sub(origin))) > 1e-3) &&
+        isSimpleLoop2D(pts, unit);
+    }
+    if (!valid) {
+      if (giveUp(chain)) return null;
+      continue;
+    }
     caps.push(model.addFace([loop]));
   }
   return caps;
@@ -2533,7 +2702,8 @@ function closeBoundaryLoops(model: Model): number[] | null {
 /**
  * General bevel for a shell: make the winding consistent, close open boundary
  * loops with temporary faces, bevel, then remove the temporary faces and put the
- * original winding back.
+ * original winding back. Unrelated open or non-manifold edges are ignored so a
+ * small bevel works inside a larger imperfect model.
  */
 function bevelGeneralComponent(
   model: Model,
@@ -2541,15 +2711,32 @@ function bevelGeneralComponent(
   distance: number,
   settings: BevelSettings,
 ): boolean {
+  const ignored: Array<[number, number]> = [];
+  const walks = new Map<string, { u: number; v: number; count: number }>();
+  for (const face of model.faces.values()) {
+    for (const loop of face.loops) {
+      for (let i = 0; i < loop.length; i++) {
+        const u = loop[i];
+        const v = loop[(i + 1) % loop.length];
+        const k = edgeKey(u, v);
+        const rec = walks.get(k);
+        if (rec) rec.count++;
+        else walks.set(k, { u, v, count: 1 });
+      }
+    }
+  }
+  for (const rec of walks.values()) {
+    if (rec.count > 2) ignored.push([rec.u, rec.v]);
+  }
   const flips = orientationFlips(model);
   if (!flips) return false;
   for (const id of flips) {
     const face = model.faces.get(id);
     if (face) face.loops = face.loops.map((loop) => [...loop].reverse());
   }
-  const caps = closeBoundaryLoops(model);
+  const caps = closeBoundaryLoops(model, ignored);
   if (!caps) return false;
-  return bevelGeneralEdges(model, edges, distance, settings, flips, new Set(caps));
+  return bevelGeneralEdges(model, edges, distance, settings, flips, new Set(caps), ignored);
 }
 
 function mergeComponent(target: Model, source: Model, comp: ModelComponent): void {

@@ -177,7 +177,32 @@ export class Model {
   }
 
   clone(): Model {
-    return Model.deserialize(this.serialize());
+    const copy = new Model();
+    for (const v of this.vertices.values()) {
+      copy.vertices.set(v.id, { id: v.id, x: v.x, y: v.y, z: v.z });
+    }
+    for (const f of this.faces.values()) {
+      const face: Face = {
+        id: f.id,
+        loops: f.loops.map((loop) => [...loop]),
+        smooth: f.smooth === true,
+        smoothness: clampSmoothness(typeof f.smoothness === 'number' ? f.smoothness : 1),
+        materialId: typeof f.materialId === 'string' ? f.materialId : null,
+      };
+      if (Array.isArray(f.uvTransform) && f.uvTransform.length >= 9) {
+        face.uvTransform = f.uvTransform.slice(0, 9).map(Number);
+      }
+      if (f.uvProjected === true) face.uvProjected = true;
+      if (f.uvAuto === true) face.uvAuto = true;
+      if (typeof f.uvAutoRotation === 'number' && Number.isFinite(f.uvAutoRotation)) {
+        face.uvAutoRotation = f.uvAutoRotation;
+      }
+      copy.faces.set(f.id, face);
+    }
+    copy.looseEdges = this.looseEdges.map(([a, b]) => [a, b] as LooseEdge);
+    copy.nextVertexId = this.nextVertexId;
+    copy.nextFaceId = this.nextFaceId;
+    return copy;
   }
 
   addVertex(p: { x: number; y: number; z: number }): number {

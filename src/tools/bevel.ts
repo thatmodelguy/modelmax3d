@@ -1,6 +1,6 @@
 import { Vector3 } from 'three';
 import type { App } from '../app';
-import { bevelEdges, canBevelEdge, type BevelOptions } from '../core/bevel';
+import { bevelEdges, type BevelOptions } from '../core/bevel';
 import { raycastFaces } from '../core/indexing';
 import { rayFromClient, snapLengthToGrid } from '../core/infer';
 import { edgeKey } from '../core/model';
@@ -15,6 +15,9 @@ interface BevelSession {
   unit: number;
   edges: [number, number][];
 }
+
+/** Models with at least this many faces build the bevel preview once per frame at most. */
+const DEFERRED_PREVIEW_FACES = 1500;
 
 type HoverTarget =
   | { kind: 'edge'; edge: [number, number] }
@@ -31,8 +34,11 @@ export class BevelTool extends TransformTool {
 
   private session: BevelSession | null = null;
   private hoverTarget: HoverTarget | null = null;
+  /** Pending animation frame for a deferred preview ghost. */
+  private pendingFrame: number | null = null;
 
   protected resetState(): void {
+    this.cancelPendingPreview();
     this.session = null;
     this.hoverTarget = null;
   }
@@ -53,7 +59,7 @@ export class BevelTool extends TransformTool {
     const key = edgeKey(a, b);
     if (seen.has(key)) return;
     const rec = app.index.edges.get(key);
-    if (!rec || !canBevelEdge(app.model, a, b)) return;
+    if (!rec) return;
     seen.add(key);
     out.push([a, b]);
   }
@@ -98,13 +104,24 @@ export class BevelTool extends TransformTool {
     return selected.length > 0 ? selected : this.hoverEdges(app);
   }
 
-  /** Flash text when there is no edge to bevel: nothing targeted, or only edges without two faces. */
+  /** Flash text when there is nothing to bevel. */
   private emptyMessage(app: App): string {
     const hasTarget =
       app.selection.faces.length > 0 || app.selection.edges.length > 0 || this.hoverTarget !== null;
     return hasTarget
-      ? 'Bevel needs edges where two faces meet. Choose an edge or face that has them.'
+      ? 'Bevel needs an edge on a face. Choose a face or a face edge.'
       : 'Hover over a face or edge, or select faces or edges with the Select tool first.';
+  }
+
+  /** Warning text when some edges have more or fewer than two faces. */
+  private riskWarning(app: App, edges: [number, number][]): string | null {
+    for (const [a, b] of edges) {
+      const rec = app.index.edges.get(edgeKey(a, b));
+      if (!rec || rec.faces.length !== 2) {
+        return 'Warning: some bevel edges have more or fewer than two faces. The bevel may break.';
+      }
+    }
+    return null;
   }
 
   private updateHover(app: App): void {
@@ -144,16 +161,65 @@ export class BevelTool extends TransformTool {
     return { angle: app.bevelAngle, round: app.bevelRound, segments: app.bevelSegments };
   }
 
+  private cancelPendingPreview(): void {
+    if (this.pendingFrame !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.pendingFrame);
+    }
+    this.pendingFrame = null;
+  }
+
+  private previewFor(app: App, dist: number): { key: string; text: string; options: BevelOptions } {
+    const options = this.options(app);
+    const mode = options.round ? `r${options.segments}` : `a${options.angle}`;
+    return {
+      key: `${dist.toFixed(4)}|${mode}`,
+      text: formatLength(dist, 2, app.unitSystem),
+      options,
+    };
+  }
+
   private showPreview(app: App, edges: [number, number][], dist: number): void {
+    if (dist < 1e-4) {
+      this.cancelPendingPreview();
+      this.preview.clear(app);
+      return;
+    }
+    const preview = this.previewFor(app, dist);
+    if (app.model.faces.size >= DEFERRED_PREVIEW_FACES) {
+      // Big model: paint the ghost once per frame with the latest mouse position,
+      // so quick drags do not queue up one full rebuild for every mouse move.
+      app.showTip(preview.text);
+      this.schedulePreview(app);
+      return;
+    }
+    this.preview.show(app, preview.key, preview.text, (clone) =>
+      bevelEdges(clone, edges, dist, preview.options),
+    );
+  }
+
+  private schedulePreview(app: App): void {
+    if (this.pendingFrame !== null) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      this.refreshDeferredPreview(app);
+      return;
+    }
+    this.pendingFrame = requestAnimationFrame(() => {
+      this.pendingFrame = null;
+      this.refreshDeferredPreview(app);
+    });
+  }
+
+  private refreshDeferredPreview(app: App): void {
+    const session = this.session;
+    if (!session) return;
+    const dist = this.sessionDistance(app, session);
     if (dist < 1e-4) {
       this.preview.clear(app);
       return;
     }
-    const options = this.options(app);
-    const mode = options.round ? `r${options.segments}` : `a${options.angle}`;
-    const key = `${dist.toFixed(4)}|${mode}`;
-    this.preview.show(app, key, formatLength(dist, 2, app.unitSystem), (clone) =>
-      bevelEdges(clone, edges, dist, options),
+    const preview = this.previewFor(app, dist);
+    this.preview.show(app, preview.key, preview.text, (clone) =>
+      bevelEdges(clone, session.edges, dist, preview.options),
     );
   }
 
@@ -186,6 +252,7 @@ export class BevelTool extends TransformTool {
       app.flash(this.emptyMessage(app));
       return;
     }
+    this.cancelPendingPreview();
     this.session = {
       startX: app.mouse.x,
       startY: app.mouse.y,
@@ -198,15 +265,21 @@ export class BevelTool extends TransformTool {
   }
 
   private commitBevel(app: App, edges: [number, number][], dist: number): void {
+    const warning = this.riskWarning(app, edges);
     const changed = app.commit('Bevel', (m) => {
       bevelEdges(m, edges, dist, this.options(app));
     });
     this.reset(app);
     if (changed) {
       app.showHint(this.hint);
+      if (warning) app.flash(warning);
       return;
     }
-    app.flash('Could not bevel the selection at that distance.');
+    app.flash(
+      warning
+        ? 'Could not bevel. Some edges have more or fewer than two faces.'
+        : 'Could not bevel the selection at that distance.',
+    );
     // Keep the edge or face under the cursor ready for a smaller size.
     if (this.selectedEdges(app).length === 0) this.updateHover(app);
   }

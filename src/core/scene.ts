@@ -703,7 +703,101 @@ export class Scene {
   }
 
   clone(): Scene {
-    return Scene.deserialize(this.serialize());
+    const copy = new Scene();
+    copy.definitions.clear();
+    copy.nextDefId = 1;
+    const definitions = new Map<string, ComponentDefinition>();
+    for (const def of this.definitions.values()) {
+      const cloned = new ComponentDefinition(
+        def.defId,
+        def.name,
+        def.mesh.clone(),
+        def.isComponent,
+        def.glueMode,
+        def.cutsOpening,
+        [],
+        cloneMetadata(def.metadata),
+      );
+      definitions.set(cloned.defId, cloned);
+    }
+    const cloneNode = (node: SceneNode, parent: SceneNode | null): SceneNode => {
+      let def = definitions.get(node.defId);
+      if (!def) {
+        def = new ComponentDefinition(
+          node.definition.defId,
+          node.definition.name,
+          node.definition.mesh.clone(),
+          node.definition.isComponent,
+          node.definition.glueMode,
+          node.definition.cutsOpening,
+          [],
+          cloneMetadata(node.definition.metadata),
+        );
+        definitions.set(def.defId, def);
+      }
+      const cloned = new SceneNode(node.id, node.name, node.localTransform.clone(), def);
+      cloned.parent = parent;
+      cloned.templateKey = node.templateKey;
+      cloned.defaultMaterial = node.defaultMaterial;
+      cloned.isLocked = node.isLocked;
+      cloned.visible = node.visible;
+      cloned.hiddenFaces = new Set([...node.hiddenFaces].sort((a, b) => a - b));
+      cloned.hiddenEdges = new Set([...node.hiddenEdges].sort());
+      cloned.metadata = cloneMetadata(node.metadata);
+      cloned.array_modifier = cloneArrayModifier(node.array_modifier);
+      cloned.children = node.children.map((child) => cloneNode(child, cloned));
+      return cloned;
+    };
+    // Clone definition templates after all definitions exist, like deserialize.
+    for (const def of this.definitions.values()) {
+      const clonedDef = definitions.get(def.defId)!;
+      clonedDef.children = def.children.map((child) => cloneNode(child, null));
+    }
+    copy.root = cloneNode(this.root, null);
+    for (const [defId, def] of definitions) copy.definitions.set(defId, def);
+    copy.root.definition.children = [];
+    const ensureTemplateKeys = (node: SceneNode): void => {
+      node.templateKey = templateKeyOf(node);
+      for (const child of node.children) ensureTemplateKeys(child);
+    };
+    for (const def of copy.definitions.values()) {
+      for (const child of def.children) ensureTemplateKeys(child);
+    }
+    const bindChildKeys = (node: SceneNode): void => {
+      const templates = node.definition.children;
+      for (let i = 0; i < templates.length && i < node.children.length; i++) {
+        const child = node.children[i];
+        if (child.templateKey === undefined) {
+          child.templateKey = templateKeyOf(templates[i]);
+        }
+      }
+      for (const child of node.children) bindChildKeys(child);
+    };
+    bindChildKeys(copy.root);
+
+    let maxId = 0;
+    const visitNode = (node: SceneNode): void => {
+      maxId = Math.max(maxId, node.id);
+      for (const child of node.children) visitNode(child);
+    };
+    visitNode(copy.root);
+    for (const def of copy.definitions.values()) {
+      const visitTemplate = (node: SceneNode): void => {
+        maxId = Math.max(maxId, node.id);
+        for (const child of node.children) visitTemplate(child);
+      };
+      for (const child of def.children) visitTemplate(child);
+    }
+    copy.nextGroupId = this.nextGroupId > maxId ? this.nextGroupId : maxId + 1;
+
+    let maxDef = 0;
+    for (const defId of copy.definitions.keys()) {
+      const match = /^def-(\d+)$/.exec(defId);
+      if (match) maxDef = Math.max(maxDef, Number(match[1]));
+    }
+    copy.nextDefId = this.nextDefId > maxDef ? this.nextDefId : maxDef + 1;
+    copy.activeContextPath = [...this.activeContextPath];
+    return copy;
   }
 
   private allNodes(): SceneNode[] {

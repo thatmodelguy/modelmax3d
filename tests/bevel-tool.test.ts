@@ -413,6 +413,9 @@ describe('BevelTool on a box edge under a rim face', () => {
     // Six box faces, the flat bevel strip, and the rim.
     expect(state.model.faces.size).toBe(8);
     expect(state.model.faces.get(rimId)!.loops).toEqual(rimLoops);
+    expect(state.lastFlash).toBe(
+      'Warning: some bevel edges have more or fewer than two faces. The bevel may break.',
+    );
     const expected = m.clone();
     expect(bevelEdges(expected, [edge], dist, { angle: 45, round: false, segments: 6 })).toBe(true);
     expect(state.model.serialize()).toBe(expected.serialize());
@@ -439,10 +442,10 @@ describe('BevelTool on a box edge under a rim face', () => {
   });
 });
 
-describe('BevelTool edges without two faces', () => {
-  const unusable = 'Bevel needs edges where two faces meet. Choose an edge or face that has them.';
+describe('BevelTool without the two-face restrictor', () => {
+  const risky = 'Could not bevel. Some edges have more or fewer than two faces.';
 
-  it('tells the user when a selected face has no usable edges', () => {
+  it('tries a lone flat face and reports the failure when it commits', () => {
     const m = new Model();
     const a = m.addVertex(V(0, 0, 0));
     const b = m.addVertex(V(24, 0, 0));
@@ -455,17 +458,19 @@ describe('BevelTool edges without two faces', () => {
     state.selection = { faces: [faceId], edges: [] };
 
     tool.onPointerDown(app);
-    expect(state.lastFlash).toBe(unusable);
-
-    tool.onSubmit(app, '4');
-    expect(state.lastFlash).toBe(unusable);
+    expect(state.lastFlash).toBeNull();
+    app.mouse.x = 4 / dragUnit(tool);
+    tool.onMove(app);
+    expect(state.ghost).toBeNull();
+    finishClick(app, tool);
+    expect(state.lastFlash).toBe(risky);
     expect(state.model.faces.size).toBe(1);
   });
 
-  it('tells the user when a hovered edge touches three faces, and keeps the prompt when nothing is hovered', () => {
+  it('tries an edge that touches three faces, and keeps the prompt when nothing is hovered', () => {
     const m = makeBox();
-    // A third face that meets the top-front edge at an angle is not a rim,
-    // so that edge is unusable for Bevel.
+    // A third face that meets the top-front edge at an angle has no flat pair,
+    // but the tool still tries the bevel and warns when the result fails.
     const e0 = [...m.vertices.values()].find((v) => v.x === 0 && v.y === 0 && v.z === 48)!;
     const e1 = [...m.vertices.values()].find((v) => v.x === 24 && v.y === 0 && v.z === 48)!;
     const tip = m.addVertex(V(12, -12, 60));
@@ -477,7 +482,7 @@ describe('BevelTool edges without two faces', () => {
     setCursor(V(12, 0, 48));
     tool.onMove(app);
     tool.onSubmit(app, '2');
-    expect(state.lastFlash).toBe(unusable);
+    expect(state.lastFlash).toBe(risky);
     expect(state.model.faces.size).toBe(7);
 
     // With nothing hovered or selected, the original prompt stays.

@@ -2126,12 +2126,12 @@ export class App {
     this.setUnsavedChanges(false);
   }
 
-  private updateUnsavedChanges(before?: string): void {
+  private updateUnsavedChanges(before?: string, current?: string): void {
     if (this.savedSceneState === undefined && before !== undefined) {
       this.savedSceneState = before;
     }
     this.setUnsavedChanges(
-      this.savedSceneState === undefined || this.scene.serialize() !== this.savedSceneState,
+      this.savedSceneState === undefined || (current ?? this.scene.serialize()) !== this.savedSceneState,
     );
   }
 
@@ -4210,8 +4210,9 @@ export class App {
     const active = next.findGroup(activeId) ?? next.root;
     fn(active.mesh);
     active.mesh.prune();
-    if (next.serialize() === before) return false;
-    return this.applySceneChange(next, before);
+    const current = next.serialize();
+    if (current === before) return false;
+    return this.applySceneChange(next, before, current);
   }
 
   /** Apply a change to a copy of the whole scene (groups, transforms, visibility). */
@@ -4220,13 +4221,14 @@ export class App {
     const before = this.scene.serialize();
     const next = this.scene.clone();
     fn(next);
-    if (next.serialize() === before) return false;
-    return this.applySceneChange(next, before);
+    const current = next.serialize();
+    if (current === before) return false;
+    return this.applySceneChange(next, before, current);
   }
 
-  private applySceneChange(next: Scene, before: string): boolean {
+  private applySceneChange(next: Scene, before: string, current?: string): boolean {
     this.scene = next;
-    this.updateUnsavedChanges(before);
+    this.updateUnsavedChanges(before, current);
     this.history.record(before);
     this.clearInference();
     this.selection = emptySelection();
@@ -4394,24 +4396,72 @@ export class App {
     return this.model.faces.has(info.localFaceId) ? info.localFaceId : null;
   }
 
-  private buildSceneCaches(): RenderNode[] {
+  private buildSceneCaches(
+    activeVisible: { model: Model; hiddenEdgeKeys: Set<string> },
+    activeIndex: ModelIndex,
+  ): RenderNode[] {
     const nodes: RenderNode[] = [];
     const active = this.scene.activeGroup;
+    const materialsFor = (node: GroupNode, model: Model): Map<number, string | null> => {
+      const materials = new Map<number, string | null>();
+      for (const face of model.faces.values()) {
+        materials.set(face.id, faceMaterial(face, node));
+      }
+      return materials;
+    };
+
+    this.pickFaceMap.clear();
+    this.activePickFaceMap.clear();
+    this.snapFaceMap.clear();
+
+    // A lone root group has the same geometry for drawing, picking and snapping.
+    // Reuse the active index instead of copying and indexing the mesh three times.
+    const root = this.scene.root;
+    const rootTransform = root.localTransform.elements;
+    const rootIsIdentity =
+      rootTransform[0] === 1 && rootTransform[1] === 0 && rootTransform[2] === 0 && rootTransform[3] === 0 &&
+      rootTransform[4] === 0 && rootTransform[5] === 1 && rootTransform[6] === 0 && rootTransform[7] === 0 &&
+      rootTransform[8] === 0 && rootTransform[9] === 0 && rootTransform[10] === 1 && rootTransform[11] === 0 &&
+      rootTransform[12] === 0 && rootTransform[13] === 0 && rootTransform[14] === 0 && rootTransform[15] === 1;
+    if (
+      active === root &&
+      active.visible &&
+      active.children.length === 0 &&
+      arrayCopyCount(active) === 1 &&
+      active.hiddenFaces.size === 0 &&
+      active.hiddenEdges.size === 0 &&
+      rootIsIdentity
+    ) {
+      for (const faceId of activeIndex.faces.keys()) {
+        const info = { groupId: active.id, localFaceId: faceId };
+        this.pickFaceMap.set(faceId, info);
+        this.snapFaceMap.set(faceId, { groupId: active.id, localFaceId: faceId });
+      }
+      this.pickIndex = activeIndex;
+      this.activePickIndex = activeIndex;
+      this.snapIndex = activeIndex;
+      return [
+        {
+          index: activeIndex,
+          transform: new Matrix4(),
+          materials: materialsFor(active, activeVisible.model),
+          dimmed: false,
+        },
+      ];
+    }
+
     const inActiveSubtree = new Set<number>();
     const markSubtree = (node: GroupNode): void => {
       inActiveSubtree.add(node.id);
       for (const child of node.children) markSubtree(child);
     };
-    if (active !== this.scene.root) markSubtree(active);
-    const restrictPickToActive = active !== this.scene.root;
+    if (active !== root) markSubtree(active);
+    const restrictPickToActive = active !== root;
 
     const pickModel = new Model();
     const activePickModel = new Model();
     const snapModel = new Model();
     const snapHiddenEdges = new Set<string>();
-    this.pickFaceMap.clear();
-    this.activePickFaceMap.clear();
-    this.snapFaceMap.clear();
 
     const renderData = new Map<
       number,
@@ -4422,17 +4472,24 @@ export class App {
         hiddenEdgeKeys: Set<string>;
       }
     >();
+    renderData.set(active.id, {
+      index: activeIndex,
+      materials: materialsFor(active, activeVisible.model),
+      model: activeVisible.model,
+      hiddenEdgeKeys: activeVisible.hiddenEdgeKeys,
+    });
     const dataFor = (node: GroupNode) => {
       let data = renderData.get(node.id);
       if (!data) {
         const visible = visibleMeshForNode(node);
         const index = new ModelIndex(visible.model);
         filterHiddenEdgesFromIndex(index, visible.hiddenEdgeKeys);
-        const materials = new Map<number, string | null>();
-        for (const face of visible.model.faces.values()) {
-          materials.set(face.id, faceMaterial(face, node));
-        }
-        data = { index, materials, model: visible.model, hiddenEdgeKeys: visible.hiddenEdgeKeys };
+        data = {
+          index,
+          materials: materialsFor(node, visible.model),
+          model: visible.model,
+          hiddenEdgeKeys: visible.hiddenEdgeKeys,
+        };
         renderData.set(node.id, data);
       }
       return data;
@@ -4440,7 +4497,7 @@ export class App {
     const visit = (node: GroupNode, parentWorld: Matrix4): void => {
       if (!node.visible) return;
       const { index, materials, model, hiddenEdgeKeys } = dataFor(node);
-      const dimmed = active !== this.scene.root && !inActiveSubtree.has(node.id);
+      const dimmed = active !== root && !inActiveSubtree.has(node.id);
       const count = arrayCopyCount(node);
       for (let i = 0; i < count; i++) {
         const local = arrayCopyLocalTransform(node, i);
@@ -4467,7 +4524,7 @@ export class App {
         for (const child of node.children) visit(child, world);
       }
     };
-    visit(this.scene.root, new Matrix4());
+    visit(root, new Matrix4());
     this.pickIndex = new ModelIndex(pickModel);
     this.activePickIndex = restrictPickToActive ? new ModelIndex(activePickModel) : this.pickIndex;
     this.snapIndex = new ModelIndex(snapModel);
@@ -4502,7 +4559,7 @@ export class App {
     const activeVisible = visibleMeshForNode(active);
     this.index = new ModelIndex(activeVisible.model);
     filterHiddenEdgesFromIndex(this.index, activeVisible.hiddenEdgeKeys);
-    const nodes = this.buildSceneCaches();
+    const nodes = this.buildSceneCaches(activeVisible, this.index);
     this.view.setActiveTransform(this.activeWorld);
     this.view.updateScene(nodes);
     this.view.setSelection(this.index, this.selection);
