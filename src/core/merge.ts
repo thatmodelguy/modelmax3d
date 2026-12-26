@@ -281,9 +281,9 @@ function loopsShareEdge2D(a: Pt[][], b: Pt[][]): boolean {
  * Internal seams vanish, holes stay holes, and vertices used by other faces
  * or loose edges are kept.
  */
-export function mergeCoplanarFaces(model: Model, ids: number[]): void {
+export function mergeCoplanarFaces(model: Model, ids: number[]): number[] {
   const cluster = ids.map((id) => model.faces.get(id)).filter((f): f is Face => !!f);
-  if (cluster.length < 2) return;
+  if (cluster.length < 2) return [];
   const frame = model.faceFrame(cluster[0]);
   const cluster2D: Pt[][][] = cluster.map((face) =>
     face.loops.map((loop) => loop.map((id) => toPt(frame, model.position(id)))),
@@ -314,7 +314,7 @@ export function mergeCoplanarFaces(model: Model, ids: number[]): void {
   for (const loops of cluster2D) for (const loop of loops) pushLoopSegs(loop, extras);
   const res = arrange([big], extras);
   const kept = regionsInside(res.regions, (s) => cluster2D.some((loops) => pointInLoops(s, loops)));
-  if (kept.length === 0) return;
+  if (kept.length === 0) return [];
 
   const nodes: Pt[] = [];
   const nodeIndex = new Map<Pt, number>();
@@ -349,7 +349,7 @@ export function mergeCoplanarFaces(model: Model, ids: number[]): void {
     if (net > 0) for (let k = 0; k < net; k++) boundary.push([u, v]);
     else for (let k = 0; k < -net; k++) boundary.push([v, u]);
   }
-  if (boundary.length < 3) return;
+  if (boundary.length < 3) return [];
 
   const edgeAngle = (u: number, v: number) =>
     Math.atan2(nodes[v].y - nodes[u].y, nodes[v].x - nodes[u].x);
@@ -387,7 +387,7 @@ export function mergeCoplanarFaces(model: Model, ids: number[]): void {
   }
   const outers = cycles.filter((c) => c.area > 0);
   const holes = cycles.filter((c) => c.area < 0);
-  if (outers.length === 0) return;
+  if (outers.length === 0) return [];
 
   const merged: Array<{ outer: Pt[]; holes: Pt[][]; area: number }> = outers.map((o) => ({
     outer: o.pts,
@@ -442,7 +442,7 @@ export function mergeCoplanarFaces(model: Model, ids: number[]): void {
     }
     newLoops.push([outer, ...holeLoops]);
   }
-  if (newLoops.length === 0) return;
+  if (newLoops.length === 0) return [];
 
   const smooth = cluster.every((f) => f.smooth === true);
   const smoothness = smooth
@@ -468,17 +468,21 @@ export function mergeCoplanarFaces(model: Model, ids: number[]): void {
   const uvProjected = cluster.every((f) => f.uvProjected === true);
   const uvAuto = uvTransform !== null && cluster.every((f) => f.uvAuto === true);
   for (const f of cluster) model.removeFace(f.id);
+  const created: number[] = [];
   for (const loops of newLoops) {
-    model.addFace(
-      loops,
-      smooth,
-      smoothness,
-      materialId,
-      uvTransform ? [...uvTransform] : null,
-      uvProjected,
-      uvAuto,
+    created.push(
+      model.addFace(
+        loops,
+        smooth,
+        smoothness,
+        materialId,
+        uvTransform ? [...uvTransform] : null,
+        uvProjected,
+        uvAuto,
+      ),
     );
   }
+  return created;
 }
 
 /**
@@ -489,16 +493,18 @@ export function mergeCoplanarWithSeed(
   model: Model,
   seedId: number,
   boxes?: Map<number, FaceBox>,
-): void {
+  candidateIds?: Iterable<number>,
+): number[] {
   const seed = model.faces.get(seedId);
-  if (!seed) return;
+  if (!seed) return [];
   const n = boxes ? faceNormalCached(model, boxes, seed) : model.faceNormal(seed);
   const seedBox = boxes ? faceBox(model, boxes, seed) : null;
   const frame = model.faceFrame(seed);
   const seed2D = seed.loops.map((loop) => loop.map((id) => toPt(frame, model.position(id))));
   const cluster: number[] = [seedId];
-  for (const g of model.faces.values()) {
-    if (g.id === seedId) continue;
+  for (const id of candidateIds ?? model.faces.keys()) {
+    const g = model.faces.get(id);
+    if (!g || g.id === seedId) continue;
     if (seedBox && boxes) {
       if (!boxesOverlap(seedBox, faceBox(model, boxes, g), 1e-4)) continue;
       if (faceNormalCached(model, boxes, g).dot(n) < SAME_DOT) continue;
@@ -510,5 +516,8 @@ export function mergeCoplanarWithSeed(
     if (!loopsShareEdge2D(seed2D, g2D)) continue;
     cluster.push(g.id);
   }
-  if (cluster.length >= 2) mergeCoplanarFaces(model, cluster);
+  if (cluster.length < 2) return [];
+  const created = mergeCoplanarFaces(model, cluster);
+  for (const id of created) boxes?.delete(id);
+  return created;
 }

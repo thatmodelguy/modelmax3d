@@ -286,6 +286,31 @@ describe('PushPullTool grid snapping', () => {
   });
 });
 
+/** An L-shaped step: the lower top is at z=48, next to an upper top at z=72. */
+function stepModel(): { model: Model; lowerTopId: number } {
+  const m = new Model();
+  const profile: Array<[number, number]> = [
+    [0, 0],
+    [48, 0],
+    [48, 72],
+    [24, 72],
+    [24, 48],
+    [0, 48],
+  ];
+  const front = profile.map(([x, z]) => m.addVertex(V(x, 0, z)));
+  const back = profile.map(([x, z]) => m.addVertex(V(x, 24, z)));
+  m.addFace([front]);
+  m.addFace([[...back].reverse()]);
+  let lowerTopId = -1;
+  for (let i = 0; i < profile.length; i++) {
+    const j = (i + 1) % profile.length;
+    const id = m.addFace([[front[i], back[i], back[j], front[j]]]);
+    if (i === 4) lowerTopId = id;
+  }
+  m.prune();
+  return { model: m, lowerTopId };
+}
+
 /** A tall box at the origin and a flat square face on the ground to its right. */
 function twoBoxes(): Model {
   const m = new Model();
@@ -451,6 +476,36 @@ describe('PushPullTool geometry snapping', () => {
     expect(topZ).toBeCloseTo(204, 4);
   });
 
+  it('previews only the changed faces on a large model', () => {
+    const model = makeBox(24, 36, 48);
+    for (let i = 0; i < 249; i++) {
+      addBox(
+        model,
+        V(1000 + i * 60, 0, 0),
+        V(1, 0, 0),
+        V(0, 1, 0),
+        V(0, 0, 1),
+        24,
+        36,
+        48,
+      );
+    }
+    model.prune();
+    expect(model.faces.size).toBeGreaterThanOrEqual(1500);
+    const before = model.serialize();
+    const { app, state } = mockApp(model, false);
+    const tool = new PushPullTool();
+    tool.activate();
+
+    dragTopTo(app, tool, 72);
+
+    expect(state.ghost).not.toBeNull();
+    expect(state.ghost!.model.faces.size).toBeLessThan(20);
+    const topZ = Math.max(...[...state.ghost!.model.vertices.values()].map((v) => v.z));
+    expect(topZ).toBeCloseTo(72, 4);
+    expect(model.serialize()).toBe(before);
+  });
+
   it('ignores centers and edge midpoints of excluded faces', () => {
     const model = makeBox(120, 120, 120);
     const { app, setCursor } = mockApp(model, false);
@@ -486,6 +541,119 @@ describe('PushPullTool geometry snapping', () => {
       exclude,
     );
     expect(midpoint).toBeNull();
+  });
+});
+
+describe('PushPullTool large-model preview ghost vs commit', () => {
+  it('matches the committed geometry when the pushed face merges with a coplanar neighbour', () => {
+    const { model, lowerTopId } = stepModel();
+    for (let i = 0; i < 250; i++) {
+      addBox(
+        model,
+        V(1000 + i * 60, 0, 0),
+        V(1, 0, 0),
+        V(0, 1, 0),
+        V(0, 0, 1),
+        24,
+        36,
+        48,
+      );
+    }
+    model.prune();
+    expect(model.faces.size).toBeGreaterThanOrEqual(1500);
+    const lowerTop = model.faces.get(lowerTopId)!;
+    expect(model.faceNormal(lowerTop).z).toBeCloseTo(1, 6);
+
+    const { app, state } = mockApp(model, true, 12);
+    const tool = new PushPullTool();
+    tool.activate();
+    app.ray.origin.set(12, 12, 100);
+    app.ray.direction.set(0, 0, -1);
+    tool.onPointerDown(app, plainPointer);
+    app.ray.origin.set(12, 12, 72);
+    app.ray.direction.set(0, 1, 0);
+    app.mouse = { x: 10, y: 10 };
+    tool.onMove(app);
+
+    expect(state.ghost).not.toBeNull();
+    const ghost = state.ghost!;
+    expect(ghost.model.faces.size).toBeLessThan(20);
+    const ghostTop = [...new ModelIndex(ghost.model).faces.values()].filter(
+      (fi) => fi.normal.z > 0.99 && Math.abs(fi.centroid.z - 72) < 1e-4,
+    );
+    expect(ghostTop).toHaveLength(1);
+    expect(ghostTop[0].face.loops[0]).toHaveLength(6);
+    expect(ghostTop[0].area).toBeCloseTo(48 * 24, 4);
+    const mergedId = ghostTop[0].face.id;
+    expect(model.position(lowerTop.loops[0][0]).z).toBeCloseTo(48, 4);
+
+    tool.onPointerUp(app);
+    const committed = app.model;
+    const committedTop = [...new ModelIndex(committed).faces.values()].filter(
+      (fi) => fi.normal.z > 0.99 && Math.abs(fi.centroid.z - 72) < 1e-4,
+    );
+    expect(committedTop).toHaveLength(1);
+    expect(committedTop[0].face.id).toBe(mergedId);
+    expect(committedTop[0].area).toBeCloseTo(48 * 24, 4);
+    for (const ghostFace of ghost.model.faces.values()) {
+      const committedFace = committed.faces.get(ghostFace.id);
+      expect(committedFace).toBeDefined();
+      expect(committedFace!.loops).toEqual(ghostFace.loops);
+    }
+  });
+
+  it('merges with an indexed coplanar neighbour along a partial shared edge', () => {
+    const make = () => {
+      const m = new Model();
+      addBox(m, V(0, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 24, 24, 48);
+      const neighbour = [
+        m.addVertex(V(24, -12, 72)),
+        m.addVertex(V(48, -12, 72)),
+        m.addVertex(V(48, 36, 72)),
+        m.addVertex(V(24, 36, 72)),
+      ];
+      m.addFace([neighbour]);
+      m.prune();
+      const top = [...m.faces.values()].find(
+        (f) => m.faceNormal(f).z > 0.99 && m.position(f.loops[0][0]).z < 60,
+      )!;
+      return { m, topId: top.id };
+    };
+    const indexed = make();
+    const index = new ModelIndex(indexed.m);
+    expect(pushPull(indexed.m, indexed.topId, 24, { index })).toBe(true);
+    const full = make();
+    expect(pushPull(full.m, full.topId, 24)).toBe(true);
+
+    const topFaces = [...new ModelIndex(indexed.m).faces.values()].filter(
+      (fi) => fi.normal.z > 0.99 && Math.abs(fi.centroid.z - 72) < 1e-4,
+    );
+    expect(topFaces).toHaveLength(1);
+    expect(topFaces[0].area).toBeCloseTo(24 * 24 + 24 * 48, 4);
+    expect(indexed.m.serialize()).toBe(full.m.serialize());
+  });
+});
+
+describe('Model.cloneShared', () => {
+  it('leaves the source model unchanged when a preview edits the shared clone', () => {
+    const model = makeBox(24, 36, 48);
+    const top = [...model.faces.values()].find(
+      (f) => model.faceNormal(f).z > 0.99 && model.position(f.loops[0][0]).z > 0,
+    )!;
+    const before = model.serialize();
+    const shared = model.cloneShared();
+    const changed = new Set<number>();
+    expect(
+      pushPull(shared, top.id, 24, {
+        index: new ModelIndex(model),
+        changed,
+        prune: false,
+      }),
+    ).toBe(true);
+    expect(changed.size).toBeGreaterThan(0);
+    expect(model.serialize()).toBe(before);
+    expect(shared.faces.get(top.id)).not.toBe(model.faces.get(top.id));
+    expect(shared.faces.get(top.id)!.loops).not.toEqual(model.faces.get(top.id)!.loops);
   });
 });
 

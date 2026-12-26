@@ -90,7 +90,8 @@ function circleTexture(): THREE.Texture | null {
 export interface RenderNode {
   index: ModelIndex;
   transform: THREE.Matrix4;
-  materials: Map<number, string | null>;
+  /** Face materials, or null when every face uses the default material. */
+  materials: Map<number, string | null> | null;
   dimmed: boolean;
 }
 
@@ -625,6 +626,14 @@ export class View {
 
   private transformPositions(positions: Float32Array, matrix: THREE.Matrix4): Float32Array {
     const e = matrix.elements;
+    if (
+      e[0] === 1 && e[1] === 0 && e[2] === 0 && e[3] === 0 &&
+      e[4] === 0 && e[5] === 1 && e[6] === 0 && e[7] === 0 &&
+      e[8] === 0 && e[9] === 0 && e[10] === 1 && e[11] === 0 &&
+      e[12] === 0 && e[13] === 0 && e[14] === 0 && e[15] === 1
+    ) {
+      return positions;
+    }
     const out = new Float32Array(positions.length);
     for (let i = 0; i < positions.length; i += 3) {
       const x = positions[i];
@@ -639,6 +648,7 @@ export class View {
 
   private concatFloat(parts: Float32Array[]): Float32Array | null {
     if (parts.length === 0) return null;
+    if (parts.length === 1) return parts[0];
     let total = 0;
     for (const part of parts) total += part.length;
     const out = new Float32Array(total);
@@ -670,11 +680,10 @@ export class View {
     for (const node of nodes) {
       const { index, transform, materials, dimmed } = node;
       if (dimmed) {
-        const allFaces = new Set<number>(index.faces.keys());
-        if (allFaces.size > 0) {
+        if (index.faces.size > 0) {
           const tri = transformTrianglesForRender(
-            triPositions(index, allFaces),
-            triNormals(index, allFaces),
+            triPositions(index),
+            triNormals(index),
             transform,
           );
           dimPositions.push(tri.positions);
@@ -687,25 +696,31 @@ export class View {
         continue;
       }
 
-      const defaultFaces = new Set<number>();
+      let defaultFaces: Set<number> | null = null;
       const groups = new Map<string, Set<number>>();
-      for (const fi of index.faces.values()) {
-        const id = materials.get(fi.face.id) ?? fi.face.materialId;
-        if (id && this.palette.entries.has(id)) {
-          let faceIds = groups.get(id);
-          if (!faceIds) {
-            faceIds = new Set<number>();
-            groups.set(id, faceIds);
+      if (materials !== null) {
+        defaultFaces = new Set<number>();
+        for (const fi of index.faces.values()) {
+          const id = materials.get(fi.face.id) ?? fi.face.materialId;
+          if (id && this.palette.entries.has(id)) {
+            let faceIds = groups.get(id);
+            if (!faceIds) {
+              faceIds = new Set<number>();
+              groups.set(id, faceIds);
+            }
+            faceIds.add(fi.face.id);
+          } else {
+            defaultFaces.add(fi.face.id);
           }
-          faceIds.add(fi.face.id);
-        } else {
-          defaultFaces.add(fi.face.id);
         }
       }
-      if (defaultFaces.size > 0) {
+      if (materials === null || (defaultFaces !== null && defaultFaces.size > 0)) {
+        const allDefault =
+          materials === null || (groups.size === 0 && defaultFaces!.size === index.faces.size);
+        const faceIds = allDefault ? undefined : defaultFaces!;
         const tri = transformTrianglesForRender(
-          triPositions(index, defaultFaces),
-          triNormals(index, defaultFaces),
+          triPositions(index, faceIds),
+          triNormals(index, faceIds),
           transform,
         );
         solidPositions.push(tri.positions);

@@ -1,7 +1,7 @@
 import { Color, Matrix3, Matrix4 } from 'three';
-import { ModelIndex, edgeFade, edgeHidden } from '../core/indexing';
-import { edgeKey } from '../core/model';
-import { triCornerUVs } from '../core/meshGeometry';
+import { CREASE_COS, ModelIndex } from '../core/indexing';
+import { clampSmoothness, edgeKey } from '../core/model';
+import { appendTriangleUvs, prepareFaceUv, type FaceUvData } from '../core/meshGeometry';
 
 export { remapFaceUvTransform, triCornerUVs, triNormals } from '../core/meshGeometry';
 
@@ -20,6 +20,14 @@ export function transformTrianglesForRender(
   matrix: Matrix4,
 ): { positions: Float32Array; normals: Float32Array | null } {
   const e = matrix.elements;
+  if (
+    e[0] === 1 && e[1] === 0 && e[2] === 0 && e[3] === 0 &&
+    e[4] === 0 && e[5] === 1 && e[6] === 0 && e[7] === 0 &&
+    e[8] === 0 && e[9] === 0 && e[10] === 1 && e[11] === 0 &&
+    e[12] === 0 && e[13] === 0 && e[14] === 0 && e[15] === 1
+  ) {
+    return { positions, normals };
+  }
   const outPositions = new Float32Array(positions.length);
   for (let i = 0; i < positions.length; i += 3) {
     const x = positions[i];
@@ -68,12 +76,27 @@ export function transformTrianglesForRender(
 
 /** Triangle positions for all faces, or only the given face ids. */
 export function triPositions(index: ModelIndex, faceIds?: Set<number>): Float32Array {
-  const arr: number[] = [];
+  let count = 0;
+  if (faceIds) {
+    for (const t of index.tris) if (faceIds.has(t.faceId)) count++;
+  } else {
+    count = index.tris.length;
+  }
+  const out = new Float32Array(count * 9);
+  let offset = 0;
   for (const t of index.tris) {
     if (faceIds && !faceIds.has(t.faceId)) continue;
-    arr.push(t.a.x, t.a.y, t.a.z, t.b.x, t.b.y, t.b.z, t.c.x, t.c.y, t.c.z);
+    out[offset++] = t.a.x;
+    out[offset++] = t.a.y;
+    out[offset++] = t.a.z;
+    out[offset++] = t.b.x;
+    out[offset++] = t.b.y;
+    out[offset++] = t.b.z;
+    out[offset++] = t.c.x;
+    out[offset++] = t.c.y;
+    out[offset++] = t.c.z;
   }
-  return new Float32Array(arr);
+  return out;
 }
 
 
@@ -87,11 +110,17 @@ export function triUVs(
   transformOverride?: readonly number[],
 ): Float32Array {
   const arr: number[] = [];
+  const su = 1 / Math.max(tileWidth, 1e-6);
+  const sv = 1 / Math.max(tileHeight, 1e-6);
+  const cache: (FaceUvData | undefined)[] = new Array(index.faceList.length);
   for (const t of index.tris) {
     if (!faceIds.has(t.faceId)) continue;
-    const fi = index.faces.get(t.faceId);
-    if (!fi) continue;
-    arr.push(...triCornerUVs(index, t, tileWidth, tileHeight, transformOverride));
+    let data = cache[t.slot];
+    if (!data) {
+      data = prepareFaceUv(index.faceList[t.slot], transformOverride);
+      cache[t.slot] = data;
+    }
+    appendTriangleUvs(t, data, su, sv, arr);
   }
   return new Float32Array(arr);
 }
@@ -119,21 +148,52 @@ interface EdgeLineOptions {
 
 /** One edge builder for model edges, ghost edges, selection highlights and hover edges. */
 function buildEdgeLines(index: ModelIndex, opts: EdgeLineOptions): EdgeLineData {
-  const positions: number[] = [];
-  const colors: number[] = [];
+  const max = index.edgeList.length;
+  const positions = new Float32Array(max * 6);
+  const colors = new Float32Array(max * 8);
+  let posOffset = 0;
+  let colorOffset = 0;
   const m = index.model;
+  const faceList = index.faceList;
+  const useFade = opts.skipHidden || opts.fade;
   const { r: cr, g: cg, b: cb } = opts.color;
   for (const e of index.edgeList) {
     if (opts.keys && !opts.keys.has(e.key)) continue;
-    if (opts.skipHidden && edgeHidden(index, e)) continue;
-    const a = m.position(e.a);
-    const b = m.position(e.b);
-    let alpha = 1;
-    if (opts.fade) alpha = edgeHidden(index, e) ? 0 : 1 - edgeFade(index, e);
-    positions.push(a.x, a.y, a.z, b.x, b.y, b.z);
-    colors.push(cr, cg, cb, alpha, cr, cg, cb, alpha);
+    let fade = 0;
+    if (useFade && e.faces.length === 2) {
+      const f0 = faceList[e.slotA];
+      const f1 = faceList[e.slotB];
+      if (f0 && f1 && f0.face.smooth && f1.face.smooth) {
+        const n0 = f0.normal;
+        const n1 = f1.normal;
+        if (n0.x * n1.x + n0.y * n1.y + n0.z * n1.z >= CREASE_COS - 1e-9) {
+          fade = Math.min(clampSmoothness(f0.face.smoothness), clampSmoothness(f1.face.smoothness));
+        }
+      }
+    }
+    if (opts.skipHidden && fade >= 0.95) continue;
+    const alpha = opts.fade ? (fade >= 0.95 ? 0 : 1 - fade) : 1;
+    const va = m.vertices.get(e.a);
+    const vb = m.vertices.get(e.b);
+    positions[posOffset++] = va ? va.x : 0;
+    positions[posOffset++] = va ? va.y : 0;
+    positions[posOffset++] = va ? va.z : 0;
+    positions[posOffset++] = vb ? vb.x : 0;
+    positions[posOffset++] = vb ? vb.y : 0;
+    positions[posOffset++] = vb ? vb.z : 0;
+    colors[colorOffset++] = cr;
+    colors[colorOffset++] = cg;
+    colors[colorOffset++] = cb;
+    colors[colorOffset++] = alpha;
+    colors[colorOffset++] = cr;
+    colors[colorOffset++] = cg;
+    colors[colorOffset++] = cb;
+    colors[colorOffset++] = alpha;
   }
-  return { positions: new Float32Array(positions), colors: new Float32Array(colors) };
+  return {
+    positions: positions.subarray(0, posOffset),
+    colors: colors.subarray(0, colorOffset),
+  };
 }
 
 function edgeKeySet(edges: [number, number][]): Set<string> {
@@ -148,9 +208,14 @@ export function edgeRenderData(index: ModelIndex): EdgeLineData {
 /** Model edge positions and colors for both themes; only loose edges change in dark mode. */
 export function themeEdgeRenderData(index: ModelIndex): ThemeEdgeLineData {
   const light = buildEdgeLines(index, { color: EDGE_COLOR, fade: true });
-  const darkColors = new Float32Array(light.colors);
+  let darkColors = light.colors;
+  let hasLoose = false;
   for (let i = 0; i < index.edgeList.length; i++) {
     if (index.edgeList[i].faces.length !== 0) continue;
+    if (!hasLoose) {
+      darkColors = new Float32Array(light.colors);
+      hasLoose = true;
+    }
     for (const offset of [i * 8, i * 8 + 4]) {
       darkColors[offset] = DARK_LOOSE_EDGE_COLOR.r;
       darkColors[offset + 1] = DARK_LOOSE_EDGE_COLOR.g;

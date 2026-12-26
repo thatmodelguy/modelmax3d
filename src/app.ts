@@ -744,6 +744,8 @@ export class App {
   private desktop: DesktopBridge | null = null;
   private unsavedChanges = false;
   private savedSceneState: string | undefined;
+  /** Serialized state of the current scene, cleared when the scene changes directly. */
+  private sceneState: string | undefined;
   private readonly importSkpBtn: HTMLButtonElement;
   private readonly skpFileInput: HTMLInputElement;
   private readonly importProgressEl: HTMLElement;
@@ -1105,7 +1107,7 @@ export class App {
         this.view.setHoverFace(this.index, hit ? hit.faceId : null);
         return;
       }
-      if (this.inferenceToolActive()) {
+      if (this.inferenceToolActive() && !this.activeTool.isDragging?.()) {
         this.observeInferenceHover(this.inferBaseSnap(this.mouse.x, this.mouse.y));
       }
       this.activeTool.onMove(this);
@@ -2119,8 +2121,13 @@ export class App {
     this.desktop?.setDirty?.(dirty);
   }
 
+  private snapshotScene(): string {
+    if (this.sceneState === undefined) this.sceneState = this.scene.serialize();
+    return this.sceneState;
+  }
+
   private markProjectClean(): void {
-    this.savedSceneState = this.scene.serialize();
+    this.savedSceneState = this.snapshotScene();
     this.setUnsavedChanges(false);
   }
 
@@ -2129,7 +2136,7 @@ export class App {
       this.savedSceneState = before;
     }
     this.setUnsavedChanges(
-      this.savedSceneState === undefined || (current ?? this.scene.serialize()) !== this.savedSceneState,
+      this.savedSceneState === undefined || (current ?? this.snapshotScene()) !== this.savedSceneState,
     );
   }
 
@@ -2295,6 +2302,7 @@ export class App {
   private applyScene(scene: Scene, hint: string): void {
     this.setTool('select');
     this.scene = scene;
+    this.sceneState = undefined;
     this.ensureSceneAutoUvs(scene);
     this.markProjectClean();
     this.history.clear();
@@ -3231,6 +3239,7 @@ export class App {
       this.cancelWindowPreview();
     }
     this.scene.activeContextPath = nextPath;
+    this.sceneState = undefined;
     this.selectedGroupId = id;
     this.selectedGroupIds = [id];
     this.selection = emptySelection();
@@ -3255,6 +3264,7 @@ export class App {
     if (!group.visible) this.setGroupVisible(id, true);
     this.cancelWindowPreview();
     this.scene.activeContextPath.push(id);
+    this.sceneState = undefined;
     this.selectedGroupId = null;
     this.selectedGroupIds = [];
     this.selection = emptySelection();
@@ -3475,7 +3485,10 @@ export class App {
       return;
     }
     const primary = this.scene.findGroup(valid[valid.length - 1])!;
-    if (primary.parent) this.scene.activeContextPath = this.scene.pathTo(primary.parent);
+    if (primary.parent) {
+      this.scene.activeContextPath = this.scene.pathTo(primary.parent);
+      this.sceneState = undefined;
+    }
     this.selectedGroupId = primary.id;
     this.selectedGroupIds = valid;
     this.selection = emptySelection();
@@ -4201,7 +4214,7 @@ export class App {
    */
   commit(_label: string, fn: (m: Model) => void): boolean {
     this.endPaintStroke();
-    const before = this.scene.serialize();
+    const before = this.snapshotScene();
     const next = this.scene.clone();
     const activeId = this.scene.activeGroup.id;
     const active = next.findGroup(activeId) ?? next.root;
@@ -4215,7 +4228,7 @@ export class App {
   /** Apply a change to a copy of the whole scene (groups, transforms, visibility). */
   commitScene(_label: string, fn: (scene: Scene) => void): boolean {
     this.endPaintStroke();
-    const before = this.scene.serialize();
+    const before = this.snapshotScene();
     const next = this.scene.clone();
     fn(next);
     const current = next.serialize();
@@ -4225,7 +4238,9 @@ export class App {
 
   private applySceneChange(next: Scene, before: string, current?: string): boolean {
     this.scene = next;
-    this.updateUnsavedChanges(before, current);
+    const currentState = current ?? next.serialize();
+    this.sceneState = currentState;
+    this.updateUnsavedChanges(before, currentState);
     this.history.record(before);
     this.clearInference();
     this.selection = emptySelection();
@@ -4293,7 +4308,7 @@ export class App {
         !manual && !sameRadians(normalizeRadians(face.uvAutoRotation ?? 0), desiredRotation);
       if (!materialChanged && !rotationChanged) continue;
       if (!this.paintStroke) {
-        this.paintStroke = { before: this.scene.serialize(), rotation: this.paintRotationRadians() };
+        this.paintStroke = { before: this.snapshotScene(), rotation: this.paintRotationRadians() };
         this.paintStrokeFaces.clear();
       }
       const faceRotation = texture ? normalizeRadians(this.paintStroke.rotation) : 0;
@@ -4303,6 +4318,7 @@ export class App {
       changed = true;
     }
     if (!changed) return;
+    this.sceneState = undefined;
     this.setUnsavedChanges(true);
     this.rebuild();
   }
@@ -4317,11 +4333,13 @@ export class App {
     if (faces.size > 0 && this.ensureAutoUvs(this.model, this.scene.activeGroup, faces)) {
       this.rebuild();
     }
-    if (this.scene.serialize() !== stroke.before) {
+    const current = this.scene.serialize();
+    this.sceneState = current;
+    if (current !== stroke.before) {
       this.history.record(stroke.before);
       this.updateHistoryButtons();
     }
-    this.updateUnsavedChanges(stroke.before);
+    this.updateUnsavedChanges(stroke.before, current);
   }
 
   private textureMaterialIds(): Set<string> {
@@ -4399,7 +4417,16 @@ export class App {
   ): RenderNode[] {
     const nodes: RenderNode[] = [];
     const active = this.scene.activeGroup;
-    const materialsFor = (node: GroupNode, model: Model): Map<number, string | null> => {
+    const materialsFor = (node: GroupNode, model: Model): Map<number, string | null> | null => {
+      let hasPaletteMaterial = false;
+      for (const face of model.faces.values()) {
+        const id = faceMaterial(face, node);
+        if (id !== null && this.palette.entries.has(id)) {
+          hasPaletteMaterial = true;
+          break;
+        }
+      }
+      if (!hasPaletteMaterial) return null;
       const materials = new Map<number, string | null>();
       for (const face of model.faces.values()) {
         materials.set(face.id, faceMaterial(face, node));
@@ -4432,7 +4459,7 @@ export class App {
       for (const faceId of activeIndex.faces.keys()) {
         const info = { groupId: active.id, localFaceId: faceId };
         this.pickFaceMap.set(faceId, info);
-        this.snapFaceMap.set(faceId, { groupId: active.id, localFaceId: faceId });
+        this.snapFaceMap.set(faceId, info);
       }
       this.pickIndex = activeIndex;
       this.activePickIndex = activeIndex;
@@ -4464,7 +4491,7 @@ export class App {
       number,
       {
         index: ModelIndex;
-        materials: Map<number, string | null>;
+        materials: Map<number, string | null> | null;
         model: Model;
         hiddenEdgeKeys: Set<string>;
       }
@@ -4688,7 +4715,7 @@ export class App {
       return;
     }
     this.view.setSelectionPreview(true);
-    if (!this.shadeDrag) this.shadeDrag = { before: this.scene.serialize() };
+    if (!this.shadeDrag) this.shadeDrag = { before: this.snapshotScene() };
     const active = this.scene.activeGroup;
     const next = active.mesh.clone();
     for (const face of faces) {
@@ -4696,6 +4723,7 @@ export class App {
       if (copy) copy.smoothness = value;
     }
     active.mesh = next;
+    this.sceneState = undefined;
     this.setUnsavedChanges(true);
     this.rebuild();
   }
@@ -4706,11 +4734,13 @@ export class App {
     const drag = this.shadeDrag;
     this.shadeDrag = null;
     if (!drag) return;
-    if (this.scene.serialize() !== drag.before) {
+    const current = this.scene.serialize();
+    this.sceneState = current;
+    if (current !== drag.before) {
       this.history.record(drag.before);
       this.updateHistoryButtons();
     }
-    this.updateUnsavedChanges(drag.before);
+    this.updateUnsavedChanges(drag.before, current);
   }
 
   /** Bounding box of a group in the active context's local coordinates. */
@@ -4935,7 +4965,7 @@ export class App {
     const activeId = active.id;
     const groupIds = groups.map((group) => group.id);
     this.endPaintStroke();
-    const before = this.scene.serialize();
+    const before = this.snapshotScene();
     const next = this.scene.clone();
     const nextActive = next.findGroup(activeId) ?? next.root;
     const pieces: number[][] = rawFaces.map((id) => [id]);
@@ -6068,14 +6098,14 @@ export class App {
 
   undo(): void {
     this.activeTool.onCancel?.(this);
-    const state = this.history.undo(this.scene.serialize());
+    const state = this.history.undo(this.snapshotScene());
     if (state === null) return;
     this.restore(state);
   }
 
   redo(): void {
     this.activeTool.onCancel?.(this);
-    const state = this.history.redo(this.scene.serialize());
+    const state = this.history.redo(this.snapshotScene());
     if (state === null) return;
     this.restore(state);
   }
@@ -6099,6 +6129,7 @@ export class App {
   private restore(state: string): void {
     this.resetTransientViewState();
     this.scene = Scene.deserialize(state);
+    this.sceneState = undefined;
     this.setUnsavedChanges(this.savedSceneState !== undefined && state !== this.savedSceneState);
     this.selection = emptySelection();
     this.selectedGroupId = null;

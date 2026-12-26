@@ -14,6 +14,9 @@ import {
 import { exportFbx } from '../src/core/fbxExport';
 import { addBox } from '../src/core/ops';
 import { Model } from '../src/core/model';
+import { ModelIndex } from '../src/core/indexing';
+import { triCornerUVs } from '../src/core/meshGeometry';
+import { triUVs } from '../src/view/geometry';
 import { Scene, visibleNodeBounds } from '../src/core/scene';
 import {
   DEFAULT_WINDOW_PARAMS,
@@ -575,6 +578,42 @@ describe('texture export', () => {
     expect([...new Uint8Array(await new Blob([files[0].bytes as BlobPart]).arrayBuffer())]).toEqual([
       ...TEXTURE_PNG,
     ]);
+  });
+
+  it('keeps per-face UVs in full and filtered textured exports', () => {
+    const scene = new Scene();
+    const panel = scene.addGroup(scene.root, 'Panel');
+    const mesh = panel.mesh;
+    const quad = (x: number) => [
+      mesh.addVertex({ x, y: 0, z: 0 }),
+      mesh.addVertex({ x: x + 10, y: 0, z: 0 }),
+      mesh.addVertex({ x: x + 10, y: 20, z: 0 }),
+      mesh.addVertex({ x, y: 20, z: 0 }),
+    ];
+    const first = mesh.addFace([quad(0)], false, 1, 'tex-brick', null, true);
+    const second = mesh.addFace([quad(20)], false, 1, 'tex-brick', [2, 0, 0.001, 0, 3, 0, 4, 6, 1]);
+    const index = new ModelIndex(mesh);
+    const expected = (faceId: number): number[] =>
+      index.tris
+        .filter((tri) => tri.faceId === faceId)
+        .flatMap((tri) => triCornerUVs(index, tri, 10, 20));
+    const expectUvs = (actual: ArrayLike<number>, wanted: readonly number[]) => {
+      expect(actual).toHaveLength(wanted.length);
+      for (let i = 0; i < wanted.length; i++) expect(actual[i]).toBeCloseTo(wanted[i], 6);
+    };
+
+    const full = buildExportScene(scene, { materialSource: texturedMaterialSource });
+    const fullMesh = full.roots.find((root) => root.name === 'Panel')!.mesh!;
+    expectUvs(fullMesh.uvs.slice(0, 12), [0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1]);
+    expectUvs(fullMesh.uvs, [...expected(first), ...expected(second)]);
+
+    const filtered = buildExportScene(scene, {
+      materialSource: texturedMaterialSource,
+      selection: { faceNodeId: panel.id, faceIds: [second] },
+    });
+    const filteredMesh = filtered.roots.find((root) => root.name === 'Panel')!.mesh!;
+    expectUvs(filteredMesh.uvs, expected(second));
+    expectUvs(triUVs(index, new Set([second]), 10, 20), expected(second));
   });
 
   it('exports all material maps in MTL, OBJ and FBX', async () => {

@@ -1,6 +1,7 @@
 import { Vector3 } from 'three';
 import type { App } from '../app';
 import { closestLineToRay, ModelIndex, raycastFaces } from '../core/indexing';
+import { Model } from '../core/model';
 import { acceptsAlignmentSnap } from '../core/inference';
 import {
   clampPushDistance,
@@ -30,6 +31,26 @@ const DOUBLE_CLICK_MS = 450;
 /** Models with at least this many faces build the preview ghost once per frame at most. */
 const DEFERRED_PREVIEW_FACES = 1500;
 
+/** A small model with only the given faces and their vertices. */
+function changedModel(model: Model, faceIds: ReadonlySet<number>): Model {
+  const out = new Model();
+  out.nextVertexId = model.nextVertexId;
+  out.nextFaceId = model.nextFaceId;
+  for (const id of faceIds) {
+    const face = model.faces.get(id);
+    if (!face) continue;
+    out.faces.set(id, face);
+    for (const loop of face.loops) {
+      for (const v of loop) {
+        if (out.vertices.has(v)) continue;
+        const vertex = model.vertices.get(v);
+        if (vertex) out.vertices.set(v, vertex);
+      }
+    }
+  }
+  return out;
+}
+
 export class PushPullTool implements Tool {
   readonly id = 'pushpull';
   readonly name = 'Push/Pull';
@@ -54,6 +75,10 @@ export class PushPullTool implements Tool {
     this.drag = null;
     this.copy.reset();
     this.previewKey = '';
+  }
+
+  isDragging(): boolean {
+    return this.drag !== null;
   }
 
   deactivate(app: App): void {
@@ -130,6 +155,11 @@ export class PushPullTool implements Tool {
       const dy = app.mouse.y - this.drag.startY;
       if (Math.hypot(dx, dy) > DRAG_PIXELS) this.drag.moved = true;
     }
+    if (app.model.faces.size >= DEFERRED_PREVIEW_FACES) {
+      // Big model: resolve the snap and rebuild the preview once per frame only.
+      this.schedulePreview(app);
+      return;
+    }
     const pull = this.resolvePull(app, this.drag);
     this.showSnap(app, pull.snap);
     this.showPreview(app, pull.distance, pull.snap !== null);
@@ -142,8 +172,15 @@ export class PushPullTool implements Tool {
     this.pendingFrame = null;
   }
 
+  /** Index of the unmodified model, or undefined when hidden faces make it incomplete. */
+  private previewIndex(app: App): ModelIndex | undefined {
+    const group = app.scene?.activeGroup;
+    if (!group) return app.index;
+    return group.hiddenFaces.size === 0 && group.hiddenEdges.size === 0 ? app.index : undefined;
+  }
+
   private previewFor(app: App, rawH: number, snapped: boolean): { eff: number; copy: boolean; key: string; text: string } {
-    const eff = clampPushDistance(app.model, this.drag!.faceId, rawH);
+    const eff = clampPushDistance(app.model, this.drag!.faceId, rawH, this.previewIndex(app));
     const copy = this.copyActive && eff > 0;
     const key = `${eff.toFixed(4)}|${copy ? 1 : 0}`;
     const lengthText = formatLength(eff, 2, app.unitSystem);
@@ -211,8 +248,17 @@ export class PushPullTool implements Tool {
   private buildGhost(app: App, eff: number, copy: boolean, key: string): void {
     const drag = this.drag;
     if (!drag) return;
-    const clone = app.model.clone();
-    if (!pushPull(clone, drag.faceId, eff, { copy })) {
+    const big = app.model.faces.size >= DEFERRED_PREVIEW_FACES;
+    const changed = big ? new Set<number>() : undefined;
+    const clone = big ? app.model.cloneShared() : app.model.clone();
+    if (
+      !pushPull(clone, drag.faceId, eff, {
+        copy,
+        changed,
+        index: big ? this.previewIndex(app) : undefined,
+        prune: !big,
+      })
+    ) {
       this.previewKey = 'failed';
       app.view.setGhost(null);
       app.hideTip();
@@ -220,7 +266,9 @@ export class PushPullTool implements Tool {
       return;
     }
     this.previewKey = key;
-    app.view.setGhost(new ModelIndex(clone));
+    // On a big model the solid model already shows the untouched faces.
+    // Ghost only the changed faces, so the preview stays small and fast.
+    app.view.setGhost(new ModelIndex(changed ? changedModel(clone, changed) : clone));
   }
 
   onPointerDown(app: App, e: PointerEvent): void {
@@ -277,10 +325,11 @@ export class PushPullTool implements Tool {
 
   private commitPull(app: App, faceId: number, rawH: number, copyMode: boolean): void {
     this.copy.markUsed();
-    const eff = clampPushDistance(app.model, faceId, rawH);
+    const index = this.previewIndex(app);
+    const eff = clampPushDistance(app.model, faceId, rawH, index);
     if (Math.abs(eff) < 1e-6) return;
     const ok = app.commit('Push/Pull', (m) => {
-      pushPull(m, faceId, eff, { copy: copyMode });
+      pushPull(m, faceId, eff, { copy: copyMode, index });
     });
     if (ok) this.lastDistance = eff;
     this.reset(app);

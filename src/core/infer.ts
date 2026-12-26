@@ -4,7 +4,6 @@ import {
   EdgeRec,
   FaceHit,
   ModelIndex,
-  closestLineToRay,
   faceForPoint,
   pointOnFace,
   raycastFaces,
@@ -221,6 +220,76 @@ function occlusionTolerance(hitT: number | null): number {
   return hitT === null ? 0 : Math.max(0.5, hitT * 0.01);
 }
 
+/** Precomputed camera and ray values for fast screen-space candidate scoring. */
+function makeCandidateScorer(
+  ray: Ray,
+  camera: PerspectiveCamera,
+  vp: Viewport,
+  clientX: number,
+  clientY: number,
+  hitT: number | null,
+) {
+  const m = camera.matrixWorldInverse.elements;
+  const p = camera.projectionMatrix.elements;
+  const pxScale = p[0] !== 0 ? 2 / Math.abs(vp.width * p[0]) : Infinity;
+  const pyScale = p[5] !== 0 ? 2 / Math.abs(vp.height * p[5]) : Infinity;
+  const coneScale = Math.max(pxScale, pyScale) * 1.5;
+  const rox = ray.origin.x;
+  const roy = ray.origin.y;
+  const roz = ray.origin.z;
+  const rdx = ray.direction.x;
+  const rdy = ray.direction.y;
+  const rdz = ray.direction.z;
+  const tolerance = hitT !== null ? occlusionTolerance(hitT) : 0;
+  return (x: number, y: number, z: number, radius: number, bonus: number): number | null => {
+    const wx = x - rox;
+    const wy = y - roy;
+    const wz = z - roz;
+    const t = wx * rdx + wy * rdy + wz * rdz;
+    if (t <= 0) return null;
+    if (hitT !== null && t > hitT + tolerance) return null;
+    // Reject points clearly outside the cursor's screen cone before projecting.
+    const limit = t * coneScale * (radius + 2);
+    const perpSq = wx * wx + wy * wy + wz * wz - t * t;
+    if (perpSq > limit * limit) return null;
+    const vx = m[0] * x + m[4] * y + m[8] * z + m[12];
+    const vy = m[1] * x + m[5] * y + m[9] * z + m[13];
+    const vz = m[2] * x + m[6] * y + m[10] * z + m[14];
+    const w = p[3] * vx + p[7] * vy + p[11] * vz + p[15];
+    if (Math.abs(w) < 1e-12) return null;
+    const nz = (p[2] * vx + p[6] * vy + p[10] * vz + p[14]) / w;
+    if (nz < -1 || nz > 1) return null;
+    const sx = vp.left + (((p[0] * vx + p[4] * vy + p[8] * vz + p[12]) / w) * 0.5 + 0.5) * vp.width;
+    const ny = (p[1] * vx + p[5] * vy + p[9] * vz + p[13]) / w;
+    const sy = vp.top + (-ny * 0.5 + 0.5) * vp.height;
+    const dx = sx - clientX;
+    const dy = sy - clientY;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    if (dist > radius) return null;
+    return dist - bonus;
+  };
+}
+
+function closestLineToRayScalar(
+  ox: number,
+  oy: number,
+  oz: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  ray: Ray,
+): number {
+  const b = dx * ray.direction.x + dy * ray.direction.y + dz * ray.direction.z;
+  const denom = 1 - b * b;
+  if (Math.abs(denom) < 1e-9) return 0;
+  const wx = ox - ray.origin.x;
+  const wy = oy - ray.origin.y;
+  const wz = oz - ray.origin.z;
+  const d = dx * wx + dy * wy + dz * wz;
+  const e = ray.direction.x * wx + ray.direction.y * wy + ray.direction.z * wz;
+  return (b * e - d) / denom;
+}
+
 /**
  * Find the nearest key point to the cursor: an endpoint, an edge midpoint or a face
  * centre. Points hidden behind the face under the cursor are ignored.
@@ -248,28 +317,26 @@ export function pointSnap(
   }
   const edgeExcluded = (e: EdgeRec): boolean =>
     excludeFaces !== undefined && e.faces.some((fid) => excludeFaces.has(fid));
+  const scoreAt = makeCandidateScorer(ray, camera, vp, clientX, clientY, hitT);
   let bestScore = Infinity;
   let best: PointCandidate | null = null;
   const consider = (
-    p: Vector3,
+    x: number,
+    y: number,
+    z: number,
     kind: PointCandidate['kind'],
     label: string,
     radius: number,
     bonus: number,
     edgeDirection: Vector3 | null = null,
   ) => {
-    if (filter && !filter(p)) return;
-    const t = p.clone().sub(ray.origin).dot(ray.direction);
-    if (t <= 0) return;
-    if (hitT !== null && t > hitT + occlusionTolerance(hitT)) return;
-    const s = projectToScreen(p, camera, vp);
-    if (s.z < -1 || s.z > 1) return;
-    const dist = Math.hypot(s.x - clientX, s.y - clientY);
-    if (dist > radius) return;
-    const score = dist - bonus;
-    if (score < bestScore) {
+    if (filter && !filter(new Vector3(x, y, z))) return;
+    const maxRadius = Math.min(radius, bestScore + bonus);
+    if (maxRadius <= 0) return;
+    const score = scoreAt(x, y, z, maxRadius, bonus);
+    if (score !== null && score < bestScore) {
       bestScore = score;
-      best = { point: p.clone(), kind, label, edgeDirection: edgeDirection ? edgeDirection.clone() : null };
+      best = { point: new Vector3(x, y, z), kind, label, edgeDirection };
     }
   };
 
@@ -285,29 +352,39 @@ export function pointSnap(
       }
     }
   }
-  if (!originExcluded) consider(new Vector3(0, 0, 0), 'origin', SNAP_LABELS.origin, 14, 6);
+  if (!originExcluded) consider(0, 0, 0, 'origin', SNAP_LABELS.origin, 14, 6);
   for (const v of model.vertices.values()) {
     if (excludeVertices?.has(v.id)) continue;
-    consider(new Vector3(v.x, v.y, v.z), 'endpoint', SNAP_LABELS.endpoint, 13, 4);
+    consider(v.x, v.y, v.z, 'endpoint', SNAP_LABELS.endpoint, 13, 4);
   }
   for (const e of index.edgeList) {
     if (edgeExcluded(e)) continue;
-    const a = model.position(e.a);
-    const b = model.position(e.b);
-    const dir = b.clone().sub(a);
-    const len = dir.length();
-    consider(
-      a.clone().add(b).multiplyScalar(0.5),
-      'midpoint',
-      SNAP_LABELS.midpoint,
-      11,
-      2,
-      len > 1e-9 ? dir.multiplyScalar(1 / len) : null,
-    );
+    const a = model.vertices.get(e.a);
+    const b = model.vertices.get(e.b);
+    if (!a || !b) continue;
+    const mx = (a.x + b.x) * 0.5;
+    const my = (a.y + b.y) * 0.5;
+    const mz = (a.z + b.z) * 0.5;
+    if (filter && !filter(new Vector3(mx, my, mz))) continue;
+    const maxRadius = Math.min(11, bestScore + 2);
+    if (maxRadius <= 0) continue;
+    const score = scoreAt(mx, my, mz, maxRadius, 2);
+    if (score === null || score >= bestScore) continue;
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const dz = b.z - a.z;
+    const len = Math.hypot(dx, dy, dz);
+    bestScore = score;
+    best = {
+      point: new Vector3(mx, my, mz),
+      kind: 'midpoint',
+      label: SNAP_LABELS.midpoint,
+      edgeDirection: len > 1e-9 ? new Vector3(dx / len, dy / len, dz / len) : null,
+    };
   }
   for (const fi of index.faces.values()) {
     if (excludeFaces?.has(fi.face.id)) continue;
-    consider(fi.centroid.clone(), 'center', SNAP_LABELS.center, 13, 2);
+    consider(fi.centroid.x, fi.centroid.y, fi.centroid.z, 'center', SNAP_LABELS.center, 13, 2);
   }
   return best;
 }
@@ -326,39 +403,53 @@ export function edgeSnap(
   excludeFaces?: ReadonlySet<number>,
   plane?: { origin: Vector3; normal: Vector3 },
 ): { point: Vector3; edge: EdgeRec } | null {
+  const scoreAt = makeCandidateScorer(ray, camera, vp, clientX, clientY, hitT);
   let bestDist = 8;
   let best: { point: Vector3; edge: EdgeRec } | null = null;
   for (const e of index.edgeList) {
     if (excludeFaces && e.faces.some((fid) => excludeFaces.has(fid))) continue;
-    const a = model.position(e.a);
-    const b = model.position(e.b);
-    const dir = b.clone().sub(a);
-    const len = dir.length();
+    const av = model.vertices.get(e.a);
+    const bv = model.vertices.get(e.b);
+    if (!av || !bv) continue;
+    const ax = av.x;
+    const ay = av.y;
+    const az = av.z;
+    const dx = bv.x - ax;
+    const dy = bv.y - ay;
+    const dz = bv.z - az;
+    const len = Math.hypot(dx, dy, dz);
     if (len < 1e-9) continue;
-    dir.multiplyScalar(1 / len);
+    const dirx = dx / len;
+    const diry = dy / len;
+    const dirz = dz / len;
     let s: number;
-    const denom = plane ? dir.dot(plane.normal) : 0;
-    if (plane && Math.abs(denom) > 1e-9) {
-      // The edge crosses the drawing plane at one point.
-      const t = -a.clone().sub(plane.origin).dot(plane.normal) / denom;
-      if (t < -1e-6 || t > len + 1e-6) continue;
-      s = Math.min(len, Math.max(0, t));
+    if (plane) {
+      const denom = dirx * plane.normal.x + diry * plane.normal.y + dirz * plane.normal.z;
+      if (Math.abs(denom) > 1e-9) {
+        // The edge crosses the drawing plane at one point.
+        const off = (ax - plane.origin.x) * plane.normal.x + (ay - plane.origin.y) * plane.normal.y + (az - plane.origin.z) * plane.normal.z;
+        const t = -off / denom;
+        if (t < -1e-6 || t > len + 1e-6) continue;
+        s = Math.min(len, Math.max(0, t));
+      } else {
+        // Parallel edge: only an edge lying in the plane can snap.
+        const off = (ax - plane.origin.x) * plane.normal.x + (ay - plane.origin.y) * plane.normal.y + (az - plane.origin.z) * plane.normal.z;
+        if (Math.abs(off) > 0.01) continue;
+        s = closestLineToRayScalar(ax, ay, az, dirx, diry, dirz, ray);
+        s = Math.min(len, Math.max(0, s));
+      }
     } else {
-      // Parallel edge: only an edge lying in the plane can snap.
-      if (plane && Math.abs(a.clone().sub(plane.origin).dot(plane.normal)) > 0.01) continue;
-      s = Math.min(len, Math.max(0, closestLineToRay(a, dir, ray)));
+      s = closestLineToRayScalar(ax, ay, az, dirx, diry, dirz, ray);
+      s = Math.min(len, Math.max(0, s));
     }
-    const p = a.clone().addScaledVector(dir, s);
-    if (filter && !filter(p)) continue;
-    const t = p.clone().sub(ray.origin).dot(ray.direction);
-    if (t <= 0) continue;
-    if (hitT !== null && t > hitT + occlusionTolerance(hitT)) continue;
-    const sp = projectToScreen(p, camera, vp);
-    if (sp.z < -1 || sp.z > 1) continue;
-    const d = Math.hypot(sp.x - clientX, sp.y - clientY);
-    if (d < bestDist) {
+    const px = ax + dirx * s;
+    const py = ay + diry * s;
+    const pz = az + dirz * s;
+    if (filter && !filter(new Vector3(px, py, pz))) continue;
+    const d = scoreAt(px, py, pz, bestDist, 0);
+    if (d !== null && d < bestDist) {
       bestDist = d;
-      best = { point: p, edge: e };
+      best = { point: new Vector3(px, py, pz), edge: e };
     }
   }
   return best;

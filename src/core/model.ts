@@ -49,7 +49,7 @@ export interface PlaneFrame {
   v: Vector3;
 }
 
-interface SerializedModel {
+export interface SerializedModel {
   vertices: Vertex[];
   faces: Face[];
   looseEdges: LooseEdge[];
@@ -58,7 +58,7 @@ interface SerializedModel {
 }
 
 export function edgeKey(a: number, b: number): string {
-  return a < b ? `${a}-${b}` : `${b}-${a}`;
+  return a < b ? a + '-' + b : b + '-' + a;
 }
 
 /** True when one of the face's loops uses the edge between vertices a and b. */
@@ -150,7 +150,18 @@ export class Model {
         materialId: typeof f.materialId === 'string' ? f.materialId : null,
       };
       if (Array.isArray(f.uvTransform) && f.uvTransform.length >= 9) {
-        face.uvTransform = f.uvTransform.slice(0, 9).map(Number);
+        const src = f.uvTransform;
+        face.uvTransform = [
+          Number(src[0]),
+          Number(src[1]),
+          Number(src[2]),
+          Number(src[3]),
+          Number(src[4]),
+          Number(src[5]),
+          Number(src[6]),
+          Number(src[7]),
+          Number(src[8]),
+        ];
       }
       if (f.uvProjected === true) face.uvProjected = true;
       if (f.uvAuto === true) face.uvAuto = true;
@@ -165,15 +176,19 @@ export class Model {
     return m;
   }
 
-  serialize(): string {
-    const data: SerializedModel = {
+  /** Plain object for saving, so a scene can stringify all meshes in one pass. */
+  toData(): SerializedModel {
+    return {
       vertices: [...this.vertices.values()],
       faces: [...this.faces.values()],
       looseEdges: this.looseEdges,
       nextVertexId: this.nextVertexId,
       nextFaceId: this.nextFaceId,
     };
-    return JSON.stringify(data);
+  }
+
+  serialize(): string {
+    return JSON.stringify(this.toData());
   }
 
   clone(): Model {
@@ -182,15 +197,28 @@ export class Model {
       copy.vertices.set(v.id, { id: v.id, x: v.x, y: v.y, z: v.z });
     }
     for (const f of this.faces.values()) {
+      const loops = new Array<number[]>(f.loops.length);
+      for (let i = 0; i < f.loops.length; i++) loops[i] = f.loops[i].slice();
       const face: Face = {
         id: f.id,
-        loops: f.loops.map((loop) => [...loop]),
+        loops,
         smooth: f.smooth === true,
         smoothness: clampSmoothness(typeof f.smoothness === 'number' ? f.smoothness : 1),
         materialId: typeof f.materialId === 'string' ? f.materialId : null,
       };
       if (Array.isArray(f.uvTransform) && f.uvTransform.length >= 9) {
-        face.uvTransform = f.uvTransform.slice(0, 9).map(Number);
+        const src = f.uvTransform;
+        face.uvTransform = [
+          Number(src[0]),
+          Number(src[1]),
+          Number(src[2]),
+          Number(src[3]),
+          Number(src[4]),
+          Number(src[5]),
+          Number(src[6]),
+          Number(src[7]),
+          Number(src[8]),
+        ];
       }
       if (f.uvProjected === true) face.uvProjected = true;
       if (f.uvAuto === true) face.uvAuto = true;
@@ -200,6 +228,24 @@ export class Model {
       copy.faces.set(f.id, face);
     }
     copy.looseEdges = this.looseEdges.map(([a, b]) => [a, b] as LooseEdge);
+    copy.nextVertexId = this.nextVertexId;
+    copy.nextFaceId = this.nextFaceId;
+    return copy;
+  }
+
+  /**
+   * Light clone for a temporary preview edit. Face objects are new, but their loop
+   * arrays, face fields and vertex objects are shared. Only replace `face.loops`
+   * and add or remove faces and vertices; never change shared vertex or loop data
+   * in place.
+   */
+  cloneShared(): Model {
+    const copy = new Model();
+    copy.vertices = new Map(this.vertices);
+    const faces = new Map<number, Face>();
+    for (const f of this.faces.values()) faces.set(f.id, { ...f });
+    copy.faces = faces;
+    copy.looseEdges = this.looseEdges.slice();
     copy.nextVertexId = this.nextVertexId;
     copy.nextFaceId = this.nextFaceId;
     return copy;
@@ -258,30 +304,63 @@ export class Model {
 
   faceNormal(face: Face): Vector3 {
     const outer = face.loops[0] ?? [];
-    const n = newellNormal(outer.map((id) => this.position(id)));
-    const len = n.length();
-    return len > 1e-12 ? n.multiplyScalar(1 / len) : new Vector3(0, 0, 1);
+    const n = outer.length;
+    let nx = 0;
+    let ny = 0;
+    let nz = 0;
+    for (let i = 0; i < n; i++) {
+      const a = this.vertices.get(outer[i]);
+      const b = this.vertices.get(outer[(i + 1) % n]);
+      if (!a || !b) continue;
+      nx += (a.y - b.y) * (a.z + b.z);
+      ny += (a.z - b.z) * (a.x + b.x);
+      nz += (a.x - b.x) * (a.y + b.y);
+    }
+    const len = Math.hypot(nx, ny, nz);
+    return len > 1e-12 ? new Vector3(nx / len, ny / len, nz / len) : new Vector3(0, 0, 1);
   }
 
-  faceFrame(face: Face): PlaneFrame {
+  faceFrame(face: Face, knownNormal?: Vector3): PlaneFrame {
     const outer = face.loops[0] ?? [];
-    const pts = outer.map((id) => this.position(id));
-    const origin = pts[0] ? pts[0].clone() : new Vector3();
-    const n = this.faceNormal(face);
+    const first = this.vertices.get(outer[0] ?? -1);
+    const origin = first ? new Vector3(first.x, first.y, first.z) : new Vector3();
+    const n = knownNormal ?? this.faceNormal(face);
     // Use the longest edge for the u axis, so the frame is stable for any face shape.
-    let best = new Vector3(1, 0, 0);
+    let bestX = 1;
+    let bestY = 0;
+    let bestZ = 0;
     let bestLen = -1;
-    for (let i = 0; i < pts.length; i++) {
-      const d = pts[(i + 1) % pts.length].clone().sub(pts[i]);
-      if (d.lengthSq() > bestLen) {
-        bestLen = d.lengthSq();
-        best = d;
+    for (let i = 0; i < outer.length; i++) {
+      const a = this.vertices.get(outer[i]);
+      const b = this.vertices.get(outer[(i + 1) % outer.length]);
+      if (!a || !b) continue;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const dz = b.z - a.z;
+      const lenSq = dx * dx + dy * dy + dz * dz;
+      if (lenSq > bestLen) {
+        bestLen = lenSq;
+        bestX = dx;
+        bestY = dy;
+        bestZ = dz;
       }
     }
-    const u = best.clone().addScaledVector(n, -best.dot(n));
-    if (u.lengthSq() < 1e-18) u.set(1, 0, 0);
-    u.normalize();
-    const v = new Vector3().crossVectors(n, u);
+    const dot = bestX * n.x + bestY * n.y + bestZ * n.z;
+    let ux = bestX - n.x * dot;
+    let uy = bestY - n.y * dot;
+    let uz = bestZ - n.z * dot;
+    const uLen = Math.hypot(ux, uy, uz);
+    if (uLen < 1e-9) {
+      ux = 1;
+      uy = 0;
+      uz = 0;
+    } else {
+      ux /= uLen;
+      uy /= uLen;
+      uz /= uLen;
+    }
+    const u = new Vector3(ux, uy, uz);
+    const v = new Vector3(n.y * uz - n.z * uy, n.z * ux - n.x * uz, n.x * uy - n.y * ux);
     return { origin, normal: n, u, v };
   }
 
@@ -299,30 +378,35 @@ export class Model {
 
   /** Drop vertices that no face or loose edge uses, and clean degenerate faces. */
   prune(): void {
-    for (const f of [...this.faces.values()]) {
-      if (f.loops.length === 0) {
+    let maxId = 0;
+    for (const id of this.vertices.keys()) if (id > maxId) maxId = id;
+    for (const f of this.faces.values()) {
+      if ((f.loops[0]?.length ?? 0) < 3) continue;
+      for (const loop of f.loops) for (const v of loop) if (v > maxId) maxId = v;
+    }
+    for (const [a, b] of this.looseEdges) {
+      if (a > maxId) maxId = a;
+      if (b > maxId) maxId = b;
+    }
+    const used = new Uint8Array(maxId + 1);
+    for (const f of this.faces.values()) {
+      if ((f.loops[0]?.length ?? 0) < 3) {
         this.faces.delete(f.id);
         continue;
       }
-      const removed = new Set<number>();
-      for (const loop of f.loops) for (const v of loop) removed.add(v);
-      if (removed.size === 0) this.faces.delete(f.id);
+      for (const loop of f.loops) for (const v of loop) if (v >= 0 && v <= maxId) used[v] = 1;
     }
-    const used = new Set<number>();
-    for (const f of this.faces.values()) for (const loop of f.loops) for (const v of loop) used.add(v);
     for (const [a, b] of this.looseEdges) {
-      used.add(a);
-      used.add(b);
+      if (a >= 0 && a <= maxId) used[a] = 1;
+      if (b >= 0 && b <= maxId) used[b] = 1;
     }
-    for (const id of [...this.vertices.keys()]) {
-      if (!used.has(id)) this.vertices.delete(id);
+    for (const id of this.vertices.keys()) {
+      if (!used[id]) this.vertices.delete(id);
     }
-    for (const f of [...this.faces.values()]) {
-      if (f.loops[0].length < 3) this.faces.delete(f.id);
-    }
+    if (this.looseEdges.length === 0) return;
     const seen = new Set<string>();
     this.looseEdges = this.looseEdges.filter(([a, b]) => {
-      if (a === b || !used.has(a) || !used.has(b)) return false;
+      if (a === b || !used[a] || !used[b]) return false;
       const k = edgeKey(a, b);
       if (seen.has(k)) return false;
       seen.add(k);
@@ -331,7 +415,7 @@ export class Model {
   }
 }
 
-export function polygonCentroid2D(pts: Vector2[]): Vector2 {
+export function polygonCentroid2D(pts: readonly Pt[]): Vector2 {
   let a = 0;
   let cx = 0;
   let cy = 0;
@@ -344,8 +428,14 @@ export function polygonCentroid2D(pts: Vector2[]): Vector2 {
     cy += (p.y + q.y) * cross;
   }
   if (Math.abs(a) < 1e-12) {
-    const sum = pts.reduce((acc, p) => acc.add(p), new Vector2());
-    return pts.length > 0 ? sum.multiplyScalar(1 / pts.length) : new Vector2();
+    if (pts.length === 0) return new Vector2();
+    let sx = 0;
+    let sy = 0;
+    for (const p of pts) {
+      sx += p.x;
+      sy += p.y;
+    }
+    return new Vector2(sx / pts.length, sy / pts.length);
   }
   return new Vector2(cx / (3 * a), cy / (3 * a));
 }

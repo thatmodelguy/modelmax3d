@@ -685,7 +685,7 @@ export class Scene {
         const item: SerializedDefinition = {
           defId: def.defId,
           name: def.name,
-          mesh: JSON.parse(def.mesh.serialize()),
+          mesh: def.mesh.toData(),
           children: def.children.map((child) => child.serialize()),
           isComponent: def.isComponent,
           glueMode: def.glueMode,

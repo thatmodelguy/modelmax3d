@@ -12,6 +12,8 @@ export interface Tool {
   activate?(app: App): void;
   deactivate?(app: App): void;
   onMove(app: App): void;
+  /** True while a drag is in progress, so hover inference can be skipped. */
+  isDragging?(): boolean;
   onPointerDown(app: App, e: PointerEvent): void;
   /** Pointer button released on the 3D view. */
   onPointerUp?(app: App, e: PointerEvent): void;

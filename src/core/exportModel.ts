@@ -1,5 +1,5 @@
 import { Euler, Matrix3, Matrix4, Quaternion, Vector3 } from 'three';
-import { triCornerUVs, triNormals } from './meshGeometry';
+import { appendTriangleUvs, prepareFaceUv, triNormals, type FaceUvData } from './meshGeometry';
 import { ModelIndex } from './indexing';
 import {
   arrayCopyCount,
@@ -284,6 +284,9 @@ function buildMeshData(
   const uvs: number[] = [];
   const materialIndices: number[] = [];
   const vertexMap = new Map<number, number>();
+  const uvCache: ({ data: FaceUvData; su: number; sv: number } | undefined)[] = new Array(
+    index.faceList.length,
+  );
   for (let i = 0; i < index.tris.length; i++) {
     const tri = index.tris[i];
     if (faceIds && !faceIds.has(tri.faceId)) continue;
@@ -294,7 +297,16 @@ function buildMeshData(
     materialIndices.push(materialIndex);
     const texture = materials.list[materialIndex].texture;
     if (texture) {
-      uvs.push(...triCornerUVs(index, tri, texture.tileWidth, texture.tileHeight));
+      let cached = uvCache[tri.slot];
+      if (!cached) {
+        cached = {
+          data: prepareFaceUv(index.faceList[tri.slot]),
+          su: 1 / Math.max(texture.tileWidth, 1e-6),
+          sv: 1 / Math.max(texture.tileHeight, 1e-6),
+        };
+        uvCache[tri.slot] = cached;
+      }
+      appendTriangleUvs(tri, cached.data, cached.su, cached.sv, uvs);
     } else {
       uvs.push(0, 0, 0, 0, 0, 0);
     }
