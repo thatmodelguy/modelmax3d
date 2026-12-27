@@ -82,37 +82,30 @@ export function guessTextureMapKind(filename: string): TextureMapKey | null {
 }
 
 /**
- * Group chosen image files into texture sets and guess each map from the file name.
- * A file with no map word in its name is treated as a base color image.
+ * Build one texture set from chosen image files and guess each map from its file name.
+ * If several files guess the same map type, only the first is assigned. All files
+ * remain available in the dialog so the user can choose the correct file for each map.
+ * A file with no map word in its name is used as the base color when none is found.
  */
-export function detectTextureSets(filenames: string[]): DetectedTextureSet[] {
-  const sets = new Map<string, DetectedTextureSet>();
+export function detectTextureSet(filenames: string[]): DetectedTextureSet {
+  const maps: Partial<Record<TextureMapKey, number>> = {};
+  let name = '';
+  let unnamedIndex: number | undefined;
   for (let i = 0; i < filenames.length; i++) {
     const stem = stemOf(filenames[i]);
     const tokens = splitTokens(stem);
     const match = findMapToken(tokens);
-    const baseTokens = match
-      ? tokens.filter((_, index) => index < match.start || index >= match.start + match.count)
-      : tokens;
-    const baseName = baseTokens.length > 0 ? baseTokens.join(' ') : stem;
-    const key = baseName.toLowerCase();
-    let set = sets.get(key);
-    if (!set) {
-      set = { name: baseName, maps: {} };
-      sets.set(key, set);
+    if (!name) {
+      const baseTokens = match
+        ? tokens.filter((_, index) => index < match.start || index >= match.start + match.count)
+        : tokens;
+      name = baseTokens.length > 0 ? baseTokens.join(' ') : stem;
     }
-    const mapKind = match?.kind ?? 'baseColor';
-    if (set.maps[mapKind] !== undefined) {
-      let n = 2;
-      let nextKey = `${key} (${n})`;
-      while (sets.has(nextKey)) {
-        n++;
-        nextKey = `${key} (${n})`;
-      }
-      set = { name: `${baseName} (${n})`, maps: {} };
-      sets.set(nextKey, set);
-    }
-    set.maps[mapKind] = i;
+    if (match) maps[match.kind] ??= i;
+    else if (unnamedIndex === undefined) unnamedIndex = i;
   }
-  return [...sets.values()];
+  if (maps.baseColor === undefined && unnamedIndex !== undefined) {
+    maps.baseColor = unnamedIndex;
+  }
+  return { name: name || 'Texture', maps };
 }

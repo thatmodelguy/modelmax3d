@@ -29,6 +29,8 @@ import type { Tool } from './types';
 interface StartRef {
   point: Vector3;
   faceId: number | null;
+  /** Faces that contain the start point; built only if shared-edge fallback is needed. */
+  startFaces?: FaceInfo[];
 }
 
 const AXIS_VECTORS: Record<PlaneAxis, Vector3> = {
@@ -212,7 +214,22 @@ export class LineTool implements Tool {
         const gi = index.faces.get(hit.faceId);
         if (gi && pointOnFace(gi, s.point) && pointOnFace(gi, p)) return hit.faceId;
       }
-      return null;
+      // Endpoints on shared edges can belong to a face other than the start
+      // anchor and the face under the cursor (for example, a line down a side
+      // that starts on the top edge). Use the smallest face that holds both ends,
+      // and cache the faces at the start point so moving the cursor stays cheap.
+      if (!s.startFaces) {
+        s.startFaces = [];
+        for (const cand of index.faces.values()) {
+          if (pointOnFace(cand, s.point)) s.startFaces.push(cand);
+        }
+      }
+      let best: FaceInfo | null = null;
+      for (const cand of s.startFaces) {
+        if (!pointOnFace(cand, p)) continue;
+        if (!best || cand.area < best.area) best = cand;
+      }
+      return best ? best.face.id : null;
     };
 
     type GridEnd = { point: Vector3; faceId: number | null; snap: SnapResult | null };

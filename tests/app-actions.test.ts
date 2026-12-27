@@ -537,6 +537,15 @@ function hasClass(el: FakeElement, name: string): boolean {
   return el.className.split(/\s+/).includes(name);
 }
 
+function findByClass(el: FakeElement, className: string): FakeElement | undefined {
+  if (hasClass(el, className)) return el;
+  for (const child of el.children) {
+    const found = findByClass(child, className);
+    if (found) return found;
+  }
+  return undefined;
+}
+
 function rowForName(h: AppHarness, name: string): FakeElement {
   const row = h.groupListEl.children.find((candidate) => {
     const nameBtn = candidate.children.find((child) => hasClass(child, 'group-name-btn'));
@@ -4837,7 +4846,7 @@ describe('App settings dialog', () => {
       importFilesInput,
       importSetsEl,
       importErrorEl,
-      importDialogState: { files: [], sets: [] },
+      importDialogState: { files: [], set: null },
       activeCategory: 'Textures',
     });
     const host = h.api.importDialogHost();
@@ -4855,8 +4864,8 @@ describe('App settings dialog', () => {
     host.setActiveCategory = vi.fn();
     previewImportDialogFiles(host);
 
-    expect(host.state.sets).toHaveLength(1);
-    const imported = host.state.sets[0];
+    const imported = host.state.set!;
+    expect(imported).not.toBeNull();
     expect(imported.unit).toBe('cm');
     expect(imported.tileWidth).toBeCloseTo(23.62204724, 6);
     expect(imported.tileHeight).toBeCloseTo(15.7480315, 6);
@@ -4901,7 +4910,7 @@ describe('Texture import category dropdown', () => {
     const h = makeAppHarness(new Scene());
     Object.assign(h.app as unknown as Record<string, unknown>, {
       customCategories: ['Brick', 'Walls'],
-      importDialogState: { files: [], sets: [] },
+      importDialogState: { files: [], set: null },
       activeCategory: 'Textures',
     });
     const host = (h.app as unknown as { importDialogHost(): ImportDialogHost }).importDialogHost();
@@ -4916,14 +4925,6 @@ describe('Texture import category dropdown', () => {
     host.importFilesInput = importFilesInput as unknown as HTMLInputElement;
     previewImportDialogFiles(host);
 
-    const findByClass = (el: FakeElement, className: string): FakeElement | undefined => {
-      if (el.className.split(/\s+/).includes(className)) return el;
-      for (const child of el.children) {
-        const found = findByClass(child, className);
-        if (found) return found;
-      }
-      return undefined;
-    };
     const card = importSetsEl.children[0];
     const categoryInput = findByClass(card, 'import-category-input')!;
     const categoryMenu = findByClass(card, 'import-category-menu')!;
@@ -4939,19 +4940,102 @@ describe('Texture import category dropdown', () => {
 
     categoryInput.value = 'Br';
     categoryInput.dispatch('input');
-    expect(host.state.sets[0].category).toBe('Br');
+    expect(host.state.set!.category).toBe('Br');
     expect(categoryMenu.children.map((child) => child.textContent)).toEqual(['Brick']);
 
     categoryInput.dispatch('focus');
     categoryMenu.children.find((child) => child.textContent === 'Brick')!.click();
     expect(categoryInput.value).toBe('Brick');
-    expect(host.state.sets[0].category).toBe('Brick');
+    expect(host.state.set!.category).toBe('Brick');
     expect(categoryMenu.classList.contains('hidden')).toBe(true);
 
     categoryInput.value = 'Concrete';
     categoryInput.dispatch('input');
-    expect(host.state.sets[0].category).toBe('Concrete');
+    expect(host.state.set!.category).toBe('Concrete');
     expect(categoryMenu.classList.contains('hidden')).toBe(true);
+  });
+});
+
+describe('Texture import single set', () => {
+  it('keeps extra files in one set and lets each map field choose any file', () => {
+    const h = makeAppHarness(new Scene());
+    Object.assign(h.app as unknown as Record<string, unknown>, {
+      importDialogState: { files: [], set: null },
+      activeCategory: 'Textures',
+    });
+    const host = (h.app as unknown as { importDialogHost(): ImportDialogHost }).importDialogHost();
+    const importDialog = new FakeElement('div');
+    const importSetsEl = new FakeElement('div');
+    const importErrorEl = new FakeElement('span');
+    const importFilesInput = new FakeElement('input');
+    importFilesInput.files = [
+      'Brick_BaseColor.png',
+      'Brick_Normal.png',
+      'Brick_Roughness.png',
+      'Brick_Metalness.png',
+      'Brick_AO.png',
+      'Brick_Height.png',
+      'Brick_Opacity.png',
+      'Stone_Albedo.png',
+    ].map((name) => Object.assign(new Blob([name], { type: 'image/png' }), { name }));
+    host.importDialog = importDialog as unknown as HTMLElement;
+    host.importSetsEl = importSetsEl as unknown as HTMLElement;
+    host.importErrorEl = importErrorEl as unknown as HTMLElement;
+    host.importFilesInput = importFilesInput as unknown as HTMLInputElement;
+    previewImportDialogFiles(host);
+
+    expect(host.state.set).not.toBeNull();
+    expect(host.state.set!.maps).toEqual({
+      baseColor: 0,
+      normal: 1,
+      roughness: 2,
+      metalness: 3,
+      ao: 4,
+      height: 5,
+    });
+    expect(importSetsEl.children).toHaveLength(1);
+    const mapsGrid = findByClass(importSetsEl.children[0], 'import-maps')!;
+    expect(mapsGrid.children).toHaveLength(6);
+    const baseColorSelect = mapsGrid.children[0].children[0];
+    expect(baseColorSelect.children.map((option) => option.textContent)).toEqual([
+      'None',
+      'Brick_BaseColor.png',
+      'Brick_Normal.png',
+      'Brick_Roughness.png',
+      'Brick_Metalness.png',
+      'Brick_AO.png',
+      'Brick_Height.png',
+      'Brick_Opacity.png',
+      'Stone_Albedo.png',
+    ]);
+
+    const palette = new TexturePalette();
+    const loadSpy = vi.spyOn(TextureLoader.prototype, 'load').mockReturnValue(new Texture());
+    const urlSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:import-single');
+    try {
+      host.palette = palette;
+      host.persistTextureEntry = vi.fn();
+      host.ensureCustomCategory = (raw) => raw.trim();
+      host.updateTexturePaletteUI = vi.fn();
+      host.rebuild = vi.fn();
+      host.setTexturePanelOpen = vi.fn();
+      host.setActiveMaterialId = vi.fn();
+      host.setActiveCategory = vi.fn();
+      confirmImportDialogChanges(host);
+      const entries = [...palette.entries.values()].filter((entry) => entry.kind === 'texture');
+      expect(entries).toHaveLength(1);
+      const entry = entries[0];
+      if (entry?.kind === 'texture') {
+        expect(entry.files.baseColor).toBe(host.state.files[0]);
+        expect(entry.files.normal).toBe(host.state.files[1]);
+        expect(entry.files.height).toBe(host.state.files[5]);
+        expect(entry.urls.ao).toBe('blob:import-single');
+      }
+    } finally {
+      palette.dispose();
+      loadSpy.mockRestore();
+      urlSpy.mockRestore();
+    }
   });
 });
 
@@ -5024,7 +5108,7 @@ describe('Modal dialog keyboard guard', () => {
       unitSystem: 'imperial',
       defaultTileWidth: 24,
       defaultTileHeight: 24,
-      state: { files: [], sets: [] },
+      state: { files: [], set: null },
       activeCategory: 'Textures',
       setActiveCategory() {},
       setActiveMaterialId() {},

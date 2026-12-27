@@ -796,7 +796,7 @@ export class App {
   private readonly categoryListEl: HTMLElement;
   private customCategories: string[] = loadCustomCategories();
   private activeCategory = ALL_CATEGORY;
-  private readonly importDialogState: ImportDialogState = { files: [], sets: [] };
+  private readonly importDialogState: ImportDialogState = { files: [], set: null };
   private editingTextureId: string | null = null;
   private editTileUnit: TileUnit = 'in';
   private pendingMapFiles = new Map<TextureMapKey, File>();

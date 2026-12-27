@@ -1750,7 +1750,6 @@ body.dark .settings-row label {
   color: #cbd5e1;
 }
 
-.import-remove,
 .modal-actions button,
 .edit-tile-row button {
   padding: 6px 12px;
@@ -1763,7 +1762,6 @@ body.dark .settings-row label {
   cursor: pointer;
 }
 
-.import-remove:hover,
 .modal-actions button:hover {
   background: #f1f5f9;
 }
@@ -2702,14 +2700,12 @@ body.dark .import-maps select {
   color: #f1f5f9;
 }
 
-body.dark .import-remove,
 body.dark .modal-actions button {
   background: #0f172a;
   border-color: #475569;
   color: #e2e8f0;
 }
 
-body.dark .import-remove:hover,
 body.dark .modal-actions button:hover {
   background: #334155;
 }

@@ -21,6 +21,68 @@ const makeTwoBoxes = (): Model => {
   return model;
 };
 
+describe('Line tool face splitting', () => {
+  const makeBoxLineTool = () => {
+    const model = new Model();
+    addBox(model, V(0, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 24, 36, 48);
+    model.prune();
+    const harness = makeHarness(model);
+    const tool = new LineTool();
+    tool.activate();
+    return { ...harness, tool };
+  };
+
+  type Harness = ReturnType<typeof makeHarness>;
+
+  const drawLine = (
+    app: Harness['app'],
+    tool: LineTool,
+    setCursor: Harness['setCursor'],
+    from: Vector3,
+    to: Vector3,
+  ): void => {
+    setCursor(from);
+    tool.onMove(app);
+    tool.onPointerDown(app);
+    setCursor(to);
+    tool.onMove(app);
+    tool.onPointerDown(app);
+  };
+
+  it('splits a box side from its top edge and snaps the centers of both halves', () => {
+    const { app, state, setCursor, tool } = makeBoxLineTool();
+
+    setCursor(V(12, 0, 48));
+    tool.onMove(app);
+    expect(state.lastSnap?.kind).toBe('midpoint');
+    drawLine(app, tool, setCursor, V(12, 0, 48), V(12, 0, 0));
+
+    expect(state.model.faces.size).toBe(7);
+    expect(state.model.looseEdges).toHaveLength(0);
+    for (const point of [V(6, 0, 24), V(18, 0, 24)]) {
+      setCursor(point);
+      tool.onMove(app);
+      expect(state.lastSnap?.kind).toBe('center');
+      expect(state.lastSnap?.point.distanceTo(point)).toBeLessThan(1e-4);
+    }
+  });
+
+  it('finds the centers of both triangles after a diagonal side split', () => {
+    const { app, state, setCursor, tool } = makeBoxLineTool();
+
+    drawLine(app, tool, setCursor, V(0, 0, 48), V(24, 0, 0));
+
+    expect(state.model.faces.size).toBe(7);
+    expect(state.model.looseEdges).toHaveLength(0);
+    for (const point of [V(8, 0, 16), V(16, 0, 32)]) {
+      setCursor(point);
+      tool.onMove(app);
+      expect(state.lastSnap?.kind).toBe('center');
+      expect(state.lastSnap?.point.distanceTo(point)).toBeLessThan(1e-4);
+    }
+  });
+});
+
 describe('Line tool axis inference', () => {
   it('pulls a near-X line onto the X axis and releases when the cursor moves away', () => {
     const { app, state, setCursor } = makeHarness();

@@ -471,9 +471,10 @@
             <input id="textureImportFiles" type="file" accept="image/*" multiple />
           </label>
           <p class="import-help">
-            Pick all map files for one or more textures. Map types are guessed from names like
+            Pick all map files for one texture. Map types are guessed from names like
             brick_color.png, brick_normal.png, brick_roughness.png, brick_metalness.png,
-            brick_ao.png, and brick_height.png. You can correct them below. Choose a saved category
+            brick_ao.png, and brick_height.png. All files stay in one texture set, and you can
+            choose which file goes in each map field below. Choose a saved category
             from the list, or type a new name such as Wood, Metal, Brick, or Tile to make a new
             category. Set the tile size in the current length units.
           </p>
@@ -481,7 +482,7 @@
           <div class="modal-actions">
             <span id="importError" class="texture-error"></span>
             <button type="button" id="importCancel">Cancel</button>
-            <button type="button" id="importConfirm" class="primary">Add Textures</button>
+            <button type="button" id="importConfirm" class="primary">Add Texture</button>
           </div>
         </div>
       </div>
