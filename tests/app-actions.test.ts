@@ -2187,6 +2187,45 @@ describe('App group and component actions', () => {
     expect(h.hintEl.textContent).toContain('Could not import broken.skp: Bad SketchUp data');
   });
 
+  it('picks a SketchUp model with the native desktop dialog and imports it', async () => {
+    const h = makeAppHarness(new Scene());
+    const openSkpFile = vi.fn(async () => ({
+      name: 'desk.skp',
+      data: makeImportSkpBytes(),
+    }));
+    (h.app as unknown as { desktop: DesktopBridge }).desktop = {
+      openSkpFile,
+    } as unknown as DesktopBridge;
+
+    await (h.app as unknown as { openSkpPicker(): Promise<void> }).openSkpPicker();
+
+    expect(openSkpFile).toHaveBeenCalledTimes(1);
+    expect(h.hintEl.textContent).toContain('Imported desk.skp: 2 faces, 1 group, 0 components.');
+  });
+
+  it('picks an image with the native desktop dialog and starts image placement', async () => {
+    const h = makeAppHarness(new Scene());
+    const openImageFile = vi.fn(async () => ({
+      name: 'plan.jpg',
+      data: new Uint8Array([1, 2, 3]),
+    }));
+    const startImageImport = vi.fn(async (_file: File) => true);
+    (h.app as unknown as { desktop: DesktopBridge }).desktop = {
+      openImageFile,
+    } as unknown as DesktopBridge;
+    (h.app as unknown as { startImageImport(file: File): Promise<boolean> }).startImageImport =
+      startImageImport;
+
+    await (h.app as unknown as { openImagePicker(): Promise<void> }).openImagePicker();
+
+    expect(openImageFile).toHaveBeenCalledTimes(1);
+    expect(startImageImport).toHaveBeenCalledTimes(1);
+    const file = startImageImport.mock.calls[0][0];
+    expect(file.name).toBe('plan.jpg');
+    expect(file.type).toBe('image/jpeg');
+    expect(file.size).toBe(3);
+  });
+
   it('imports SketchUp colors and textures into the palette and scene', async () => {
     const builder = create();
     const paint = builder.addMaterial('Paint', [200, 40, 40]);

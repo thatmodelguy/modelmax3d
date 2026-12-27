@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { Matrix4, PerspectiveCamera, Ray, Vector3 } from 'three';
 import type { App } from '../src/app';
 import { inferSnap, rayFromClient, type SnapResult, type Viewport } from '../src/core/infer';
@@ -47,6 +47,8 @@ function makeMockApp(gridSnap = false) {
     lastFlash: null as string | null,
     lastSnap: null as SnapResult | null,
     badge: null as string | null,
+    pivotMarker: null as Vector3 | null,
+    toolPivot: null as Vector3 | null,
   };
   state.index = new ModelIndex(state.model);
   const app = {
@@ -61,6 +63,7 @@ function makeMockApp(gridSnap = false) {
     },
     setSelection(selection: SelectionView) {
       state.selection = selection;
+      state.pivotMarker = state.toolPivot?.clone() ?? app.resolveCurrentPivot()?.clone() ?? null;
     },
     get snapIndex() {
       return state.index;
@@ -73,6 +76,10 @@ function makeMockApp(gridSnap = false) {
     localCamera: camera,
     resolveCurrentPivot() {
       return resolvePivot(state.model, state.selection, app.pivotMode, app.pivotPoint);
+    },
+    setToolPivot(point: Vector3 | null) {
+      state.toolPivot = point ? point.clone() : null;
+      state.pivotMarker = state.toolPivot ?? app.resolveCurrentPivot()?.clone() ?? null;
     },
     pivotMode: 'selection' as 'selection' | 'origin' | 'point',
     pivotPoint: null as Vector3 | null,
@@ -140,6 +147,26 @@ function makeMockApp(gridSnap = false) {
   return { app: app as unknown as App, state, setCursor, selectFace, hasVertex };
 }
 
+function makeLargeModel(extraBoxes = 260): Model {
+  const model = makeBox();
+  for (let i = 0; i < extraBoxes; i++) {
+    const x = 200 + (i % 20) * 40;
+    const y = 200 + Math.floor(i / 20) * 40;
+    addBox(model, V(x, y, 100), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), 12, 12, 12);
+  }
+  model.prune();
+  return model;
+}
+
+function makeLargeMockApp() {
+  const mock = makeMockApp();
+  const model = makeLargeModel();
+  mock.state.model = model;
+  mock.state.index = new ModelIndex(model);
+  mock.state.selection = emptySelection();
+  return mock;
+}
+
 function mockAppWithCopyCylinder() {
   const mock = makeMockApp();
   const { m, top } = copyExtrudedCylinder();
@@ -187,6 +214,8 @@ function makeGroupMockApp(
     lastFlash: null as string | null,
     lastSnap: null as SnapResult | null,
     badge: null as string | null,
+    pivotMarker: null as Vector3 | null,
+    toolPivot: null as Vector3 | null,
   };
   const boundsInActive = (target: GroupNode) => {
     const box = target.localBounds();
@@ -217,6 +246,7 @@ function makeGroupMockApp(
     },
     setSelection(selection: SelectionView) {
       state.selection = selection;
+      state.pivotMarker = state.toolPivot?.clone() ?? app.resolveCurrentPivot()?.clone() ?? null;
     },
     get snapIndex() {
       return state.snapIndex;
@@ -252,6 +282,10 @@ function makeGroupMockApp(
       if (app.pivotMode === 'origin') return new Vector3();
       if (app.pivotMode === 'point') return app.pivotPoint ? app.pivotPoint.clone() : null;
       return boundsInActive(target)?.center ?? null;
+    },
+    setToolPivot(point: Vector3 | null) {
+      state.toolPivot = point ? point.clone() : null;
+      state.pivotMarker = state.toolPivot ?? app.resolveCurrentPivot()?.clone() ?? null;
     },
     snap(): SnapResult | null {
       return inferSnap(state.snapModel, state.snapIndex, camera, vp, app.mouse.x, app.mouse.y, {
@@ -346,6 +380,172 @@ describe('Move, Rotate and Scale tools', () => {
     expect(hasVertex(36, 6, 48)).toBe(true);
     expect(hasVertex(12, 42, 48)).toBe(true);
     expect(state.selection.faces).toEqual([topId]);
+  });
+
+  it('previews only the changed faces on a large model when moving', () => {
+    const { app, state, setCursor, selectFace, hasVertex } = makeLargeMockApp();
+    const totalFaces = state.model.faces.size;
+    const topId = faceIdByNormal(state.model, V(0, 0, 1));
+    const bottomId = faceIdByNormal(state.model, V(0, 0, -1));
+    const before = state.model.serialize();
+    const tool = new MoveTool();
+    tool.activate();
+    selectFace(topId);
+
+    setCursor(V(0, 0, 48));
+    tool.onPointerDown(app);
+    setCursor(V(24, 0, 48));
+    tool.onMove(app);
+
+    expect(state.ghost).not.toBeNull();
+    // Top face and its four walls change. The far boxes and bottom face do not.
+    expect(state.ghost!.model.faces.size).toBe(5);
+    expect(state.ghost!.model.faces.has(topId)).toBe(true);
+    expect(state.ghost!.model.faces.has(bottomId)).toBe(false);
+    expect(
+      [...state.ghost!.model.vertices.values()].some(
+        (v) => Math.hypot(v.x - 24, v.y - 0, v.z - 48) < 1e-3,
+      ),
+    ).toBe(true);
+    expect(state.model.serialize()).toBe(before);
+
+    tool.onPointerDown(app);
+    expect(state.model.faces.size).toBe(totalFaces);
+    expect(hasVertex(24, 0, 48)).toBe(true);
+    expect(state.ghost).toBeNull();
+  });
+
+  it('previews only the copied face on a large model when copying', () => {
+    const { app, state, setCursor, selectFace } = makeLargeMockApp();
+    const totalFaces = state.model.faces.size;
+    const topId = faceIdByNormal(state.model, V(0, 0, 1));
+    const before = state.model.serialize();
+    const tool = new MoveTool();
+    tool.activate();
+    selectFace(topId);
+    const plainPointer = { ctrlKey: false, altKey: false, metaKey: false } as PointerEvent;
+
+    setCursor(V(0, 0, 48));
+    tool.onPointerDown(app, plainPointer);
+    tool.onKeyDown(app, { key: 'Control', repeat: false } as KeyboardEvent);
+    tool.onKeyUp(app, { key: 'Control' } as KeyboardEvent);
+    setCursor(V(24, 0, 48));
+    tool.onMove(app);
+
+    expect(state.ghost).not.toBeNull();
+    expect(state.ghost!.model.faces.size).toBe(1);
+    expect(state.ghost!.model.faces.has(topId)).toBe(false);
+    expect(
+      [...state.ghost!.model.vertices.values()].some(
+        (v) => Math.hypot(v.x - 24, v.y - 0, v.z - 48) < 1e-3,
+      ),
+    ).toBe(true);
+    expect(state.model.faces.size).toBe(totalFaces);
+    expect(state.model.serialize()).toBe(before);
+  });
+
+  it('previews only the changed faces on a large model when rotating and scaling', () => {
+    {
+      const { app, state, setCursor, selectFace } = makeLargeMockApp();
+      const totalFaces = state.model.faces.size;
+      const topId = faceIdByNormal(state.model, V(0, 0, 1));
+      const before = state.model.serialize();
+      const tool = new RotateTool();
+      tool.activate();
+      selectFace(topId);
+
+      setCursor(V(12, 18, 48));
+      tool.onPointerDown(app);
+      setCursor(V(24, 18, 48));
+      tool.onPointerDown(app);
+      setCursor(V(12, 36, 48));
+      tool.onMove(app);
+
+      expect(state.ghost).not.toBeNull();
+      expect(state.ghost!.model.faces.size).toBeLessThan(totalFaces);
+      expect(state.ghost!.model.faces.size).toBeGreaterThan(0);
+      expect(
+        [...state.ghost!.model.vertices.values()].some(
+          (v) => Math.hypot(v.x - 30, v.y - 6, v.z - 48) < 1e-3,
+        ),
+      ).toBe(true);
+      expect(state.model.serialize()).toBe(before);
+      tool.onPointerDown(app);
+      expect(state.ghost).toBeNull();
+    }
+    {
+      const { app, state, selectFace } = makeLargeMockApp();
+      const totalFaces = state.model.faces.size;
+      const topId = faceIdByNormal(state.model, V(0, 0, 1));
+      const before = state.model.serialize();
+      const tool = new ScaleTool();
+      tool.activate();
+      selectFace(topId);
+      app.pivotMode = 'origin';
+      tool.onInput(app, '2, 0.5, 1');
+
+      expect(state.ghost).not.toBeNull();
+      expect(state.ghost!.model.faces.size).toBeLessThan(totalFaces);
+      expect(state.ghost!.model.faces.size).toBeGreaterThan(0);
+      expect(
+        [...state.ghost!.model.vertices.values()].some(
+          (v) => Math.hypot(v.x - 48, v.y - 0, v.z - 48) < 1e-3,
+        ),
+      ).toBe(true);
+      expect(state.model.serialize()).toBe(before);
+    }
+  });
+
+  it('updates a large transform preview once per frame and cancels it on reset', () => {
+    const frames = new Map<number, FrameRequestCallback>();
+    let nextId = 1;
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      const id = nextId++;
+      frames.set(id, cb);
+      return id;
+    });
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+      frames.delete(id);
+    });
+    try {
+      const { app, state, setCursor, selectFace } = makeLargeMockApp();
+      const topId = faceIdByNormal(state.model, V(0, 0, 1));
+      const tool = new MoveTool();
+      tool.activate();
+      selectFace(topId);
+
+      setCursor(V(0, 0, 48));
+      tool.onPointerDown(app);
+      setCursor(V(12, 0, 48));
+      tool.onMove(app);
+      expect(state.ghost).toBeNull();
+      expect(frames.size).toBe(1);
+
+      // A second move before the frame replaces the pending preview.
+      setCursor(V(24, 0, 48));
+      tool.onMove(app);
+      expect(frames.size).toBe(1);
+      const callback = [...frames.values()][0];
+      frames.clear();
+      callback(0);
+
+      expect(state.ghost).not.toBeNull();
+      expect(state.ghost!.model.faces.size).toBe(5);
+      expect(
+        [...state.ghost!.model.vertices.values()].some(
+          (v) => Math.hypot(v.x - 24, v.y - 0, v.z - 48) < 1e-3,
+        ),
+      ).toBe(true);
+
+      setCursor(V(12, 0, 48));
+      tool.onMove(app);
+      expect(frames.size).toBe(1);
+      tool.onCancel(app);
+      expect(frames.size).toBe(0);
+      expect(state.ghost).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('copies the selected face while moving when Ctrl is tapped', () => {
@@ -736,19 +936,23 @@ describe('Move, Rotate and Scale tools', () => {
     expect(state.lastFlash).toBeNull();
   });
 
-  it('previews and commits a drag rotation around the face center', () => {
+  it('previews and commits a click rotation around a clicked pivot', () => {
     const { app, state, setCursor, selectFace, hasVertex } = makeMockApp();
     const tool = new RotateTool();
     tool.activate();
     selectFace(faceIdByNormal(state.model, V(0, 0, 1)));
 
+    // First click sets the pivot at the face center (12, 18, 48).
+    setCursor(V(12, 18, 48));
+    tool.onPointerDown(app);
+    // Second click sets the start of the rotation along +X from the pivot.
     setCursor(V(24, 18, 48));
     tool.onPointerDown(app);
     setCursor(V(12, 36, 48));
     tool.onMove(app);
     expect(state.ghost).not.toBeNull();
     expect(state.lastTip).toBe('90\u00b0');
-    tool.onPointerUp(app);
+    tool.onPointerDown(app);
 
     // Top face rotated 90 degrees around its center (12, 18, 48).
     expect(hasVertex(30, 6, 48)).toBe(true);
@@ -756,36 +960,39 @@ describe('Move, Rotate and Scale tools', () => {
     expect(state.ghost).toBeNull();
   });
 
-  it('snaps a drag rotation to grid points when Snap Grid is on', () => {
+  it('snaps a click rotation pivot, start and angle to grid points when Snap Grid is on', () => {
     const { app, state, setCursor, selectFace, hasVertex } = makeMockApp(true);
     const tool = new RotateTool();
     tool.activate();
     selectFace(faceIdByNormal(state.model, V(0, 0, 1)));
-    app.pivotMode = 'origin';
 
-    // Reference and cursor points snap to grid points on the rotation plane z = 0.
-    setCursor(V(23, 1, 0));
+    // Pivot and start snap to grid points on the top face plane z = 48.
+    setCursor(V(13, 11, 48));
     tool.onPointerDown(app);
-    setCursor(V(13, 11, 0));
+    setCursor(V(23, 13, 48));
+    tool.onPointerDown(app);
+    setCursor(V(25, 23, 48));
     tool.onMove(app);
     expect(state.lastSnap?.kind).toBe('grid');
-    expect(state.lastSnap?.point.distanceTo(V(12, 12, 0))).toBeLessThan(1e-6);
+    expect(state.lastSnap?.point.distanceTo(V(24, 24, 48))).toBeLessThan(1e-6);
     expect(state.ghost).not.toBeNull();
     expect(state.lastTip).toBe('45\u00b0');
-    tool.onPointerUp(app);
+    tool.onPointerDown(app);
 
-    // Top corner (24, 0, 48) turns 45 degrees around the world Z axis.
-    expect(hasVertex(24 * Math.SQRT1_2, 24 * Math.SQRT1_2, 48)).toBe(true);
+    // Top corner (24, 0, 48) turns 45 degrees around (12, 12, 48).
+    expect(hasVertex(12 + 12 * Math.SQRT2, 12, 48)).toBe(true);
     expect(state.ghost).toBeNull();
   });
 
-  it('snaps a drag rotation reference and angle to key points when Snap Grid is off', () => {
+  it('snaps a click rotation start and angle to key points when Snap Grid is off', () => {
     const { app, state, setCursor, selectFace, hasVertex } = makeMockApp();
     const tool = new RotateTool();
     tool.activate();
     selectFace(faceIdByNormal(state.model, V(0, 0, 1)));
 
-    // Near the midpoint of the top face front edge (12, 0, 48); pivot is the face center.
+    setCursor(V(12, 18, 48));
+    tool.onPointerDown(app);
+    // Near the midpoint of the top face front edge (12, 0, 48).
     setCursor(V(12.6, 0, 48));
     tool.onPointerDown(app);
     // Near the midpoint of the top face right edge (24, 18, 48).
@@ -794,11 +1001,39 @@ describe('Move, Rotate and Scale tools', () => {
     expect(state.lastSnap?.kind).toBe('midpoint');
     expect(state.lastSnap?.point.distanceTo(V(24, 18, 48))).toBeLessThan(1e-4);
     expect(state.lastTip).toBe('90\u00b0');
-    tool.onPointerUp(app);
+    tool.onPointerDown(app);
 
     // Top face rotated 90 degrees around its center (12, 18, 48).
     expect(hasVertex(30, 6, 48)).toBe(true);
     expect(hasVertex(30, 30, 48)).toBe(true);
+  });
+
+  it('picks the rotation axis from the hovered face when Axis is Auto', () => {
+    const { app, state, setCursor, selectFace, hasVertex } = makeMockApp();
+    app.rotateAxis = 'auto';
+    const tool = new RotateTool();
+    tool.activate();
+    selectFace(faceIdByNormal(state.model, V(0, 0, 1)));
+
+    // Hover the +X side face and click pivot at (24, 18, 24).
+    setCursor(V(24, 18, 24));
+    tool.onPointerDown(app);
+    expect(state.pivotMarker?.distanceTo(V(24, 18, 24))).toBeLessThan(1e-6);
+    // Start straight up (+Z) on the side face plane x = 24.
+    setCursor(V(24, 18, 48));
+    tool.onPointerDown(app);
+    // Turn to -Y: 90 degrees around the +X face normal.
+    setCursor(V(24, 0, 24));
+    tool.onMove(app);
+    expect(state.lastTip).toBe('90\u00b0');
+    tool.onPointerDown(app);
+
+    // Top corner (0, 0, 48) turns to (0, -6, 6) around (24, 18, 24) on X.
+    expect(hasVertex(0, -6, 6)).toBe(true);
+    // The marker returns to the normal selection-center pivot after the rotation.
+    const normalPivot = app.resolveCurrentPivot()!;
+    expect(state.pivotMarker?.distanceTo(normalPivot)).toBeLessThan(1e-6);
+    expect(state.pivotMarker?.distanceTo(V(24, 18, 24))).toBeGreaterThan(1);
   });
 
   it('previews and commits a non-uniform drag scale along chosen axes', () => {
@@ -1043,27 +1278,31 @@ describe('group transform previews', () => {
     expect(group.mesh.faces.size).toBe(6);
   });
 
-  it('previews and commits a group rotation', () => {
+  it('previews and commits a three-click group rotation', () => {
     const { app, state, group, setCursor, hasGhostVertex } = makeGroupMockApp();
     const tool = new RotateTool();
     tool.activate();
 
-    setCursor(V(24, 18, 24));
+    // Pivot at the top front edge midpoint (12, 0, 48).
+    setCursor(V(12, 0, 48));
     tool.onPointerDown(app);
-    setCursor(V(12, 36, 24));
+    // Start from the top front corner (24, 0, 48).
+    setCursor(V(24, 0, 48));
+    tool.onPointerDown(app);
+    setCursor(V(12, 36, 48));
     tool.onMove(app);
     expect(state.ghost).not.toBeNull();
     expect(state.lastTip).toBe('90\u00b0');
-    // (0, 0, 0) turns around the group center (12, 18, 24) by 90 degrees.
-    expect(hasGhostVertex(30, 6, 0)).toBe(true);
+    // (0, 0, 0) turns around (12, 0, 48) by 90 degrees to (12, -12, 0).
+    expect(hasGhostVertex(12, -12, 0)).toBe(true);
     expect(group.localTransform.elements[0]).toBeCloseTo(1, 6);
 
-    tool.onPointerUp(app);
+    tool.onPointerDown(app);
     expect(state.ghost).toBeNull();
     expect(state.lastTip).toBeNull();
     const p = V(0, 0, 0).applyMatrix4(group.localTransform);
-    expect(p.x).toBeCloseTo(30, 5);
-    expect(p.y).toBeCloseTo(6, 5);
+    expect(p.x).toBeCloseTo(12, 5);
+    expect(p.y).toBeCloseTo(-12, 5);
     expect(p.z).toBeCloseTo(0, 5);
     expect(group.mesh.faces.size).toBe(6);
     expect(app.selectedGroupId).toBe(group.id);

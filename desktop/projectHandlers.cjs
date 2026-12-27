@@ -53,6 +53,30 @@ async function openProjectPath(fs, filePath) {
   return readProjectFile(fs, filePath);
 }
 
+async function openSkpFile(win, dialog, fs) {
+  const result = await dialog.showOpenDialog(win, {
+    title: 'Import SketchUp Model',
+    properties: ['openFile'],
+    filters: [{ name: 'SketchUp Model', extensions: ['skp', 'skb'] }],
+  });
+  if (result.canceled || result.filePaths.length === 0) return null;
+  const target = result.filePaths[0];
+  const data = await fs.readFile(target);
+  return { name: path.basename(target), data };
+}
+
+async function openImageFile(win, dialog, fs) {
+  const result = await dialog.showOpenDialog(win, {
+    title: 'Import Image',
+    properties: ['openFile'],
+    filters: [{ name: 'Image', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }],
+  });
+  if (result.canceled || result.filePaths.length === 0) return null;
+  const target = result.filePaths[0];
+  const data = await fs.readFile(target);
+  return { name: path.basename(target), data };
+}
+
 async function chooseProjectSaveTarget(win, dialog, request) {
   const saveAs = request.saveAs === true;
   const existingPath =
@@ -212,6 +236,8 @@ async function saveExportFiles(win, dialog, fs, request) {
 module.exports = {
   openProjectFile,
   openProjectPath,
+  openSkpFile,
+  openImageFile,
   saveProjectFile,
   saveExportFiles,
   createProjectSaveController,

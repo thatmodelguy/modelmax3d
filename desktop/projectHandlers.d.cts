@@ -64,6 +64,16 @@ export function openProjectPath(
   fs: ProjectFileFs,
   filePath: string,
 ): Promise<{ path: string; text: string }>;
+export function openSkpFile(
+  win: unknown,
+  dialog: ProjectFileDialog,
+  fs: { readFile(path: string): Promise<Uint8Array> },
+): Promise<{ name: string; data: Uint8Array } | null>;
+export function openImageFile(
+  win: unknown,
+  dialog: ProjectFileDialog,
+  fs: { readFile(path: string): Promise<Uint8Array> },
+): Promise<{ name: string; data: Uint8Array } | null>;
 
 export function saveProjectFile(
   win: unknown,

@@ -67,10 +67,15 @@ export class MoveTool extends TransformTool {
     }
     // Copy and move have different ghost geometry at the same offset, so key both.
     const key = `${copy ? 'c' : 'm'}|${offset.x.toFixed(4)}|${offset.y.toFixed(4)}|${offset.z.toFixed(4)}`;
-    this.preview.show(app, key, text, (m) =>
-      copy
-        ? copySelectionTranslated(m, app.selection, offset) !== null
-        : translateSelection(m, app.selection, offset),
+    this.preview.showTransform(
+      app,
+      key,
+      text,
+      (m) =>
+        copy
+          ? copySelectionTranslated(m, app.selection, offset) !== null
+          : translateSelection(m, app.selection, offset),
+      { copy },
     );
   }
 

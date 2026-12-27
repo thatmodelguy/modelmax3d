@@ -145,7 +145,7 @@ export class ScaleTool extends TransformTool {
       return;
     }
     const key = `f|${factors.x.toFixed(5)}|${factors.y.toFixed(5)}|${factors.z.toFixed(5)}`;
-    this.preview.show(app, key, factorsText(factors), (m) =>
+    this.preview.showTransform(app, key, factorsText(factors), (m) =>
       scaleSelectionByFactors(m, app.selection, pivot, factors),
     );
   }
@@ -164,7 +164,7 @@ export class ScaleTool extends TransformTool {
       return;
     }
     const key = `${factor.toFixed(5)}|${axesKey(state.axes)}`;
-    this.preview.show(app, key, text, (m) =>
+    this.preview.showTransform(app, key, text, (m) =>
       scaleSelection(m, app.selection, state.pivot, factor, state.axes),
     );
   }

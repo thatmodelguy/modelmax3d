@@ -6,6 +6,14 @@ export const DEFAULT_CAMERA_FAR = 20000;
 export const DEFAULT_CAMERA_MAX_DISTANCE = 6000;
 /** Closest camera distance to its target and camera near clip (inches). */
 export const MIN_CAMERA_DISTANCE = 0.05;
+/** Near clip as a fraction of the camera distance, to keep depth precision when zoomed out. */
+const CAMERA_NEAR_RATIO = 0.01;
+
+/** Near clip for a camera at the given distance from its target (inches). */
+export function cameraNearForDistance(distance: number): number {
+  if (!Number.isFinite(distance) || distance <= 0) return MIN_CAMERA_DISTANCE;
+  return Math.max(MIN_CAMERA_DISTANCE, distance * CAMERA_NEAR_RATIO);
+}
 /** Lowest and highest wheel zoom speed multipliers. */
 export const MIN_ZOOM_SPEED = 0.1;
 export const MAX_ZOOM_SPEED = 5;

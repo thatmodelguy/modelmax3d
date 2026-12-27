@@ -1,6 +1,8 @@
 module.exports = Object.freeze({
   openProject: 'modelmax:open-project',
   openProjectPath: 'modelmax:open-project-path',
+  openSkp: 'modelmax:open-skp',
+  openImage: 'modelmax:open-image',
   saveProject: 'modelmax:save-project',
   saveProjectBegin: 'modelmax:save-project-begin',
   saveProjectWrite: 'modelmax:save-project-write',

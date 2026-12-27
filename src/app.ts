@@ -127,7 +127,14 @@ import {
   type WindowParams,
   type WindowToggleKey,
 } from './core/window';
-import { aroundMatrix, resolvePivot, type AxisName, type PivotMode, type ScaleAxes } from './core/transform';
+import {
+  aroundMatrix,
+  resolvePivot,
+  type AxisName,
+  type PivotMode,
+  type RotateAxis,
+  type ScaleAxes,
+} from './core/transform';
 import { ArcTool } from './tools/arc';
 import { ArrayTool } from './tools/array';
 import { BevelTool } from './tools/bevel';
@@ -264,6 +271,14 @@ function cleanCategoryName(raw: string): string {
   return raw.trim().replace(/\s+/g, ' ');
 }
 
+function imageMimeTypeFromName(name: string): string {
+  const ext = name.toLowerCase().split('.').pop() ?? '';
+  if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+  if (ext === 'gif') return 'image/gif';
+  if (ext === 'webp') return 'image/webp';
+  return 'image/png';
+}
+
 function readStored(key: string): string | null {
   const desktop = getDesktopBridge();
   if (desktop) {
@@ -355,9 +370,9 @@ function loadZoomSpeed(): number {
   return loadNumber(ZOOM_SPEED_KEY, 1, MIN_ZOOM_SPEED, MAX_ZOOM_SPEED);
 }
 
-function loadRotateAxis(): AxisName {
+function loadRotateAxis(): RotateAxis {
   const raw = readStored(ROTATE_AXIS_KEY);
-  return raw === 'x' || raw === 'y' ? raw : 'z';
+  return raw === 'x' || raw === 'y' || raw === 'z' ? raw : 'auto';
 }
 
 function loadPivotMode(): PivotMode {
@@ -576,9 +591,11 @@ export class App {
     CIRCLE_MAX_SEGMENTS,
   );
   arcSegments = loadSegments(ARC_SEGMENTS_KEY, ARC_SEGMENTS, ARC_MIN_SEGMENTS, ARC_MAX_SEGMENTS);
-  rotateAxis: AxisName = loadRotateAxis();
+  rotateAxis: RotateAxis = loadRotateAxis();
   pivotMode: PivotMode = loadPivotMode();
   pivotPoint: Vector3 | null = null;
+  /** Temporary pivot marker shown by the active tool, such as a clicked rotation pivot. */
+  private toolPivot: Vector3 | null = null;
   pickingPivot = false;
   scaleAxes: ScaleAxes = loadScaleAxes();
   scaleFigureVisible = false;
@@ -1302,7 +1319,7 @@ export class App {
       void this.confirmExportDialog();
     });
     this.importSkpBtn.addEventListener('click', () => {
-      this.openSkpPicker();
+      void this.openSkpPicker();
       this.importSkpBtn.blur();
     });
     this.skpFileInput.addEventListener('change', () => {
@@ -1311,7 +1328,7 @@ export class App {
       if (file) void this.importSkpFile(file);
     });
     this.importImageBtn.addEventListener('click', () => {
-      this.openImagePicker();
+      void this.openImagePicker();
       this.importImageBtn.blur();
     });
     this.imageFileInput.addEventListener('change', () => {
@@ -1484,7 +1501,7 @@ export class App {
     this.shadeSmoothnessInput.addEventListener('blur', () => this.finishFaceSmoothness());
     this.rotateAxisInput.addEventListener('change', () => {
       const value = this.rotateAxisInput.value;
-      this.rotateAxis = value === 'x' || value === 'y' ? value : 'z';
+      this.rotateAxis = value === 'x' || value === 'y' || value === 'z' ? value : 'auto';
       writeStored(ROTATE_AXIS_KEY, this.rotateAxis);
       if (this.activeTool.id === 'rotate') this.activeTool.onCancel?.(this);
     });
@@ -2521,10 +2538,10 @@ export class App {
         this.openExportDialog();
         return;
       case 'import-image':
-        this.openImagePicker();
+        void this.openImagePicker();
         return;
       case 'import-skp':
-        this.openSkpPicker();
+        void this.openSkpPicker();
         return;
       case 'settings':
         this.openSettingsDialog();
@@ -4559,6 +4576,7 @@ export class App {
   private syncLocalCamera(): void {
     const camera = this.view.camera;
     camera.updateMatrixWorld();
+    this.view.updateDepthRange?.();
     const local = this.localCamera;
     local.fov = camera.fov;
     local.aspect = camera.aspect;
@@ -4806,13 +4824,19 @@ export class App {
     else this.updateGroupBox();
   }
 
+  /** Show a temporary pivot marker for the active tool, or restore the normal one with null. */
+  setToolPivot(point: Vector3 | null): void {
+    this.toolPivot = point ? point.clone() : null;
+    this.updatePivotMarker();
+  }
+
   private updatePivotMarker(): void {
     const active = this.activeTool.id === 'rotate' || this.activeTool.id === 'scale';
     if (!active || this.pickingPivot) {
       this.view.setPivot(null);
       return;
     }
-    this.view.setPivot(this.resolveCurrentPivot());
+    this.view.setPivot(this.toolPivot ?? this.resolveCurrentPivot());
   }
 
   /** World point on the model under the cursor, used as the orbit pivot. */
@@ -5485,15 +5509,48 @@ export class App {
   /* -------------------------- Reference images -------------------------- */
 
   /** Open the SketchUp file picker for a new import. */
-  private openSkpPicker(): void {
+  private async openSkpPicker(): Promise<void> {
+    const desktop = this.desktop;
+    if (desktop?.openSkpFile) {
+      try {
+        const picked = await desktop.openSkpFile();
+        if (!picked) return;
+        const buffer = new ArrayBuffer(picked.data.byteLength);
+        new Uint8Array(buffer).set(picked.data);
+        const file = new File([buffer], picked.name || 'SketchUp model');
+        await this.importSkpFile(file);
+      } catch (error) {
+        const detail =
+          error instanceof Error && error.message ? error.message : 'The file could not be read.';
+        this.flash(`Could not import SketchUp model: ${detail}`);
+      }
+      return;
+    }
     this.skpFileInput.value = '';
     this.skpFileInput.click();
   }
 
   /** Open the image file picker for a new reference plane. */
-  openImagePicker(): void {
+  async openImagePicker(): Promise<void> {
     if (this.scene.activeGroup.isLocked) {
       this.flash('This group is locked. Unlock it in the Groups panel.');
+      return;
+    }
+    const desktop = this.desktop;
+    if (desktop?.openImageFile) {
+      try {
+        const picked = await desktop.openImageFile();
+        if (!picked) return;
+        const buffer = new ArrayBuffer(picked.data.byteLength);
+        new Uint8Array(buffer).set(picked.data);
+        const name = picked.name || 'Image';
+        const file = new File([buffer], name, { type: imageMimeTypeFromName(name) });
+        await this.startImageImport(file);
+      } catch (error) {
+        const detail =
+          error instanceof Error && error.message ? error.message : 'The image could not be read.';
+        this.flash(`Could not import image: ${detail}`);
+      }
       return;
     }
     if (!this.imageFileInput) return;
@@ -5510,7 +5567,7 @@ export class App {
       this.updateImagePreview();
       return;
     }
-    this.openImagePicker();
+    void this.openImagePicker();
   }
 
   /** Read an image file and start the placement preview. */
@@ -6166,6 +6223,7 @@ export class App {
         this.pastePreviewKey = '';
       }
       if (this.activeTool.id === 'image' && tool.id !== 'image') this.clearPendingImage();
+      this.toolPivot = null;
       this.activeTool.deactivate?.(this);
       this.activeTool = tool;
       tool.activate?.(this);

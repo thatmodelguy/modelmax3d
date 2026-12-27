@@ -3,6 +3,8 @@ import {
   createProjectSaveController,
   openProjectFile,
   openProjectPath,
+  openSkpFile,
+  openImageFile,
   saveExportFiles,
   saveProjectFile,
   type ProjectFileDialog,
@@ -136,6 +138,69 @@ describe('desktop main-process project handlers', () => {
       'Missing file: C:\\Work\\Missing.modelmax.json',
     );
     expect(fs.readFile).not.toHaveBeenCalledWith('   ', 'utf8');
+  });
+
+  it('reads the SketchUp model chosen in the native Import dialog', async () => {
+    const bytes = new Uint8Array([1, 2, 3, 4]);
+    const fs = { readFile: vi.fn(async () => bytes) };
+    const dialog: ProjectFileDialog = {
+      showOpenDialog: vi.fn(async () => ({
+        canceled: false,
+        filePaths: ['C:\\Work\\House.skp'],
+      })),
+      showSaveDialog: vi.fn(),
+    };
+
+    await expect(openSkpFile('window', dialog, fs)).resolves.toEqual({
+      name: 'House.skp',
+      data: bytes,
+    });
+    expect(dialog.showOpenDialog).toHaveBeenCalledWith(
+      'window',
+      expect.objectContaining({
+        title: 'Import SketchUp Model',
+        properties: ['openFile'],
+        filters: [{ name: 'SketchUp Model', extensions: ['skp', 'skb'] }],
+      }),
+    );
+    expect(fs.readFile).toHaveBeenCalledWith('C:\\Work\\House.skp');
+  });
+
+  it('returns null when the native Import SketchUp dialog is cancelled', async () => {
+    const fs = { readFile: vi.fn() };
+    const dialog: ProjectFileDialog = {
+      showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] })),
+      showSaveDialog: vi.fn(),
+    };
+
+    await expect(openSkpFile('window', dialog, fs)).resolves.toBeNull();
+    expect(fs.readFile).not.toHaveBeenCalled();
+  });
+
+  it('reads the image chosen in the native Import Image dialog', async () => {
+    const bytes = new Uint8Array([5, 6, 7, 8]);
+    const fs = { readFile: vi.fn(async () => bytes) };
+    const dialog: ProjectFileDialog = {
+      showOpenDialog: vi.fn(async () => ({
+        canceled: false,
+        filePaths: ['C:\\Work\\Plan.jpg'],
+      })),
+      showSaveDialog: vi.fn(),
+    };
+
+    await expect(openImageFile('window', dialog, fs)).resolves.toEqual({
+      name: 'Plan.jpg',
+      data: bytes,
+    });
+    expect(dialog.showOpenDialog).toHaveBeenCalledWith(
+      'window',
+      expect.objectContaining({
+        title: 'Import Image',
+        properties: ['openFile'],
+        filters: [{ name: 'Image', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }],
+      }),
+    );
+    expect(fs.readFile).toHaveBeenCalledWith('C:\\Work\\Plan.jpg');
   });
 
   it('returns null when the native Open dialog is cancelled', async () => {

@@ -17,6 +17,7 @@ export interface SelectionBounds {
 }
 
 export type AxisName = 'x' | 'y' | 'z';
+export type RotateAxis = AxisName | 'auto';
 export type ScaleAxes = Readonly<Record<AxisName, boolean>>;
 export type ScaleFactors = Readonly<Record<AxisName, number>>;
 export type PivotMode = 'selection' | 'origin' | 'point';

@@ -82,13 +82,43 @@ body.desktop-app .desktop-toolbar-hidden {
 
 #brand {
   position: absolute;
-  top: 16px;
-  left: 16px;
-  font-size: 14px;
-  font-weight: 700;
-  letter-spacing: 0.02em;
+  top: 10px;
+  left: 12px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: 0.01em;
   color: #0f172a;
   pointer-events: none;
+}
+
+.brand-logo {
+  display: block;
+  flex: 0 0 auto;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  filter:
+    drop-shadow(0 2px 4px rgba(37, 99, 235, 0.4))
+    drop-shadow(0 0 5px rgba(96, 165, 250, 0.3));
+}
+
+.brand-name {
+  white-space: nowrap;
+  background-image: linear-gradient(180deg, #0f172a 0%, #1d4ed8 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.brand-suffix {
+  background-image: linear-gradient(180deg, #ef4444 0%, #b91c1c 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
 }
 
 /* ---------- Tool rail ---------- */
@@ -2383,6 +2413,14 @@ body.dark {
 
 body.dark #brand {
   color: #f8fafc;
+}
+
+body.dark .brand-name {
+  background-image: linear-gradient(180deg, #f8fafc 0%, #93c5fd 100%);
+}
+
+body.dark .brand-suffix {
+  background-image: linear-gradient(180deg, #fecaca 0%, #f87171 100%);
 }
 
 body.dark #toolButtons,

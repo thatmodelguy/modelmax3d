@@ -16,6 +16,7 @@ import {
 } from './geometry';
 import {
   bindCameraNavigation,
+  cameraNearForDistance,
   DEFAULT_CAMERA_FAR,
   DEFAULT_CAMERA_MAX_DISTANCE,
   DEFAULT_CAMERA_POSITION,
@@ -25,6 +26,7 @@ import { createScaleFigure } from './scaleFigure';
 import type { TexturePalette } from './textures';
 
 export {
+  cameraNearForDistance,
   clampZoomSpeed,
   DEFAULT_CAMERA_FAR,
   DEFAULT_CAMERA_MAX_DISTANCE,
@@ -144,6 +146,9 @@ export class View {
   private hoverFaceId: number | null = null;
   private hoverEdgeKey: string | null = null;
   private activeTransform = new THREE.Matrix4();
+  private needsRender = true;
+  private renderRequest: number | null = null;
+  private rendering = false;
 
   constructor(container: HTMLElement, private readonly palette: TexturePalette) {
     const width = window.innerWidth;
@@ -441,16 +446,52 @@ export class View {
     this.scaleFigure.visible = false;
     this.scene.add(this.scaleFigure);
 
-    this.renderer.setAnimationLoop(() => {
+    this.palette.onTextureLoad = () => this.requestRender();
+    this.controls.addEventListener('change', () => this.requestRender());
+    this.requestRender();
+  }
+
+  /** Ask the view to draw on the next animation frame. */
+  requestRender(): void {
+    this.needsRender = true;
+    if (this.renderRequest !== null || this.rendering) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      this.draw();
+      return;
+    }
+    this.renderRequest = requestAnimationFrame(() => {
+      this.renderRequest = null;
+      if (this.needsRender) this.draw();
+    });
+  }
+
+  private draw(): void {
+    this.rendering = true;
+    try {
       this.controls.update();
+      this.updateDepthRange();
       if (this.pivotMarker.visible) {
         const dist = this.camera.position.distanceTo(this.pivotMarker.position);
         const height = Math.max(1, this.renderer.domElement.clientHeight);
         const scale = (2 * dist * Math.tan((this.camera.fov * Math.PI) / 360) * 4) / height;
         this.pivotMarker.scale.setScalar(scale);
       }
+      this.needsRender = false;
       this.renderer.render(this.scene, this.camera);
-    });
+    } finally {
+      this.rendering = false;
+    }
+  }
+
+  /** Grow the near clip with the orbit distance so far-away faces keep correct depth. */
+  updateDepthRange(): void {
+    const camera = this.camera;
+    const distance = camera.position.distanceTo(this.controls.target);
+    const near = cameraNearForDistance(distance);
+    if (Math.abs(camera.near - near) > near * 1e-4) {
+      camera.near = near;
+      camera.updateProjectionMatrix();
+    }
   }
 
   private buildGuides(): void {
@@ -523,6 +564,7 @@ export class View {
     if (Math.abs(step - this.gridSpacing) < 1e-9) return;
     this.gridSpacing = step;
     this.rebuildGrid(step);
+    this.requestRender();
   }
 
   /** Show the grid for the chosen unit: feet or inches. */
@@ -538,6 +580,7 @@ export class View {
       item.material.color.setHex(theme === 'dark' ? item.dark : item.light);
     }
     this.applySolidEdgeLines();
+    this.requestRender();
   }
 
   /** Rebuild model edge lines with the colors for the current theme. */
@@ -565,6 +608,7 @@ export class View {
     this.camera.position.copy(target).addScaledVector(dir, dist);
     this.camera.lookAt(target);
     this.controls.update();
+    this.requestRender();
   }
 
   private setLinePositions(
@@ -584,6 +628,7 @@ export class View {
     }
     obj.geometry = g;
     obj.visible = !!positions && positions.length > 0;
+    this.requestRender();
   }
 
   private setTriPositions(
@@ -605,6 +650,7 @@ export class View {
     }
     obj.geometry = g;
     obj.visible = !!positions && positions.length > 0;
+    this.requestRender();
   }
 
   /** Solid front faces and red back faces share one geometry. */
@@ -663,6 +709,7 @@ export class View {
   /** Set the active context transform used for hover, selection and preview overlays. */
   setActiveTransform(matrix: THREE.Matrix4): void {
     this.activeTransform.copy(matrix);
+    this.requestRender();
   }
 
   /** Render all visible groups in world space, dimming nodes outside the active context. */
@@ -777,6 +824,7 @@ export class View {
     this.setLinePositions(this.hoverEdgeLines, null);
     this.setTriPositions(this.selectionMesh, null);
     this.setLinePositions(this.selectionLines, null);
+    this.requestRender();
   }
 
   setHoverFace(index: ModelIndex, faceId: number | null): void {
@@ -794,6 +842,7 @@ export class View {
   /** Lower the selection face tint while a Smoothness drag previews the shading. */
   setSelectionPreview(on: boolean): void {
     this.selectionFaceMaterial.opacity = on ? SELECTION_PREVIEW_OPACITY : SELECTION_FACE_OPACITY;
+    this.requestRender();
   }
 
   /** Highlight the edge that a click will select. */
@@ -837,6 +886,7 @@ export class View {
   setInferenceGuides(guides: Array<{ from: THREE.Vector3; to: THREE.Vector3; color: string }> | null): void {
     if (!guides || guides.length === 0) {
       this.inferenceGuideLines.visible = false;
+      this.requestRender();
       return;
     }
     const old = this.inferenceGuideLines.geometry;
@@ -867,6 +917,7 @@ export class View {
     this.inferenceGuideLines.computeLineDistances();
     this.inferenceGuideLines.visible = true;
     old.dispose();
+    this.requestRender();
   }
 
   /** Highlighted dots and rings for active inference anchors in world space. */
@@ -881,6 +932,7 @@ export class View {
       this.inferenceAnchorDots.visible = false;
       this.inferenceAnchorRings.visible = false;
       if (old !== geometry) old.dispose();
+      this.requestRender();
       return;
     }
     const positions = new Float32Array(list.length * 3);
@@ -895,6 +947,7 @@ export class View {
     this.inferenceAnchorDots.visible = true;
     this.inferenceAnchorRings.visible = true;
     if (old !== geometry) old.dispose();
+    this.requestRender();
   }
 
   /** Translucent preview of a whole model state (used by Push/Pull). */
@@ -919,21 +972,25 @@ export class View {
   /** Show or hide the view-only 6 ft scale figure. */
   setScaleFigureVisible(visible: boolean): void {
     this.scaleFigure.visible = visible;
+    this.requestRender();
   }
 
   /** Move the scale figure so its feet stand at a world-space point. */
   setScaleFigurePosition(position: THREE.Vector3): void {
     this.scaleFigure.position.copy(position);
+    this.requestRender();
   }
 
   /** Show the orange pivot marker at a point in active-context local space. */
   setPivot(point: THREE.Vector3 | null): void {
     if (!point) {
       this.pivotMarker.visible = false;
+      this.requestRender();
       return;
     }
     this.pivotMarker.position.copy(point).applyMatrix4(this.activeTransform);
     this.pivotMarker.visible = true;
+    this.requestRender();
   }
 
   /** Preview line segments in active-context local space: x1,y1,z1,x2,y2,z2... */
@@ -953,6 +1010,7 @@ export class View {
       this.texturePreviewMaterial.map = null;
       this.texturePreviewMaterial.needsUpdate = true;
     }
+    this.requestRender();
   }
 
   /** Ghosted texture on one face with an explicit UV transform (active-local space). */
@@ -995,6 +1053,7 @@ export class View {
     this.texturePreviewMaterial.color.set(entry.tint ?? '#ffffff');
     const opacity = Math.max(0.25, 0.62 * (entry.opacity ?? 1));
     this.texturePreviewMaterial.opacity = Math.min(1, opacity);
+    this.requestRender();
   }
 
   /** Draggable texture handles in active-local space, with a color for each point. */
@@ -1006,6 +1065,7 @@ export class View {
       this.textureHandleDots.geometry = geometry;
       this.textureHandleDots.visible = false;
       if (old !== geometry) old.dispose();
+      this.requestRender();
       return;
     }
     const positions = new Float32Array(handles.length * 3);
@@ -1027,6 +1087,7 @@ export class View {
     this.textureHandleDots.geometry = geometry;
     this.textureHandleDots.visible = true;
     if (old !== geometry) old.dispose();
+    this.requestRender();
   }
 
   /** Remove the ghosted texture overlay, tile outline and handles. */
@@ -1068,5 +1129,6 @@ export class View {
     this.renderer.setSize(w, h);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    this.requestRender();
   }
 }

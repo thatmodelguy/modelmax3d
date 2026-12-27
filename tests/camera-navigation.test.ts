@@ -6,6 +6,7 @@ import {
   MIN_CAMERA_DISTANCE,
   MIN_ZOOM_SPEED,
   bindCameraNavigation,
+  cameraNearForDistance,
   zoomStepForDistance,
   type CameraControls,
 } from '../src/view/cameraNavigation';
@@ -490,6 +491,16 @@ describe('Camera middle-drag orbit', () => {
     canvas.dispatch('pointermove', pointerEvent({ pointerId: 3, clientX: CENTER_X + 100 }));
 
     expect(camera.position.equals(before)).toBe(false);
+  });
+
+  it('grows the near clip with camera distance to keep depth precision', () => {
+    expect(cameraNearForDistance(0)).toBe(MIN_CAMERA_DISTANCE);
+    expect(cameraNearForDistance(1)).toBe(MIN_CAMERA_DISTANCE);
+    expect(cameraNearForDistance(100)).toBeCloseTo(1, 6);
+    expect(cameraNearForDistance(5000)).toBeCloseTo(50, 6);
+    expect(cameraNearForDistance(20000)).toBeCloseTo(200, 6);
+    // A far target still keeps far/near well under the old 400,000:1 ratio.
+    expect(20000 / cameraNearForDistance(10000)).toBeLessThan(5000);
   });
 
   it('keeps at least the minimum camera distance to the target', () => {

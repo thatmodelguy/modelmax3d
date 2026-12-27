@@ -9,7 +9,10 @@
     <div id="app">
       <div id="viewport"></div>
 
-      <div id="brand">Model Max 3-D</div>
+      <div id="brand">
+        <img class="brand-logo" src="./logo.png" alt="" width="26" height="26" draggable="false" />
+        <span class="brand-name">Model Max <span class="brand-suffix">3-D</span></span>
+      </div>
 
       <nav id="toolButtons" aria-label="Tools">
         <button type="button" data-tool="select" data-tooltip="Select (Space)" aria-label="Select (Space)">
@@ -225,6 +228,7 @@
           <label class="tool-field" title="Axis of rotation">
             Axis
             <select id="rotateAxis" aria-label="Rotation axis">
+              <option value="auto">Auto (face or view)</option>
               <option value="z">Z (up)</option>
               <option value="x">X</option>
               <option value="y">Y</option>

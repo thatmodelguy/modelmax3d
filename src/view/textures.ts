@@ -105,6 +105,8 @@ function clampOpacity(value: number | undefined): number {
 /** Loaded textures, colors, and their materials, keyed by palette id. */
 export class TexturePalette {
   readonly entries = new Map<string, PaletteEntry>();
+  /** Called when a texture image finishes loading, so the view can redraw. */
+  onTextureLoad: (() => void) | null = null;
   private readonly loader = new THREE.TextureLoader();
   private maxAnisotropy = 1;
 
@@ -269,7 +271,7 @@ export class TexturePalette {
   }
 
   private load(url: string, srgb = false): THREE.Texture {
-    const texture = this.loader.load(url);
+    const texture = this.loader.load(url, () => this.onTextureLoad?.());
     texture.wrapS = THREE.RepeatWrapping;
     texture.wrapT = THREE.RepeatWrapping;
     texture.anisotropy = this.maxAnisotropy;

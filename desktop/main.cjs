@@ -8,6 +8,8 @@ const { confirmCloseWithUnsavedChanges } = require('./closeGuard.cjs');
 const {
   openProjectFile,
   openProjectPath,
+  openSkpFile,
+  openImageFile,
   saveProjectFile,
   saveExportFiles,
   createProjectSaveController,
@@ -51,6 +53,10 @@ function registerIpc() {
   );
 
   ipcMain.handle(channels.openProjectPath, (_event, filePath) => openProjectPath(fs, filePath));
+
+  ipcMain.handle(channels.openSkp, (event) => openSkpFile(senderWindow(event), dialog, fs));
+
+  ipcMain.handle(channels.openImage, (event) => openImageFile(senderWindow(event), dialog, fs));
 
   ipcMain.handle(channels.saveProject, (event, request) =>
     saveProjectFile(senderWindow(event), dialog, fs, request),
@@ -160,6 +166,7 @@ function createWindow() {
     minWidth: 900,
     minHeight: 600,
     title: 'Model Max 3-D',
+    icon: app.isPackaged ? undefined : path.join(__dirname, '..', 'build', 'icon.ico'),
     show: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),

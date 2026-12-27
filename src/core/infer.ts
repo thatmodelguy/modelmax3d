@@ -270,6 +270,39 @@ function makeCandidateScorer(
   };
 }
 
+/** Fast conservative test: could any point in a bounding sphere score within the cursor radius? */
+function makeBoundsTester(
+  ray: Ray,
+  camera: PerspectiveCamera,
+  vp: Viewport,
+  hitT: number | null,
+) {
+  const p = camera.projectionMatrix.elements;
+  const pxScale = p[0] !== 0 ? 2 / Math.abs(vp.width * p[0]) : Infinity;
+  const pyScale = p[5] !== 0 ? 2 / Math.abs(vp.height * p[5]) : Infinity;
+  const coneScale = Math.max(pxScale, pyScale) * 1.5;
+  const rox = ray.origin.x;
+  const roy = ray.origin.y;
+  const roz = ray.origin.z;
+  const rdx = ray.direction.x;
+  const rdy = ray.direction.y;
+  const rdz = ray.direction.z;
+  const tolerance = hitT !== null ? occlusionTolerance(hitT) : 0;
+  return (cx: number, cy: number, cz: number, radius: number, screenRadius: number): boolean => {
+    const ox = cx - rox;
+    const oy = cy - roy;
+    const oz = cz - roz;
+    const t = ox * rdx + oy * rdy + oz * rdz;
+    if (t + radius <= 0) return false;
+    if (hitT !== null && t - radius > hitT + tolerance) return false;
+    const perpSq = ox * ox + oy * oy + oz * oz - t * t;
+    if (perpSq <= 0) return true;
+    const maxT = Math.max(0, t + radius);
+    const limit = maxT * coneScale * (screenRadius + 2) + radius;
+    return perpSq <= limit * limit;
+  };
+}
+
 function closestLineToRayScalar(
   ox: number,
   oy: number,
@@ -318,6 +351,7 @@ export function pointSnap(
   const edgeExcluded = (e: EdgeRec): boolean =>
     excludeFaces !== undefined && e.faces.some((fid) => excludeFaces.has(fid));
   const scoreAt = makeCandidateScorer(ray, camera, vp, clientX, clientY, hitT);
+  const mayScore = makeBoundsTester(ray, camera, vp, hitT);
   let bestScore = Infinity;
   let best: PointCandidate | null = null;
   const consider = (
@@ -384,7 +418,16 @@ export function pointSnap(
   }
   for (const fi of index.faces.values()) {
     if (excludeFaces?.has(fi.face.id)) continue;
-    consider(fi.centroid.x, fi.centroid.y, fi.centroid.z, 'center', SNAP_LABELS.center, 13, 2);
+    let center = fi.peekCentroid?.();
+    if (!center) {
+      const cx = (fi.minX + fi.maxX) * 0.5;
+      const cy = (fi.minY + fi.maxY) * 0.5;
+      const cz = (fi.minZ + fi.maxZ) * 0.5;
+      const radius = Math.hypot(fi.maxX - fi.minX, fi.maxY - fi.minY, fi.maxZ - fi.minZ) * 0.5;
+      if (!mayScore(cx, cy, cz, radius, 13)) continue;
+      center = fi.centroid;
+    }
+    consider(center.x, center.y, center.z, 'center', SNAP_LABELS.center, 13, 2);
   }
   return best;
 }
@@ -404,6 +447,7 @@ export function edgeSnap(
   plane?: { origin: Vector3; normal: Vector3 },
 ): { point: Vector3; edge: EdgeRec } | null {
   const scoreAt = makeCandidateScorer(ray, camera, vp, clientX, clientY, hitT);
+  const mayScore = makeBoundsTester(ray, camera, vp, hitT);
   let bestDist = 8;
   let best: { point: Vector3; edge: EdgeRec } | null = null;
   for (const e of index.edgeList) {
@@ -419,6 +463,7 @@ export function edgeSnap(
     const dz = bv.z - az;
     const len = Math.hypot(dx, dy, dz);
     if (len < 1e-9) continue;
+    if (!mayScore((ax + bv.x) * 0.5, (ay + bv.y) * 0.5, (az + bv.z) * 0.5, len * 0.5, 8)) continue;
     const dirx = dx / len;
     const diry = dy / len;
     const dirz = dz / len;

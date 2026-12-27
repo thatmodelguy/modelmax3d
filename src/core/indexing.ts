@@ -27,6 +27,8 @@ export interface FaceInfo {
   maxX: number;
   maxY: number;
   maxZ: number;
+  /** Cached centre, or undefined when the centre has not been built yet. */
+  peekCentroid?(): Vector3 | undefined;
 }
 
 export interface Tri {
@@ -291,6 +293,10 @@ class IndexedFace implements FaceInfo {
     if (!this.cachedCentroid) {
       this.cachedCentroid = loopsCentroid(this.loops2D, this.frame, this.convex);
     }
+    return this.cachedCentroid;
+  }
+
+  peekCentroid(): Vector3 | undefined {
     return this.cachedCentroid;
   }
 }
@@ -688,6 +694,16 @@ export function clipSegmentToFace(fi: FaceInfo, start: Vector3, target: Vector3)
 }
 
 export function pointOnFace(fi: FaceInfo, p: Vector3, tol = 0.01): boolean {
+  if (
+    p.x < fi.minX - tol ||
+    p.x > fi.maxX + tol ||
+    p.y < fi.minY - tol ||
+    p.y > fi.maxY + tol ||
+    p.z < fi.minZ - tol ||
+    p.z > fi.maxZ + tol
+  ) {
+    return false;
+  }
   const d = p.clone().sub(fi.frame.origin).dot(fi.frame.normal);
   if (Math.abs(d) > tol) return false;
   const p2 = to2D(fi.frame, p);
@@ -718,9 +734,11 @@ export function faceForPoint(index: ModelIndex, p: Vector3, preferredFaceId: num
   let best: number | null = null;
   let bestArea = Infinity;
   for (const fi of index.faces.values()) {
-    if (fi.area < bestArea && pointOnFace(fi, p)) {
+    if (!pointOnFace(fi, p)) continue;
+    const area = fi.area;
+    if (area < bestArea) {
       best = fi.face.id;
-      bestArea = fi.area;
+      bestArea = area;
     }
   }
   return best;

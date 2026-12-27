@@ -18,6 +18,16 @@ export interface DesktopSaveRequest {
 export interface DesktopSaveResult {
   path: string;
 }
+
+export interface DesktopSkpFile {
+  name: string;
+  data: Uint8Array;
+}
+
+export interface DesktopImageFile {
+  name: string;
+  data: Uint8Array;
+}
 export interface DesktopProjectSaveStartRequest {
   suggestedName: string;
   existingPath: string | null;
@@ -76,6 +86,10 @@ export interface DesktopTexture {
 export interface DesktopBridge {
   openProject(): Promise<DesktopOpenResult | null>;
   openProjectPath(filePath: string): Promise<DesktopOpenResult | null>;
+  /** Native SketchUp model picker. Optional: old preloads do not have it. */
+  openSkpFile?(): Promise<DesktopSkpFile | null>;
+  /** Native image picker. Optional: old preloads do not have it. */
+  openImageFile?(): Promise<DesktopImageFile | null>;
   saveProject(request: DesktopSaveRequest): Promise<DesktopSaveResult | null>;
   /** Start a streamed project save. Optional: old preloads do not have it. */
   saveProjectBegin?(request: DesktopProjectSaveStartRequest): Promise<DesktopProjectSaveStartResult | null>;

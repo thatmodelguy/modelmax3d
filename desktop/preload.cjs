@@ -5,6 +5,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 const channels = {
   openProject: 'modelmax:open-project',
   openProjectPath: 'modelmax:open-project-path',
+  openSkp: 'modelmax:open-skp',
+  openImage: 'modelmax:open-image',
   saveProject: 'modelmax:save-project',
   saveProjectBegin: 'modelmax:save-project-begin',
   saveProjectWrite: 'modelmax:save-project-write',
@@ -50,6 +52,8 @@ const settings = readSettings();
 contextBridge.exposeInMainWorld('modelmaxDesktop', {
   openProject: () => invoke(channels.openProject),
   openProjectPath: (filePath) => invoke(channels.openProjectPath, filePath),
+  openSkpFile: () => invoke(channels.openSkp),
+  openImageFile: () => invoke(channels.openImage),
   saveProject: (request) => invoke(channels.saveProject, request),
   saveProjectBegin: (request) => invoke(channels.saveProjectBegin, request),
   saveProjectWrite: (id, chunk) => invoke(channels.saveProjectWrite, id, chunk),
