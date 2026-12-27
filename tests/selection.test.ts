@@ -7,6 +7,7 @@ import { addBox, addLooseEdge, drawSegmentsOnFace } from '../src/core/ops';
 import {
   clipPolygonToRect,
   clipSegmentToRect,
+  connectedEdgeSelection,
   makeVisibility,
   pickEdge,
   selectInRect,
@@ -249,6 +250,81 @@ describe('window and crossing selection', () => {
       expect(n.dot(V(0, 0, -1))).toBeLessThan(0.99);
       expect(n.dot(V(-1, 0, 0))).toBeLessThan(0.99);
     }
+  });
+});
+
+describe('connected edge selection', () => {
+  it('selects the full rim around a gap', () => {
+    const { m } = setup();
+    const top = faceIdByNormal(m, V(0, 0, 1));
+    m.removeFace(top);
+    m.prune();
+    const index = new ModelIndex(m);
+    const rim: [number, number][] = [
+      edgePair(m, [0, 0, 48], [24, 0, 48]),
+      edgePair(m, [24, 0, 48], [24, 36, 48]),
+      edgePair(m, [24, 36, 48], [0, 36, 48]),
+      edgePair(m, [0, 36, 48], [0, 0, 48]),
+    ];
+    expect(sortedPairs(connectedEdgeSelection(index, rim[0]))).toEqual(sortedPairs(rim));
+  });
+
+  it('selects the outline of a connected flat face section', () => {
+    const m = new Model();
+    const v00 = m.addVertex(V(0, 0, 0));
+    const v10 = m.addVertex(V(12, 0, 0));
+    const v20 = m.addVertex(V(24, 0, 0));
+    const v01 = m.addVertex(V(0, 12, 0));
+    const v11 = m.addVertex(V(12, 12, 0));
+    const v21 = m.addVertex(V(24, 12, 0));
+    m.addFace([[v00, v10, v11, v01]]);
+    m.addFace([[v10, v20, v21, v11]]);
+    m.prune();
+    const index = new ModelIndex(m);
+    const shared: [number, number] = [Math.min(v10, v11), Math.max(v10, v11)];
+    const camera = new PerspectiveCamera(50, 800 / 600, 0.1, 10000);
+    camera.position.set(12, -20, 100);
+    camera.lookAt(12, 6, 0);
+    camera.updateMatrixWorld();
+    const sel = connectedEdgeSelection(index, shared, camera);
+    expect(sel).toHaveLength(6);
+    expect(sortedPairs(sel)).not.toContain(sortedPairs([shared])[0]);
+  });
+
+  it('uses the face side toward the camera on an edge shared by two faces', () => {
+    const { m, index } = setup();
+    const topFront = edgePair(m, [0, 0, 48], [24, 0, 48]);
+    const camera = new PerspectiveCamera(50, 800 / 600, 0.1, 10000);
+    camera.position.set(12, 0, 300);
+    camera.lookAt(12, 0, 0);
+    camera.updateMatrixWorld();
+    const topRim = [
+      edgePair(m, [0, 0, 48], [24, 0, 48]),
+      edgePair(m, [24, 0, 48], [24, 36, 48]),
+      edgePair(m, [24, 36, 48], [0, 36, 48]),
+      edgePair(m, [0, 36, 48], [0, 0, 48]),
+    ];
+    expect(sortedPairs(connectedEdgeSelection(index, topFront, camera))).toEqual(sortedPairs(topRim));
+  });
+
+  it('follows a loose chain and stops at a branch', () => {
+    const m = new Model();
+    const a = m.addVertex(V(0, 0, 0));
+    const b = m.addVertex(V(24, 0, 0));
+    const c = m.addVertex(V(48, 0, 0));
+    const d = m.addVertex(V(72, 0, 0));
+    addLooseEdge(m, a, b);
+    addLooseEdge(m, b, c);
+    addLooseEdge(m, c, d);
+    expect(sortedPairs(connectedEdgeSelection(new ModelIndex(m), [a, b]))).toEqual(
+      sortedPairs([[a, b], [b, c], [c, d]]),
+    );
+
+    const e = m.addVertex(V(48, 24, 0));
+    addLooseEdge(m, c, e);
+    expect(sortedPairs(connectedEdgeSelection(new ModelIndex(m), [a, b]))).toEqual(
+      sortedPairs([[a, b], [b, c]]),
+    );
   });
 });
 

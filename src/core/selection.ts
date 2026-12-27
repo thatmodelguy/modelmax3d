@@ -1,6 +1,6 @@
 import { Matrix4, PerspectiveCamera, Ray, Vector3 } from 'three';
 import { projectToScreen, rayFromClient, type Viewport } from './infer';
-import { ModelIndex, edgeHidden, raycastFaces } from './indexing';
+import { ModelIndex, edgeHidden, raycastFaces, type EdgeRec, type FaceInfo } from './indexing';
 import type { Model } from './model';
 import { boxCorners, type GroupNode } from './scene';
 
@@ -136,6 +136,145 @@ export function makeVisibility(index: ModelIndex, camera: PerspectiveCamera): (p
     const hit = raycastFaces(index, ray);
     return !hit || hit.t >= dist - Math.max(0.05, dist * 0.002);
   };
+}
+
+const boundaryAdjacencyCache = new WeakMap<ModelIndex, Map<number, EdgeRec[]>>();
+
+/** Boundary and loose edges grouped by vertex; cached for each model index. */
+function boundaryAdjacency(index: ModelIndex): Map<number, EdgeRec[]> {
+  const cached = boundaryAdjacencyCache.get(index);
+  if (cached) return cached;
+  const adjacent = new Map<number, EdgeRec[]>();
+  const add = (v: number, e: EdgeRec): void => {
+    let list = adjacent.get(v);
+    if (!list) {
+      list = [];
+      adjacent.set(v, list);
+    }
+    list.push(e);
+  };
+  for (const e of index.edgeList) {
+    if (edgeHidden(index, e) || e.faces.length > 1) continue;
+    add(e.a, e);
+    add(e.b, e);
+  }
+  boundaryAdjacencyCache.set(index, adjacent);
+  return adjacent;
+}
+
+/** Connected boundary edges through one edge; a branch or chain end stops the run. */
+function boundaryEdgeRun(index: ModelIndex, start: EdgeRec): EdgeRec[] {
+  const adjacent = boundaryAdjacency(index);
+  const picked = new Map<string, EdgeRec>();
+  picked.set(start.key, start);
+  const visited = new Set<number>();
+  const stack = [start.a, start.b];
+  while (stack.length > 0) {
+    const v = stack.pop()!;
+    if (visited.has(v)) continue;
+    visited.add(v);
+    const incident = adjacent.get(v) ?? [];
+    // Only a plain degree-2 vertex continues the run. Branch vertices stop it.
+    if (incident.length !== 2) continue;
+    for (const e of incident) {
+      picked.set(e.key, e);
+      const next = e.a === v ? e.b : e.a;
+      if (!visited.has(next)) stack.push(next);
+    }
+  }
+  return [...picked.values()];
+}
+
+/** Faces connected to start face that share its plane and normal direction. */
+function coplanarFacePatch(index: ModelIndex, start: FaceInfo): Set<number> {
+  const patch = new Set<number>([start.face.id]);
+  const queue = [start.face.id];
+  const normal = start.normal;
+  const originId = start.face.loops[0]?.[0];
+  const origin = originId !== undefined ? index.model.position(originId) : null;
+  if (!origin) return patch;
+  for (let qi = 0; qi < queue.length; qi++) {
+    const info = index.faces.get(queue[qi]);
+    if (!info) continue;
+    for (const loop of info.face.loops) {
+      for (let i = 0; i < loop.length; i++) {
+        const rec = index.edge(loop[i], loop[(i + 1) % loop.length]);
+        if (!rec) continue;
+        for (const nid of rec.faces) {
+          if (patch.has(nid)) continue;
+          const next = index.faces.get(nid);
+          if (!next) continue;
+          if (next.normal.dot(normal) < 1 - 1e-6) continue;
+          const otherId = next.face.loops[0]?.[0];
+          if (otherId === undefined) continue;
+          if (Math.abs(index.model.position(otherId).clone().sub(origin).dot(normal)) > 1e-3) continue;
+          patch.add(nid);
+          queue.push(nid);
+        }
+      }
+    }
+  }
+  return patch;
+}
+
+/** Outer and hole boundary edges of a coplanar face patch. */
+function patchOutline(index: ModelIndex, patch: Set<number>): [number, number][] {
+  const counts = new Map<string, { rec: EdgeRec; count: number }>();
+  for (const fid of patch) {
+    const info = index.faces.get(fid);
+    if (!info) continue;
+    for (const loop of info.face.loops) {
+      for (let i = 0; i < loop.length; i++) {
+        const rec = index.edge(loop[i], loop[(i + 1) % loop.length]);
+        if (!rec) continue;
+        const entry = counts.get(rec.key);
+        if (entry) entry.count++;
+        else counts.set(rec.key, { rec, count: 1 });
+      }
+    }
+  }
+  const outline: [number, number][] = [];
+  for (const { rec, count } of counts.values()) {
+    if (count === 1 && !edgeHidden(index, rec)) outline.push([rec.a, rec.b]);
+  }
+  return outline;
+}
+
+/**
+ * Full connected edge selection for Ctrl+click.
+ * Open boundaries (edges with zero or one face) return the connected rim run or
+ * loop, stopping at branches. An edge shared by two faces returns the outline of
+ * the connected coplanar face section on the side that faces the camera.
+ */
+export function connectedEdgeSelection(
+  index: ModelIndex,
+  edge: [number, number],
+  camera?: PerspectiveCamera,
+): [number, number][] {
+  const rec = index.edge(edge[0], edge[1]);
+  if (!rec || edgeHidden(index, rec)) return [edge];
+  const pair = (e: EdgeRec): [number, number] => [e.a, e.b];
+  if (rec.faces.length <= 1) return boundaryEdgeRun(index, rec).map(pair);
+
+  const incident = rec.faces
+    .map((id) => index.faces.get(id))
+    .filter((fi): fi is FaceInfo => !!fi);
+  if (incident.length === 0) return [pair(rec)];
+  let start = incident[0];
+  if (camera && incident.length > 1) {
+    const midpoint = index.model
+      .position(rec.a)
+      .clone()
+      .add(index.model.position(rec.b))
+      .multiplyScalar(0.5);
+    const toCamera = camera.getWorldPosition(new Vector3()).sub(midpoint);
+    for (const fi of incident) {
+      if (fi.normal.dot(toCamera) > start.normal.dot(toCamera)) start = fi;
+    }
+  }
+
+  const outline = patchOutline(index, coplanarFacePatch(index, start));
+  return outline.length > 0 ? outline : [pair(rec)];
 }
 
 /** Nearest visible edge to the cursor: any face boundary edge or loose edge. */

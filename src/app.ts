@@ -7,6 +7,7 @@ import {
   visibleBackFaceIds,
 } from './core/flip';
 import { History } from './core/history';
+import { FILL_ERROR_MESSAGES, fillFromEdges, type FillFailure } from './core/fill';
 import {
   base64ToBytes,
   parseProjectFile,
@@ -663,6 +664,7 @@ export class App {
   private readonly shadeSmoothBtn: HTMLButtonElement;
   private readonly shadeSmoothnessInput: HTMLInputElement;
   private readonly shadeSmoothnessValue: HTMLElement;
+  private readonly fillBtn: HTMLButtonElement;
   private readonly rotateOptionsEl: HTMLElement;
   private readonly rotateAxisInput: HTMLSelectElement;
   private readonly arrayOptionsEl: HTMLElement;
@@ -890,6 +892,7 @@ export class App {
     this.shadeSmoothBtn = document.getElementById('shadeSmoothBtn') as HTMLButtonElement;
     this.shadeSmoothnessInput = document.getElementById('shadeSmoothness') as HTMLInputElement;
     this.shadeSmoothnessValue = document.getElementById('shadeSmoothnessValue')!;
+    this.fillBtn = document.getElementById('fillBtn') as HTMLButtonElement;
     this.rotateOptionsEl = document.getElementById('rotateOptions')!;
     this.rotateAxisInput = document.getElementById('rotateAxis') as HTMLSelectElement;
     this.arrayOptionsEl = document.getElementById('arrayOptions')!;
@@ -1127,7 +1130,7 @@ export class App {
       if (this.inferenceToolActive() && !this.activeTool.isDragging?.()) {
         this.observeInferenceHover(this.inferBaseSnap(this.mouse.x, this.mouse.y));
       }
-      this.activeTool.onMove(this);
+      this.activeTool.onMove(this, e);
     });
     canvas.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
@@ -1492,6 +1495,10 @@ export class App {
     this.shadeSmoothBtn.addEventListener('click', () => {
       this.setFaceShading(true);
       this.shadeSmoothBtn.blur();
+    });
+    this.fillBtn.addEventListener('click', () => {
+      this.fillSelection();
+      this.fillBtn.blur();
     });
     this.shadeSmoothnessInput.addEventListener('input', () => {
       const value = this.shadeSmoothnessInput.valueAsNumber;
@@ -4642,6 +4649,36 @@ export class App {
     if (!changed) this.flash('No closed solids need repair.');
   }
 
+  /** Fill selected closed edge loops with flat faces in one undo step. */
+  fillSelection(): boolean {
+    if (this.scene.activeGroup.isLocked) {
+      this.flash('This group is locked. Unlock it in the Groups panel.');
+      return false;
+    }
+    const edges = this.selection.edges.map(([a, b]): [number, number] => [a, b]);
+    if (edges.length === 0) {
+      this.flash(FILL_ERROR_MESSAGES['no-edges']);
+      return false;
+    }
+    const viewDir = this.localCamera.getWorldDirection(new Vector3());
+    const newFaceIds: number[] = [];
+    let failure: FillFailure | null = null;
+    const changed = this.commit('Fill', (m) => {
+      const result = fillFromEdges(m, edges, viewDir);
+      if (result.error) {
+        failure = result.error;
+        return;
+      }
+      newFaceIds.push(...result.faceIds);
+    });
+    if (!changed) {
+      this.flash(FILL_ERROR_MESSAGES[failure ?? 'not-closed']);
+      return false;
+    }
+    if (newFaceIds.length > 0) this.setSelection({ faces: newFaceIds, edges: [] });
+    return true;
+  }
+
   /** True when the current selection of faces, edges, or child groups can be hidden. */
   hasHideSelection(): boolean {
     return (
@@ -6333,6 +6370,7 @@ export class App {
       : 100;
     this.shadeSmoothnessInput.value = String(smoothPct);
     this.shadeSmoothnessValue.textContent = `${smoothPct}%`;
+    this.fillBtn.disabled = this.selection.edges.length === 0;
     this.bevelAngleInput.disabled = this.bevelRound;
     this.bevelSegmentsField.classList.toggle('hidden', !this.bevelRound);
     const pointMode = this.pivotMode === 'point';
@@ -6542,6 +6580,11 @@ export class App {
       return;
     }
     if (this.activeTool.onKeyDown?.(this, e)) {
+      e.preventDefault();
+      return;
+    }
+    if (!e.shiftKey && key.toLowerCase() === 'd') {
+      if (!e.repeat) this.fillSelection();
       e.preventDefault();
       return;
     }

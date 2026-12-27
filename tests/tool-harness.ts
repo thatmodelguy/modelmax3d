@@ -148,6 +148,7 @@ export function makeToolHarness(model: Model, options: ToolHarnessOptions = {}) 
       setHoverEdge(_index: ModelIndex, edge: [number, number] | null) {
         state.hoverEdge = edge;
       },
+      setHoverEdges() {},
       setInferenceAnchors() {},
       setInferenceGuides() {},
     },

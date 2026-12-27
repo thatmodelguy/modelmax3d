@@ -10,7 +10,6 @@ import {
   edgeRenderData,
   selectedEdgePositions,
   themeEdgeRenderData,
-  selectedEdgeRenderData,
   transformTrianglesForRender,
   triNormals,
   triPositions,
@@ -183,7 +182,6 @@ describe('face shading', () => {
     };
     const edgeColor = edgeRenderData(index).colors;
     const dark = new Color(0x1f2937);
-    const selectedBlue = new Color(0x2563eb);
     expect(edgeColor[0]).toBeCloseTo(dark.r, 6);
     expect(edgeColor[1]).toBeCloseTo(dark.g, 6);
     expect(edgeColor[2]).toBeCloseTo(dark.b, 6);
@@ -201,14 +199,6 @@ describe('face shading', () => {
     expect(edgeFade(half, softEdge!)).toBeCloseTo(0.4, 5);
     expect(alphaOf(half, softEdge!.key)).toBeCloseTo(0.6, 5);
     expect(selectedEdgePositions(half, [[softEdge!.a, softEdge!.b]]).length).toBe(6);
-    const selHalf = selectedEdgeRenderData(half, [[softEdge!.a, softEdge!.b]]);
-    expect(selHalf.positions.length).toBe(6);
-    expect(selHalf.colors.length).toBe(8);
-    expect(selHalf.colors[0]).toBeCloseTo(selectedBlue.r, 6);
-    expect(selHalf.colors[1]).toBeCloseTo(selectedBlue.g, 6);
-    expect(selHalf.colors[2]).toBeCloseTo(selectedBlue.b, 6);
-    expect(selHalf.colors[3]).toBeCloseTo(0.6, 5);
-    expect(selHalf.colors[7]).toBeCloseTo(0.6, 5);
 
     for (const f of m.faces.values()) if (f.smooth) f.smoothness = 0;
     const flatLook = new ModelIndex(m);

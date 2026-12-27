@@ -1,13 +1,16 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
+import { LineSegments2 } from 'three/addons/lines/LineSegments2.js';
+import { LineSegmentsGeometry } from 'three/addons/lines/LineSegmentsGeometry.js';
 import { GRID_STEP, gridStep, type GridUnit } from '../core/infer';
 import { ModelIndex } from '../core/indexing';
 import { edgeKey } from '../core/model';
 import {
   edgePositions,
+  SELECTED_EDGE_COLOR,
   selectedEdgePositions,
-  selectedEdgeRenderData,
   themeEdgeRenderData,
   transformTrianglesForRender,
   triNormals,
@@ -60,6 +63,30 @@ function lineSegments(material: THREE.Material): THREE.LineSegments {
   return obj;
 }
 
+/** Screen-space thick line object for hover and selection highlights. */
+function thickLineSegments(material: LineMaterial): LineSegments2 {
+  const obj = new LineSegments2(new LineSegmentsGeometry(), material);
+  obj.frustumCulled = false;
+  obj.visible = false;
+  return obj;
+}
+
+function highlightMaterial(
+  color: number,
+  linewidth: number,
+  width: number,
+  height: number,
+): LineMaterial {
+  return new LineMaterial({
+    color: new THREE.Color(color),
+    linewidth,
+    resolution: new THREE.Vector2(width, height),
+    transparent: true,
+    depthTest: true,
+    depthWrite: false,
+  });
+}
+
 function meshWith(material: THREE.Material, renderOrder = 0): THREE.Mesh {
   const obj = new THREE.Mesh(emptyGeometry(), material);
   obj.frustumCulled = false;
@@ -70,6 +97,13 @@ function meshWith(material: THREE.Material, renderOrder = 0): THREE.Mesh {
 const SELECTION_FACE_OPACITY = 0.42;
 /** Faint tint while a shading drag previews the face shading. */
 const SELECTION_PREVIEW_OPACITY = 0.1;
+const HIGHLIGHT_OUTLINE_COLOR = 0x06142e;
+const HOVER_EDGE_COLOR = 0x5ee7ff;
+/** Widths are in CSS pixels, with a dark outline around a bright blue core. */
+const HOVER_EDGE_OUTLINE_WIDTH = 8;
+const HOVER_EDGE_WIDTH = 4.5;
+const SELECTED_EDGE_OUTLINE_WIDTH = 10;
+const SELECTED_EDGE_WIDTH = 6;
 
 /** Three.js scene, camera, guides and all model / overlay meshes. */
 function circleTexture(): THREE.Texture | null {
@@ -121,10 +155,13 @@ export class View {
   private texturedMeshes: Array<{ front: THREE.Mesh; back: THREE.Mesh | null; geometry: THREE.BufferGeometry }> = [];
   private readonly solidLines: THREE.LineSegments;
   private readonly hoverMesh: THREE.Mesh;
-  private readonly hoverEdgeLines: THREE.LineSegments;
+  private readonly hoverEdgeOutline: LineSegments2;
+  private readonly hoverEdgeLines: LineSegments2;
   private readonly selectionMesh: THREE.Mesh;
   private readonly selectionFaceMaterial: THREE.MeshLambertMaterial;
-  private readonly selectionLines: THREE.LineSegments;
+  private readonly selectionOutline: LineSegments2;
+  private readonly selectionLines: LineSegments2;
+  private readonly thickLineMaterials: LineMaterial[] = [];
   private readonly ghostMesh: THREE.Mesh;
   private readonly ghostLines: THREE.LineSegments;
   private readonly previewLines: THREE.LineSegments;
@@ -325,8 +362,14 @@ export class View {
       }),
       2,
     );
-    this.hoverEdgeLines = lineSegments(new THREE.LineBasicMaterial({ color: 0x38bdf8 }));
-    this.hoverEdgeLines.renderOrder = 2;
+    this.hoverEdgeOutline = thickLineSegments(
+      highlightMaterial(HIGHLIGHT_OUTLINE_COLOR, HOVER_EDGE_OUTLINE_WIDTH, width, height),
+    );
+    this.hoverEdgeLines = thickLineSegments(
+      highlightMaterial(HOVER_EDGE_COLOR, HOVER_EDGE_WIDTH, width, height),
+    );
+    this.hoverEdgeOutline.renderOrder = 3;
+    this.hoverEdgeLines.renderOrder = 4;
     // Lit with face normals so smooth shading stays visible under the selection tint.
     this.selectionFaceMaterial = new THREE.MeshLambertMaterial({
       color: 0x3b82f6,
@@ -339,11 +382,29 @@ export class View {
       polygonOffsetUnits: -1,
     });
     this.selectionMesh = meshWith(this.selectionFaceMaterial, 2);
-    this.selectionLines = lineSegments(
-      new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false }),
+    this.selectionOutline = thickLineSegments(
+      highlightMaterial(HIGHLIGHT_OUTLINE_COLOR, SELECTED_EDGE_OUTLINE_WIDTH, width, height),
     );
-    this.selectionLines.renderOrder = 1;
-    this.scene.add(this.hoverMesh, this.hoverEdgeLines, this.selectionMesh, this.selectionLines);
+    this.selectionLines = thickLineSegments(
+      highlightMaterial(SELECTED_EDGE_COLOR, SELECTED_EDGE_WIDTH, width, height),
+    );
+    // Draw selected edges above the translucent face tint and keep hidden edges hidden.
+    this.selectionOutline.renderOrder = 5;
+    this.selectionLines.renderOrder = 6;
+    this.thickLineMaterials.push(
+      this.hoverEdgeOutline.material as LineMaterial,
+      this.hoverEdgeLines.material as LineMaterial,
+      this.selectionOutline.material as LineMaterial,
+      this.selectionLines.material as LineMaterial,
+    );
+    this.scene.add(
+      this.hoverMesh,
+      this.hoverEdgeOutline,
+      this.hoverEdgeLines,
+      this.selectionMesh,
+      this.selectionOutline,
+      this.selectionLines,
+    );
 
     this.ghostMesh = meshWith(
       new THREE.MeshLambertMaterial({
@@ -631,6 +692,28 @@ export class View {
     this.requestRender();
   }
 
+  /** Thick highlight core and its dark contrast outline share one geometry. */
+  private setThickLinePair(
+    core: LineSegments2,
+    outline: LineSegments2,
+    positions: Float32Array | null,
+  ): void {
+    if (!positions || positions.length === 0) {
+      core.visible = false;
+      outline.visible = false;
+      this.requestRender();
+      return;
+    }
+    const g = new LineSegmentsGeometry();
+    g.setPositions(positions);
+    core.geometry.dispose();
+    core.geometry = g;
+    outline.geometry = g;
+    core.visible = true;
+    outline.visible = true;
+    this.requestRender();
+  }
+
   private setTriPositions(
     obj: THREE.Mesh,
     positions: Float32Array | null,
@@ -821,9 +904,9 @@ export class View {
     this.hoverFaceId = null;
     this.setTriPositions(this.hoverMesh, null);
     this.hoverEdgeKey = null;
-    this.setLinePositions(this.hoverEdgeLines, null);
+    this.setThickLinePair(this.hoverEdgeLines, this.hoverEdgeOutline, null);
     this.setTriPositions(this.selectionMesh, null);
-    this.setLinePositions(this.selectionLines, null);
+    this.setThickLinePair(this.selectionLines, this.selectionOutline, null);
     this.requestRender();
   }
 
@@ -847,12 +930,19 @@ export class View {
 
   /** Highlight the edge that a click will select. */
   setHoverEdge(index: ModelIndex, edge: [number, number] | null): void {
-    const key = edge ? edgeKey(edge[0], edge[1]) : null;
+    this.setHoverEdges(index, edge ? [edge] : null);
+  }
+
+  /** Highlight one or more edges, used by the connected-edge hover preview. */
+  setHoverEdges(index: ModelIndex, edges: [number, number][] | null): void {
+    const list = edges && edges.length > 0 ? edges : null;
+    const key = list ? list.map(([a, b]) => edgeKey(a, b)).sort().join('|') : null;
     if (key === this.hoverEdgeKey) return;
     this.hoverEdgeKey = key;
-    const pos = edge ? selectedEdgePositions(index, [edge]) : null;
-    this.setLinePositions(
+    const pos = list ? selectedEdgePositions(index, list) : null;
+    this.setThickLinePair(
       this.hoverEdgeLines,
+      this.hoverEdgeOutline,
       pos ? this.transformPositions(pos, this.activeTransform) : null,
     );
   }
@@ -869,11 +959,11 @@ export class View {
       selectedTris ? selectedTris.positions : null,
       selectedTris ? selectedTris.normals : null,
     );
-    const selEdges = selection.edges.length > 0 ? selectedEdgeRenderData(index, selection.edges) : null;
-    this.setLinePositions(
+    const selEdges = selection.edges.length > 0 ? selectedEdgePositions(index, selection.edges) : null;
+    this.setThickLinePair(
       this.selectionLines,
-      selEdges ? this.transformPositions(selEdges.positions, this.activeTransform) : null,
-      selEdges?.colors ?? null,
+      this.selectionOutline,
+      selEdges ? this.transformPositions(selEdges, this.activeTransform) : null,
     );
   }
 
@@ -1123,10 +1213,16 @@ export class View {
     this.setLinePositions(this.previewOutline, new Float32Array(outline));
   }
 
+  /** Keep screen-space line widths correct after the window size changes. */
+  private setHighlightResolution(width: number, height: number): void {
+    for (const material of this.thickLineMaterials) material.resolution.set(width, height);
+  }
+
   resize(): void {
     const w = window.innerWidth;
     const h = window.innerHeight;
     this.renderer.setSize(w, h);
+    this.setHighlightResolution(w, h);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.requestRender();

@@ -28,6 +28,8 @@ function makeMockApp() {
     model,
     index: new ModelIndex(model),
     selection: emptySelection() as SelectionView,
+    hoverEdge: null as [number, number] | null,
+    hoverEdges: [] as [number, number][],
   };
   const app = {
     get model() {
@@ -39,7 +41,14 @@ function makeMockApp() {
     view: {
       camera,
       setHoverFace() {},
-      setHoverEdge() {},
+      setHoverEdge(_index: ModelIndex, edge: [number, number] | null) {
+        state.hoverEdge = edge;
+        state.hoverEdges = edge ? [edge] : [];
+      },
+      setHoverEdges(_index: ModelIndex, edges: [number, number][] | null) {
+        state.hoverEdge = null;
+        state.hoverEdges = edges ? edges.map(([a, b]) => [a, b] as [number, number]) : [];
+      },
     },
     get vp() {
       return vp;
@@ -135,6 +144,7 @@ function makeGroupBoxMockApp() {
       camera,
       setHoverFace() {},
       setHoverEdge() {},
+      setHoverEdges() {},
     },
     get vp() {
       return vp;
@@ -216,11 +226,13 @@ function click(
   setCursor: (world: Vector3) => void,
   world: Vector3,
   shift = false,
+  ctrl = false,
 ): void {
   setCursor(world);
-  tool.onMove(app);
-  tool.onPointerDown(app);
-  tool.onPointerUp(app, { shiftKey: shift } as PointerEvent);
+  const event = { shiftKey: shift, ctrlKey: ctrl, metaKey: false } as PointerEvent;
+  tool.onMove(app, event);
+  tool.onPointerDown(app, event);
+  tool.onPointerUp(app, event);
 }
 
 describe('Select tool multi-select', () => {
@@ -366,5 +378,69 @@ describe('Select tool multi-select', () => {
     expect(state.selectedGroupId).toBe(grouped.id);
     expect(state.selection.faces).toHaveLength(0);
     expect(state.selection.edges).toHaveLength(0);
+  });
+});
+
+describe('Select tool connected edge clicks', () => {
+  const removeTopFace = (state: { model: Model; index: ModelIndex }): void => {
+    const top = [...state.model.faces.values()].find(
+      (face) => state.model.faceNormal(face).z > 0.99,
+    );
+    if (!top) throw new Error('top face not found');
+    state.model.removeFace(top.id);
+    state.model.prune();
+    state.index = new ModelIndex(state.model);
+  };
+
+  it('Ctrl-click selects the full gap boundary and clears faces', () => {
+    const { app, state, setCursor } = makeMockApp();
+    removeTopFace(state);
+    const tool = new SelectTool();
+    tool.activate();
+
+    click(tool, app, setCursor, V(12, 0, 24));
+    expect(state.selection.faces).toHaveLength(1);
+
+    click(tool, app, setCursor, V(12, 0, 48), false, true);
+    expect(state.selection.faces).toHaveLength(0);
+    expect(state.selection.edges).toHaveLength(4);
+    for (const [a, b] of state.selection.edges) {
+      expect(state.model.position(a).z).toBeCloseTo(48);
+      expect(state.model.position(b).z).toBeCloseTo(48);
+    }
+  });
+
+  it('Ctrl+Shift-click adds the loop to the current selection', () => {
+    const { app, state, setCursor } = makeMockApp();
+    removeTopFace(state);
+    const tool = new SelectTool();
+    tool.activate();
+
+    click(tool, app, setCursor, V(12, 0, 24));
+    expect(state.selection.faces).toHaveLength(1);
+
+    click(tool, app, setCursor, V(12, 0, 48), true, true);
+    expect(state.selection.faces).toHaveLength(1);
+    expect(state.selection.edges).toHaveLength(4);
+  });
+
+  it('shows the full loop in the hover preview while Ctrl is held', () => {
+    const { app, state, setCursor } = makeMockApp();
+    removeTopFace(state);
+    const tool = new SelectTool();
+    tool.activate();
+
+    setCursor(V(12, 0, 48));
+    expect(tool.onKeyDown(app, { key: 'Control', repeat: false } as KeyboardEvent)).toBe(false);
+    expect(state.hoverEdges).toHaveLength(4);
+
+    tool.onKeyUp(app, { key: 'Control' } as KeyboardEvent);
+    expect(state.hoverEdges).toHaveLength(1);
+
+    setCursor(V(12, 0, 48));
+    tool.onMove(app, { ctrlKey: true, metaKey: false } as PointerEvent);
+    expect(state.hoverEdges).toHaveLength(4);
+    tool.onMove(app, { ctrlKey: false, metaKey: false } as PointerEvent);
+    expect(state.hoverEdges).toHaveLength(1);
   });
 });

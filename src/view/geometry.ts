@@ -8,7 +8,9 @@ export { remapFaceUvTransform, triCornerUVs, triNormals } from '../core/meshGeom
 /** Edge colors in the renderer's linear working color space. */
 const EDGE_COLOR = new Color(0x1f2937);
 const DARK_LOOSE_EDGE_COLOR = new Color(0xe2e8f0);
-const SELECT_EDGE_COLOR = new Color(0x2563eb);
+/** Bright blue for selected edges; shared with the thick highlight lines. */
+export const SELECTED_EDGE_COLOR = 0x00a8ff;
+const SELECT_EDGE_COLOR = new Color(SELECTED_EDGE_COLOR);
 
 /**
  * Transform triangle positions and normals for rendering. A mirror transform
@@ -230,17 +232,7 @@ export function edgePositions(index: ModelIndex): Float32Array {
   return buildEdgeLines(index, { color: EDGE_COLOR }).positions;
 }
 
-/** Blue highlight data for selected edges; soft edges fade out with the model edges. */
-export function selectedEdgeRenderData(index: ModelIndex, edges: [number, number][]): EdgeLineData {
-  return buildEdgeLines(index, {
-    keys: edgeKeySet(edges),
-    color: SELECT_EDGE_COLOR,
-    skipHidden: true,
-    fade: true,
-  });
-}
-
-/** Plain segment endpoints for hovered edges. */
+/** Segment endpoints for highlighted edges; soft edges stay hidden. */
 export function selectedEdgePositions(index: ModelIndex, edges: [number, number][]): Float32Array {
   return buildEdgeLines(index, {
     keys: edgeKeySet(edges),

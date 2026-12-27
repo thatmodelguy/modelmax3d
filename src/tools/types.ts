@@ -11,7 +11,7 @@ export interface Tool {
   readonly hint: string;
   activate?(app: App): void;
   deactivate?(app: App): void;
-  onMove(app: App): void;
+  onMove(app: App, e?: PointerEvent): void;
   /** True while a drag is in progress, so hover inference can be skipped. */
   isDragging?(): boolean;
   onPointerDown(app: App, e: PointerEvent): void;

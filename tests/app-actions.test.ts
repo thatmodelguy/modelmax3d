@@ -293,6 +293,7 @@ function makeAppHarness(scene: Scene): AppHarness {
     setPreviewPolygon() {},
     setHoverFace() {},
     setHoverEdge() {},
+    setHoverEdges() {},
     setInferenceGuides() {},
     setInferenceAnchors() {},
     setSelectionPreview() {},
@@ -5039,5 +5040,133 @@ describe('Modal dialog keyboard guard', () => {
 
     expect(importDialog.classList.contains('hidden')).toBe(false);
     expect(focus).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Fill action', () => {
+  function sideGapScene(): { scene: Scene; edges: [number, number][] } {
+    const scene = new Scene();
+    addCubeMesh(scene.root.mesh, 10);
+    const model = scene.root.mesh;
+    const face = [...model.faces.values()].find(
+      (candidate) => model.faceNormal(candidate).dot(V(1, 0, 0)) > 0.99,
+    )!;
+    const loop = face.loops[0];
+    const edges = loop.map(
+      (id, i) => [id, loop[(i + 1) % loop.length]] as [number, number],
+    );
+    model.removeFace(face.id);
+    model.prune();
+    return { scene, edges };
+  }
+
+  it('fills selected edges with D, selects the new face, and undoes in one step', () => {
+    const { scene, edges } = sideGapScene();
+    const h = makeAppHarness(scene);
+    h.app.selection = { faces: [], edges };
+
+    expect(pressKey(h, 'd')).toBe(true);
+
+    expect(h.app.model.faces.size).toBe(6);
+    expect(h.app.selection.faces).toHaveLength(1);
+    expect(h.app.selection.edges).toEqual([]);
+    const filled = h.app.model.faces.get(h.app.selection.faces[0])!;
+    expect(h.app.model.faceNormal(filled).dot(V(1, 0, 0))).toBeCloseTo(1, 6);
+    expect(h.undoBtn.disabled).toBe(false);
+
+    h.app.undo();
+    expect(h.app.model.faces.size).toBe(5);
+    expect(h.undoBtn.disabled).toBe(true);
+  });
+
+  it('fills separate loops in the active group and undoes all new faces in one step', () => {
+    const scene = new Scene();
+    const group = scene.addGroup(scene.root, 'Inside');
+    const edges: [number, number][] = [];
+    for (const offset of [0, 20]) {
+      const ids = [
+        V(offset, 0, 0),
+        V(offset + 10, 0, 0),
+        V(offset + 10, 10, 0),
+        V(offset, 10, 0),
+      ].map((point) => group.mesh.addVertex(point));
+      for (let i = 0; i < ids.length; i++) {
+        const edge: [number, number] = [ids[i], ids[(i + 1) % ids.length]];
+        group.mesh.looseEdges.push(edge);
+        edges.push(edge);
+      }
+    }
+    const h = makeAppHarness(scene);
+    h.app.enterGroup(group.id);
+    h.app.selection = { faces: [], edges };
+
+    expect(pressKey(h, 'd')).toBe(true);
+
+    expect(h.app.model).toBe(h.app.scene.findGroup(group.id)!.mesh);
+    expect(h.app.scene.root.mesh.faces.size).toBe(0);
+    expect(h.app.model.faces.size).toBe(2);
+    expect(h.app.model.looseEdges).toEqual([]);
+    expect(h.app.selection.faces).toHaveLength(2);
+
+    h.app.undo();
+    expect(h.app.scene.root.mesh.faces.size).toBe(0);
+    const undone = h.app.scene.findGroup(group.id)!;
+    expect(undone.mesh.faces.size).toBe(0);
+    expect(undone.mesh.looseEdges).toHaveLength(8);
+  });
+
+  it('keeps the scene unchanged and shows a message when fill is invalid', () => {
+    const scene = new Scene();
+    addCubeMesh(scene.root.mesh, 10);
+    const model = scene.root.mesh;
+    const face = [...model.faces.values()].find(
+      (candidate) => model.faceNormal(candidate).dot(V(0, 0, 1)) > 0.99,
+    )!;
+    const loop = face.loops[0];
+    const openEdges = loop
+      .slice(0, 3)
+      .map((id, i) => [id, loop[(i + 1) % loop.length]] as [number, number]);
+    const h = makeAppHarness(scene);
+    h.app.selection = { faces: [], edges: openEdges };
+
+    expect(pressKey(h, 'd')).toBe(true);
+
+    expect(h.app.model.faces.size).toBe(6);
+    expect(h.app.selection.edges).toEqual(openEdges);
+    expect(h.hintEl.textContent).toContain('closed edge loops');
+  });
+
+  it('rejects filling over a hidden coplanar face', () => {
+    const scene = new Scene();
+    addCubeMesh(scene.root.mesh, 10);
+    const model = scene.root.mesh;
+    const top = [...model.faces.values()].find(
+      (candidate) => model.faceNormal(candidate).dot(V(0, 0, 1)) > 0.99,
+    )!;
+    const loop = top.loops[0];
+    const edges = loop.map(
+      (id, i) => [id, loop[(i + 1) % loop.length]] as [number, number],
+    );
+    scene.root.hiddenFaces.add(top.id);
+    const h = makeAppHarness(scene);
+    h.app.selection = { faces: [], edges };
+
+    expect(pressKey(h, 'd')).toBe(true);
+
+    expect(h.app.model.faces.size).toBe(6);
+    expect(h.app.selection.edges).toEqual(edges);
+    expect(h.hintEl.textContent).toContain('overlap an existing face');
+  });
+
+  it('does not fill in a locked group', () => {
+    const { scene, edges } = sideGapScene();
+    scene.root.isLocked = true;
+    const h = makeAppHarness(scene);
+    h.app.selection = { faces: [], edges };
+
+    expect(h.app.fillSelection()).toBe(false);
+
+    expect(h.app.model.faces.size).toBe(5);
+    expect(h.hintEl.textContent).toContain('locked');
   });
 });
