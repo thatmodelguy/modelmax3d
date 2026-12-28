@@ -142,6 +142,134 @@ function loopsCross(a: Pt[], b: Pt[]): boolean {
 }
 
 /**
+ * Inward offset for outlines where the plain vertex miter self-intersects or
+ * folds over (common on curved sides that meet at a sharp point). Each edge is
+ * shifted inward by the distance, then trimmed to the part that stays at least
+ * that far from every other edge. The valid pieces are joined along the loop
+ * and the small gaps at corners are bridged with straight joins.
+ */
+function trimmedInwardOffset(points: Pt[], distance: number): Pt[] | null {
+  const origArea = signedArea(points);
+  const orient = origArea > 0 ? 1 : -1;
+  const n = points.length;
+  const eps = Math.max(1e-7, distance * 1e-5);
+  const tol = Math.max(1e-5, distance * 1e-3);
+  const pieces: Array<{ start: Pt; end: Pt }> = [];
+
+  for (let i = 0; i < n; i++) {
+    const a = points[i];
+    const b = points[(i + 1) % n];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-9) continue;
+    const nx = (orient * -dy) / len;
+    const ny = (orient * dx) / len;
+    const A = { x: a.x + nx * distance, y: a.y + ny * distance };
+    const B = { x: b.x + nx * distance, y: b.y + ny * distance };
+    const minX = Math.min(A.x, B.x);
+    const maxX = Math.max(A.x, B.x);
+    const minY = Math.min(A.y, B.y);
+    const maxY = Math.max(A.y, B.y);
+    const q = (t: number): Pt => ({ x: A.x + (B.x - A.x) * t, y: A.y + (B.y - A.y) * t });
+    const invalid: Array<[number, number]> = [];
+
+    for (let j = 0; j < n; j++) {
+      if (j === i) continue;
+      const c = points[j];
+      const d = points[(j + 1) % n];
+      const gapX = Math.max(0, Math.min(c.x, d.x) - maxX, minX - Math.max(c.x, d.x));
+      const gapY = Math.max(0, Math.min(c.y, d.y) - maxY, minY - Math.max(c.y, d.y));
+      if (Math.hypot(gapX, gapY) >= distance - eps) continue;
+      const f = (t: number): number => distPointToSegment2D(q(t), c, d);
+      // Distance from a line point to a segment is convex along the line.
+      let lo = 0;
+      let hi = 1;
+      for (let k = 0; k < 30; k++) {
+        const m1 = lo + (hi - lo) / 3;
+        const m2 = hi - (hi - lo) / 3;
+        if (f(m1) < f(m2)) hi = m2;
+        else lo = m1;
+      }
+      const tm = (lo + hi) / 2;
+      if (f(tm) >= distance - eps) continue;
+      let left: number;
+      let right: number;
+      if (f(0) < distance - eps) left = 0;
+      else {
+        let l = 0;
+        let r = tm;
+        for (let k = 0; k < 22; k++) {
+          const mid = (l + r) / 2;
+          if (f(mid) < distance - eps) r = mid;
+          else l = mid;
+        }
+        left = (l + r) / 2;
+      }
+      if (f(1) < distance - eps) right = 1;
+      else {
+        let l = tm;
+        let r = 1;
+        for (let k = 0; k < 22; k++) {
+          const mid = (l + r) / 2;
+          if (f(mid) < distance - eps) l = mid;
+          else r = mid;
+        }
+        right = (l + r) / 2;
+      }
+      if (right > left + 1e-9) invalid.push([left, right]);
+    }
+
+    invalid.sort((x, y) => x[0] - y[0]);
+    let cur = 0;
+    const emit = (t0: number, t1: number): void => {
+      if (t1 - t0 < 1e-6) return;
+      const mid = q((t0 + t1) / 2);
+      if (pointInPoly(mid, points) && distToLoop(mid, points) >= distance - tol) {
+        pieces.push({ start: q(t0), end: q(t1) });
+      }
+    };
+    for (const [l, r] of invalid) {
+      if (l > cur) emit(cur, l);
+      cur = Math.max(cur, r);
+      if (cur >= 1) break;
+    }
+    if (cur < 1) emit(cur, 1);
+  }
+
+  if (pieces.length < 3) return null;
+  const weld = Math.max(1e-4, distance * 1e-3);
+  const raw: Pt[] = [];
+  for (let k = 0; k < pieces.length; k++) {
+    const cur = pieces[k];
+    const next = pieces[(k + 1) % pieces.length];
+    raw.push(cur.end);
+    const gap = Math.hypot(next.start.x - cur.end.x, next.start.y - cur.end.y);
+    if (gap > weld) {
+      const bridgeTol = Math.max(1e-3, distance * 0.02);
+      for (const t of [0.25, 0.5, 0.75]) {
+        const mid = { x: cur.end.x + (next.start.x - cur.end.x) * t, y: cur.end.y + (next.start.y - cur.end.y) * t };
+        if (!pointInPoly(mid, points) || distToLoop(mid, points) < distance - bridgeTol) return null;
+      }
+      raw.push(next.start);
+    }
+  }
+  const out: Pt[] = [];
+  for (const p of raw) {
+    const last = out[out.length - 1];
+    if (!last || Math.hypot(p.x - last.x, p.y - last.y) > 1e-7) out.push({ x: p.x, y: p.y });
+  }
+  while (out.length > 1 && Math.hypot(out[0].x - out[out.length - 1].x, out[0].y - out[out.length - 1].y) <= 1e-7) {
+    out.pop();
+  }
+  if (out.length < 3 || !isSimpleLoop(out)) return null;
+  const newArea = signedArea(out);
+  if (newArea * origArea <= 0 || Math.abs(newArea) >= Math.abs(origArea) - 1e-9) return null;
+  if (Math.abs(newArea) < Math.max(1e-6, distance * distance * 1e-4)) return null;
+  return out;
+}
+
+/**
  * Offset a closed polygon. Positive distance moves toward the polygon interior
  * (shrinks it); negative distance moves outward. Returns null when the result
  * would be degenerate or self-intersecting.
@@ -168,32 +296,54 @@ export function offsetClosedLoop2D(rawPoints: Pt[], distance: number): Pt[] | nu
   }
 
   const out: Pt[] = [];
+  let miterOK = true;
   for (let i = 0; i < n; i++) {
     const n1 = inward[(i - 1 + n) % n];
     const n2 = inward[i];
     const denom = 1 + n1.x * n2.x + n1.y * n2.y;
-    if (denom < 1e-4) return null;
+    if (denom < 1e-4) {
+      miterOK = false;
+      break;
+    }
     const scale = distance / denom;
     const p = { x: points[i].x + (n1.x + n2.x) * scale, y: points[i].y + (n1.y + n2.y) * scale };
-    if (!finitePoint(p)) return null;
+    if (!finitePoint(p)) {
+      miterOK = false;
+      break;
+    }
     out.push(p);
   }
 
-  if (!isSimpleLoop(out)) return null;
-  const newArea = signedArea(out);
-  if (newArea * origArea <= 0) return null;
-  if (distance > 0) {
-    if (Math.abs(newArea) >= Math.abs(origArea) - 1e-9) return null;
-    for (const p of out) {
-      if (!pointInPoly(p, points) && distToLoop(p, points) > 1e-6) return null;
+  if (miterOK) {
+    let rawOK = isSimpleLoop(out);
+    const newArea = rawOK ? signedArea(out) : 0;
+    if (rawOK && newArea * origArea <= 0) rawOK = false;
+    if (rawOK && distance > 0) {
+      if (Math.abs(newArea) >= Math.abs(origArea) - 1e-9) rawOK = false;
+      if (rawOK) {
+        for (const p of out) {
+          if (!pointInPoly(p, points) && distToLoop(p, points) > 1e-6) {
+            rawOK = false;
+            break;
+          }
+        }
+      }
+    } else if (rawOK) {
+      if (Math.abs(newArea) <= Math.abs(origArea) + 1e-9) rawOK = false;
+      if (rawOK) {
+        for (const p of points) {
+          if (!pointInPoly(p, out) && distToLoop(p, out) > 1e-6) {
+            rawOK = false;
+            break;
+          }
+        }
+      }
     }
-  } else {
-    if (Math.abs(newArea) <= Math.abs(origArea) + 1e-9) return null;
-    for (const p of points) {
-      if (!pointInPoly(p, out) && distToLoop(p, out) > 1e-6) return null;
-    }
+    if (rawOK) return out;
   }
-  return out;
+
+  if (distance > 0) return trimmedInwardOffset(points, distance);
+  return null;
 }
 
 /**

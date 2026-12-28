@@ -17,6 +17,43 @@ import { emptySelection, type SelectionView } from '../src/view/view';
 
 const V = (x: number, y: number, z: number) => new Vector3(x, y, z);
 
+// A spear head outline: curved sides with short segments and three sharp corners.
+// The plain vertex miter offset folds over near the tip and lower corners.
+const SPEAR_HEAD: Pt[] = [
+  { x: 0, y: 0 },
+  { x: 3.0709, y: 0 },
+  { x: 15.4761, y: 0 },
+  { x: 18.547, y: 0 },
+  { x: 18.3913, y: 0.0579 },
+  { x: 17.786, y: 0.3313 },
+  { x: 17.2141, y: 0.6689 },
+  { x: 16.6823, y: 1.0666 },
+  { x: 16.1969, y: 1.5199 },
+  { x: 15.7636, y: 2.0232 },
+  { x: 15.4761, y: 2.43 },
+  { x: 15.0116, y: 2.8634 },
+  { x: 13.3078, y: 4.7462 },
+  { x: 11.8732, y: 6.8413 },
+  { x: 10.7341, y: 9.1107 },
+  { x: 9.9111, y: 11.5128 },
+  { x: 9.4193, y: 14.004 },
+  { x: 9.2735, y: 15.9035 },
+  { x: 9.2293, y: 15.2721 },
+  { x: 8.8548, y: 12.7699 },
+  { x: 8.1696, y: 10.3345 },
+  { x: 7.1843, y: 8.0041 },
+  { x: 5.9146, y: 5.8158 },
+  { x: 4.3806, y: 3.8039 },
+  { x: 3.0709, y: 2.43 },
+  { x: 2.9769, y: 2.2934 },
+  { x: 2.5663, y: 1.7728 },
+  { x: 2.104, y: 1.2975 },
+  { x: 1.5949, y: 0.8727 },
+  { x: 1.0445, y: 0.503 },
+  { x: 0.4587, y: 0.1923 },
+  { x: 0.1546, y: 0.0601 },
+];
+
 function makeBox(w = 48, d = 48, h = 48): Model {
   const m = new Model();
   addBox(m, V(0, 0, 0), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), w, d, h);
@@ -210,6 +247,39 @@ describe('offset geometry', () => {
     }
   });
 
+  it('offsets an acute curved spear head inward without a self-intersection', () => {
+    const inset = offsetClosedLoop2D(SPEAR_HEAD, 0.5)!;
+    expect(inset).not.toBeNull();
+    expect(inset.length).toBeGreaterThan(3);
+    const origArea = Math.abs(SPEAR_HEAD.reduce((s, p, i) => {
+      const q = SPEAR_HEAD[(i + 1) % SPEAR_HEAD.length];
+      return s + p.x * q.y - q.x * p.y;
+    }, 0) / 2);
+    const newArea = Math.abs(inset.reduce((s, p, i) => {
+      const q = inset[(i + 1) % inset.length];
+      return s + p.x * q.y - q.x * p.y;
+    }, 0) / 2);
+    expect(newArea).toBeLessThan(origArea);
+    expect(newArea).toBeGreaterThan(0);
+    const distToEdge = (p: Pt): number => {
+      let best = Infinity;
+      for (let i = 0; i < SPEAR_HEAD.length; i++) {
+        const a = SPEAR_HEAD[i];
+        const b = SPEAR_HEAD[(i + 1) % SPEAR_HEAD.length];
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const len2 = dx * dx + dy * dy;
+        const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2));
+        best = Math.min(best, Math.hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t)));
+      }
+      return best;
+    };
+    for (const p of inset) {
+      expect(distToEdge(p)).toBeGreaterThan(0.45);
+      expect(distToEdge(p)).toBeLessThan(0.56);
+    }
+  });
+
   it('offsets an open L-shaped chain with a mitered corner', () => {
     const chain: Pt[] = [
       { x: 0, y: 0 },
@@ -245,6 +315,18 @@ describe('offset targets', () => {
     expect(areas[1]).toBeCloseTo(40 * 40, 4);
     expect(hasVertex(m, 4, 4, 48)).toBe(true);
     expect(hasVertex(m, 44, 44, 48)).toBe(true);
+  });
+
+  it('insets a planar spear head face inward', () => {
+    const m = new Model();
+    addPlanarFace(m, [SPEAR_HEAD.map((p) => V(p.x, p.y, 0))]);
+    m.prune();
+    const faceId = [...m.faces.keys()][0];
+    const prep = prepareOffset(m, new ModelIndex(m), { faces: [faceId], edges: [] });
+    if (!('target' in prep)) throw new Error('target missing');
+    expect(prep.target.apply(m, 0.5)).toBe(true);
+    expect(m.faces.size).toBe(2);
+    expect(m.looseEdges).toHaveLength(0);
   });
 
   it('offsets a face outward by adding a ring without moving the box corners', () => {
